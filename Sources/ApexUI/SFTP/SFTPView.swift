@@ -3129,45 +3129,139 @@ public struct SFTPView: View {
 // MARK: - Native AppKit OutlineView Drag & Drop Bridge
 public final class SFTPFilePromiseProvider: NSFilePromiseProvider {
     public let sftpItem: SFTPItem
+    public let transferTaskId: UUID
     private var strongDelegate: SFTPFilePromiseDelegate?
 
     public init(fileType: String, sftpItem: SFTPItem, delegate: SFTPFilePromiseDelegate) {
         self.sftpItem = sftpItem
+        self.transferTaskId = delegate.transferTaskId
         self.strongDelegate = delegate
         super.init()
         self.fileType = fileType
         self.delegate = delegate
         self.userInfo = sftpItem.path
     }
+
+    deinit {
+        if let delegate = strongDelegate, !delegate.hasStarted && !delegate.hasFinished {
+            delegate.cancelExport()
+        }
+    }
+
+    /// Cancels the promised drag download and synchronizes cancellation into `TransferManager`.
+    public func cancelExport() {
+        strongDelegate?.cancelExport()
+    }
 }
 
 public final class SFTPFilePromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @unchecked Sendable {
     public let item: SFTPItem
+    public let transferTaskId: UUID
     public let session: (any SSHSessionProtocol)?
     public let onStatusChange: (@Sendable @MainActor (String) -> Void)?
     public let onPromiseStarted: (@Sendable @MainActor () -> Void)?
     public let onPromiseFinished: (@Sendable @MainActor () -> Void)?
-    private static let promiseQueue: OperationQueue = {
-        let queue = OperationQueue()
-        queue.name = "com.apexterm.sftp.filepromise"
-        queue.qualityOfService = .userInitiated
-        queue.maxConcurrentOperationCount = 4
-        return queue
-    }()
+
+    private let stateLock = NSLock()
+    private var isCancelled = false
+    private var isStarted = false
+    private var isFinished = false
+    private var activeTask: Task<Void, Never>?
+    nonisolated(unsafe) private var operationObserver: NSKeyValueObservation?
+    private let promiseQueue: OperationQueue
+
+    public var hasStarted: Bool { stateLock.withLock { isStarted } }
+    public var hasFinished: Bool { stateLock.withLock { isFinished } }
+    public var isExportCancelled: Bool { stateLock.withLock { isCancelled } }
+
+    private static let sharedDispatchQueue = DispatchQueue(
+        label: "com.apexterm.sftp.filepromise",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
 
     public init(
         item: SFTPItem,
         session: (any SSHSessionProtocol)?,
+        transferTaskId: UUID = UUID(),
         onStatusChange: (@Sendable @MainActor (String) -> Void)? = nil,
         onPromiseStarted: (@Sendable @MainActor () -> Void)? = nil,
         onPromiseFinished: (@Sendable @MainActor () -> Void)? = nil
     ) {
         self.item = item
+        self.transferTaskId = transferTaskId
         self.session = session
         self.onStatusChange = onStatusChange
         self.onPromiseStarted = onPromiseStarted
         self.onPromiseFinished = onPromiseFinished
+        let queue = OperationQueue()
+        queue.name = "com.apexterm.sftp.filepromise.\(transferTaskId.uuidString.prefix(8))"
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = 4
+        queue.underlyingQueue = Self.sharedDispatchQueue
+        self.promiseQueue = queue
         super.init()
+    }
+
+    deinit {
+        stateLock.withLock {
+            operationObserver?.invalidate()
+            operationObserver = nil
+        }
+    }
+
+    /// Cancels any active or pending promised export and updates `TransferManager` / `TransferDrawer`.
+    public func cancelExport() {
+        let (taskToCancel, observer, shouldNotifyTransferManager, shouldEmitStatus) = stateLock.withLock {
+            () -> (Task<Void, Never>?, NSKeyValueObservation?, Bool, Bool) in
+            let wasAlreadyCancelled = isCancelled
+            isCancelled = true
+            let task = activeTask
+            activeTask = nil
+            let obs = operationObserver
+            operationObserver = nil
+            let notifyTM = isStarted && !isFinished
+            let emitStatus = !wasAlreadyCancelled && !isStarted && !isFinished
+            return (task, obs, notifyTM, emitStatus)
+        }
+        observer?.invalidate()
+        promiseQueue.cancelAllOperations()
+        taskToCancel?.cancel()
+
+        if shouldNotifyTransferManager {
+            let id = transferTaskId
+            Task { @MainActor in
+                TransferManager.shared.cancelTask(id: id)
+            }
+        } else if shouldEmitStatus {
+            let itemName = item.name
+            let onStatus = onStatusChange
+            Task { @MainActor in
+                onStatus?("拖拽下载已取消: \(itemName)")
+            }
+        }
+    }
+
+    private func markExportFinished() {
+        let obs = stateLock.withLock { () -> NSKeyValueObservation? in
+            isFinished = true
+            activeTask = nil
+            let o = operationObserver
+            operationObserver = nil
+            return o
+        }
+        obs?.invalidate()
+    }
+
+    private struct CompletionBox: @unchecked Sendable {
+        let handler: ((any Error)?) -> Void
+        func invoke(_ error: (any Error)?) {
+            handler(error)
+        }
+    }
+
+    private struct WeakDelegateBox: @unchecked Sendable {
+        weak var value: SFTPFilePromiseDelegate?
     }
 
     public func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
@@ -3175,7 +3269,7 @@ public final class SFTPFilePromiseDelegate: NSObject, NSFilePromiseProviderDeleg
     }
 
     public func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
-        Self.promiseQueue
+        promiseQueue
     }
 
     public func filePromiseProvider(
@@ -3185,30 +3279,74 @@ public final class SFTPFilePromiseDelegate: NSObject, NSFilePromiseProviderDeleg
     ) {
         let item = self.item
         let session = self.session
+        let taskId = self.transferTaskId
         let onStatusChange = self.onStatusChange
         let onPromiseStarted = self.onPromiseStarted
         let onPromiseFinished = self.onPromiseFinished
-        nonisolated(unsafe) let completion = completionHandler
+        let completionBox = CompletionBox(handler: completionHandler)
+
+        let currentOp = promiseQueue.operations.first(where: { $0.isExecuting }) ?? promiseQueue.operations.last
+        let alreadyCancelled = stateLock.withLock { () -> Bool in
+            if isCancelled || (currentOp?.isCancelled == true) {
+                isCancelled = true
+                isFinished = true
+                return true
+            }
+            isStarted = true
+            if let currentOp {
+                let weakBox = WeakDelegateBox(value: self)
+                operationObserver = currentOp.observe(\.isCancelled, options: [.new]) { op, _ in
+                    if op.isCancelled {
+                        weakBox.value?.cancelExport()
+                    }
+                }
+            }
+            return false
+        }
+
+        if alreadyCancelled {
+            Task { @MainActor in
+                onStatusChange?("拖拽下载已取消: \(item.name)")
+                onPromiseFinished?()
+            }
+            completionBox.invoke(CancellationError())
+            return
+        }
+
         if let onPromiseStarted {
             Task { @MainActor in onPromiseStarted() }
         }
-        Task.detached(priority: .userInitiated) {
+        let weakBox = WeakDelegateBox(value: self)
+        let task = Task.detached(priority: .userInitiated) {
             defer {
+                weakBox.value?.markExportFinished()
                 if let onPromiseFinished {
                     Task { @MainActor in onPromiseFinished() }
                 }
             }
             do {
+                try Task.checkCancellation()
                 _ = try await SFTPDragExportHelper.exportItemToDestination(
                     item: item,
                     session: session,
                     destinationURL: url,
+                    taskId: taskId,
                     onStatusChange: onStatusChange
                 )
-                completion(nil)
+                completionBox.invoke(nil)
             } catch {
-                completion(error)
+                completionBox.invoke(error)
             }
+        }
+        let cancelNow = stateLock.withLock { () -> Bool in
+            if isCancelled {
+                return true
+            }
+            activeTask = task
+            return false
+        }
+        if cancelNow {
+            task.cancel()
         }
     }
 }
@@ -3311,8 +3449,9 @@ public final class SFTPOutlineDataSourceProxy: NSObject, NSOutlineViewDataSource
         }
         guard !sessionIDs.isEmpty else { return }
         if operation == [] {
-            for id in sessionIDs where !startedPromiseIDs.contains(id) {
-                retainedPromiseProviders.removeValue(forKey: id)
+            for id in sessionIDs {
+                startedPromiseIDs.remove(id)
+                retainedPromiseProviders.removeValue(forKey: id)?.cancelExport()
             }
         } else {
             // Safety cleanup ONLY for this session's providers that never received writePromiseTo.
@@ -3321,10 +3460,17 @@ public final class SFTPOutlineDataSourceProxy: NSObject, NSOutlineViewDataSource
             DispatchQueue.main.asyncAfter(deadline: .now() + 60.0) { [weak self] in
                 guard let self else { return }
                 for id in idsToClean where !self.startedPromiseIDs.contains(id) {
-                    self.retainedPromiseProviders.removeValue(forKey: id)
+                    self.retainedPromiseProviders.removeValue(forKey: id)?.cancelExport()
                 }
             }
         }
+    }
+
+    public func cancelUnstartedPendingProviders() {
+        for id in pendingSessionProviderIDs {
+            retainedPromiseProviders.removeValue(forKey: id)?.cancelExport()
+        }
+        pendingSessionProviderIDs.removeAll()
     }
 
     public func outlineView(
@@ -3565,6 +3711,7 @@ private struct SFTPOutlineViewDragDropBridge: NSViewRepresentable {
 
     static func dismantleNSView(_ nsView: BridgeNSView, coordinator: ()) {
         nsView.removeKeyMonitor()
+        nsView.proxy.cancelUnstartedPendingProviders()
         if let ov = nsView.attachedOutlineView, ov.dataSource === nsView.proxy {
             ov.dataSource = nsView.proxy.originalDataSource
         }
@@ -3658,6 +3805,7 @@ public enum SFTPDragExportHelper {
         item: SFTPItem,
         session: (any SSHSessionProtocol)?,
         destinationURL: URL? = nil,
+        taskId: UUID = UUID(),
         onStatusChange: (@Sendable @MainActor (String) -> Void)? = nil
     ) async throws -> URL {
         guard let session else {
@@ -3674,7 +3822,6 @@ public enum SFTPDragExportHelper {
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         let stagingURL = tempDir.appendingPathComponent(item.name)
         let recordedLocalURL = destinationURL ?? stagingURL
-        let taskId = UUID()
         let expectedBytes = item.isDirectory ? Int64(0) : Int64(clamping: item.size)
         let cancelBox = ExportCancelBox()
 

@@ -133,8 +133,29 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     private var childPid: pid_t = -1
     private var currentDimensions: (columns: Int, rows: Int) = (120, 35)
     private var readSource: DispatchSourceRead?
+    public enum JumpChainResolutionError: LocalizedError, Sendable, Equatable {
+        case timedOut
+        case missingJumpHosts([UUID])
+        case cyclicJumpChain
+
+        public var errorDescription: String? {
+            switch self {
+            case .timedOut:
+                return "跳板机链路解析超时，已阻断直连以防绕过跳板主机。"
+            case .missingJumpHosts:
+                return "跳板机链路解析失败：配置的跳板主机不存在或不可用，已阻断直连。"
+            case .cyclicJumpChain:
+                return "跳板机链路存在循环引用，已阻断连接。"
+            }
+        }
+    }
+
+    @TaskLocal private static var isInsideSelfHealLoop = false
+
     private var probeTask: Task<Void, Never>?
     private var keepAliveTask: Task<Void, Never>?
+    private var selfHealTask: Task<Void, Never>?
+    private var activeMonitorStreamProcess: Process?
     private var processActivityToken: NSObjectProtocol?
     private var lastPTYActivityTime: TimeInterval = ProcessInfo.processInfo.systemUptime
     private var keepAlivePixelToggle: UInt16 = 0
@@ -145,6 +166,9 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     private let monitor = AgentlessMonitor()
     private var prevCpu: AgentlessMonitor.CpuTickState?
     private var prevNet: AgentlessMonitor.NetTickState?
+    private var prevDiskIO: AgentlessMonitor.DiskIOTickState?
+    private var cachedStaticHostInfo: StaticHostInfo?
+    private var storedMonitorForegroundActive: Bool = true
     private var resolvedPassword: String?
     private var passwordFeedSent = false
     private var recentPromptBuffer = ""
@@ -153,6 +177,73 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     private var hasPendingCommandExecution = false
     private var remoteHomeDirectory: String?
     private var storedTerminalType: TerminalType
+    private var storedTmuxSessionName: String?
+    private let networkWakeMonitor: NetworkWakeMonitor
+    private let reconnectSlot: Int
+    private let autoSelfHealEnabled: Bool
+    private let maxAutoReconnectAttempts: Int
+    private let jumpSessionsProvider: (@Sendable () async throws -> [Session])?
+    private let jumpResolutionTimeout: Duration
+    private let reconnectDelayCalculator: @Sendable (_ slot: Int, _ attempt: Int) -> TimeInterval
+    private var hasEstablishedConnectionOnce = false
+    private var storedReconnectAttemptsUsed: Int = 0
+    private var storedIsSuspendedWaitingForNetworkOrWake: Bool = false
+    private var jumpResolutionFailure: JumpChainResolutionError?
+    public var autoReconnectConnectAction: (@Sendable () async throws -> Void)?
+
+    public var isMonitorForegroundActive: Bool {
+        get { stateLock.withLock { storedMonitorForegroundActive } }
+        set { stateLock.withLock { storedMonitorForegroundActive = newValue } }
+    }
+
+    public func setMonitorForegroundActive(_ active: Bool) {
+        stateLock.withLock { storedMonitorForegroundActive = active }
+    }
+
+    public var tmuxSessionName: String? {
+        get { stateLock.withLock { storedTmuxSessionName } }
+        set { stateLock.withLock { storedTmuxSessionName = newValue } }
+    }
+
+    public func setTmuxSessionName(_ name: String?) {
+        stateLock.withLock { storedTmuxSessionName = name }
+    }
+
+    public var reconnectAttemptsUsed: Int {
+        stateLock.withLock { storedReconnectAttemptsUsed }
+    }
+
+    public var isSuspendedWaitingForNetworkOrWake: Bool {
+        stateLock.withLock { storedIsSuspendedWaitingForNetworkOrWake }
+    }
+
+    public static func shouldConsumeReconnectAttempt(monitorState: NetworkWakeState) -> Bool {
+        monitorState.canAttemptReconnect
+    }
+
+    /// Strict whitelist validator for `tmuxSessionName` (`[A-Za-z0-9_.-]`, non-empty, <= 64 chars, no leading `-`/`.`).
+    public static func sanitizeTmuxSessionName(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.count <= 64,
+              !trimmed.hasPrefix("-"),
+              !trimmed.hasPrefix(".") else {
+            return nil
+        }
+        let isValid = trimmed.unicodeScalars.allSatisfy { scalar in
+            (scalar.value >= 48 && scalar.value <= 57) // 0-9
+                || (scalar.value >= 65 && scalar.value <= 90) // A-Z
+                || (scalar.value >= 97 && scalar.value <= 122) // a-z
+                || scalar == "_" || scalar == "-" || scalar == "."
+        }
+        return isValid ? trimmed : nil
+    }
+
+    /// Builds a safe remote shell command prioritizing `tmux new -As <sanitizedName>` with login-shell fallback.
+    public static func tmuxAttachCommand(sessionName: String?) -> String? {
+        guard let safe = sanitizeTmuxSessionName(sessionName) else { return nil }
+        return "command -v tmux >/dev/null 2>&1 && exec tmux new -As \(safe) || exec ${SHELL:-/bin/sh} -l"
+    }
     
     public var terminalType: TerminalType { stateLock.withLock { storedTerminalType } }
 
@@ -312,14 +403,30 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                 fileAccessStore: FileAccessStore = .shared, bridgeExecutableURL: URL? = nil,
                 sandboxHomeURL: URL? = nil, sandboxTemporaryURL: URL? = nil,
                 availableSessions: [Session]? = nil, disableControlPersist: Bool = false,
-                controlPool: SSHControlMasterPool = .shared, useControlPool: Bool? = nil) {
+                controlPool: SSHControlMasterPool = .shared, useControlPool: Bool? = nil,
+                networkWakeMonitor: NetworkWakeMonitor = .shared, reconnectSlot: Int = 0,
+                autoSelfHealEnabled: Bool = false, maxAutoReconnectAttempts: Int = 5,
+                tmuxSessionName: String? = nil,
+                jumpSessionsProvider: (@Sendable () async throws -> [Session])? = nil,
+                jumpResolutionTimeout: Duration = .seconds(5),
+                reconnectDelayCalculator: (@Sendable (_ slot: Int, _ attempt: Int) -> TimeInterval)? = nil) {
         self.session = session
         self.storedTerminalType = session.terminalType
+        self.storedTmuxSessionName = tmuxSessionName
         self.distributionChannel = distributionChannel
         self.fileAccessStore = fileAccessStore
         self.disableControlPersist = disableControlPersist
         self.controlPool = controlPool
         self.useControlPoolOverride = useControlPool
+        self.networkWakeMonitor = networkWakeMonitor
+        self.reconnectSlot = max(0, reconnectSlot)
+        self.autoSelfHealEnabled = autoSelfHealEnabled
+        self.maxAutoReconnectAttempts = max(1, maxAutoReconnectAttempts)
+        self.jumpSessionsProvider = jumpSessionsProvider
+        self.jumpResolutionTimeout = jumpResolutionTimeout
+        self.reconnectDelayCalculator = reconnectDelayCalculator ?? { slot, attempt in
+            NetworkWakeMonitor.staggeredReconnectDelay(slot: slot, attempt: attempt)
+        }
         self.bridgeExecutableURL = bridgeExecutableURL ?? URL(fileURLWithPath: Bundle.main.bundlePath + "/Contents/MacOS/ApexSSHBridge")
         let homeURL = sandboxHomeURL ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
         let tempDir = sandboxTemporaryURL ?? FileManager.default.temporaryDirectory
@@ -333,12 +440,22 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             let resolved = SSHArgumentBuilder.resolveJumpChain(for: session, availableSessions: availableSessions)
             self.resolvedJumpChain = resolved.hops
             self.didResolveJumpServer = true
-        } else if !session.effectiveJumpServerChain.isEmpty, Thread.isMainThread {
+            if !session.effectiveJumpServerChain.isEmpty,
+               (session.proxyCommand?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                if resolved.hasCycle {
+                    self.jumpResolutionFailure = .cyclicJumpChain
+                } else if resolved.hops.isEmpty {
+                    self.jumpResolutionFailure = .missingJumpHosts(session.effectiveJumpServerChain)
+                }
+            }
+        } else if !session.effectiveJumpServerChain.isEmpty, Thread.isMainThread, jumpSessionsProvider == nil {
             let resolved = MainActor.assumeIsolated {
                 SSHArgumentBuilder.resolveJumpChain(for: session, availableSessions: SessionStore.shared.sessions)
             }
-            self.resolvedJumpChain = resolved.hops
-            self.didResolveJumpServer = true
+            if !resolved.hops.isEmpty && !resolved.hasCycle {
+                self.resolvedJumpChain = resolved.hops
+                self.didResolveJumpServer = true
+            }
         }
     }
 
@@ -564,18 +681,25 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         return SSHArgumentBuilder.buildAdvancedOptions(for: session, channel: channel, resolvedJumpHops: hops)
     }
 
-    private func resolvePasswordIfNeeded() async {
+    private func resolvePasswordIfNeeded() async throws {
         if stateLock.withLock({ resolvedPassword != nil }) {
-            await resolveJumpServerIfNeeded()
+            try await resolveJumpServerIfNeeded()
             return
         }
         let foundPassword = await SSHTunnelManager.resolveSecret(for: session)
         stateLock.withLock { self.resolvedPassword = foundPassword }
-        await resolveJumpServerIfNeeded()
+        try await resolveJumpServerIfNeeded()
     }
 
-    private func resolveJumpServerIfNeeded() async {
-        await resolveJumpChainIfNeeded()
+    private func resolveJumpServerIfNeeded() async throws {
+        try await resolveJumpChainIfNeeded()
+    }
+
+    /// Public entry point to deterministically resolve jump hops or fail explicitly without bypassing configured hops.
+    @discardableResult
+    public func ensureJumpChainResolved() async throws -> [Session] {
+        try await resolveJumpChainIfNeeded()
+        return stateLock.withLock { resolvedJumpChain }
     }
 
     private var sshDestinationHost: String {
@@ -586,50 +710,112 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         return trimmed
     }
 
-    private func resolveJumpChainIfNeeded() async {
-        if stateLock.withLock({ !resolvedJumpChain.isEmpty || didResolveJumpServer }) { return }
-        guard !session.effectiveJumpServerChain.isEmpty else {
-            stateLock.withLock { didResolveJumpServer = true }
+    private func resolveJumpChainIfNeeded() async throws {
+        let hasProxyCommand = !(session.proxyCommand?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        if hasProxyCommand || session.effectiveJumpServerChain.isEmpty {
+            stateLock.withLock {
+                didResolveJumpServer = true
+                jumpResolutionFailure = nil
+            }
             return
         }
-        let resolution: (hops: [Session], completed: Bool) = await withCheckedContinuation { continuation in
-            let resumed = OSAllocatedUnfairLock(initialState: false)
-            @Sendable func resumeOnce(_ value: ([Session], Bool)) {
-                let shouldResume = resumed.withLock { state -> Bool in
-                    guard !state else { return false }
-                    state = true
-                    return true
+
+        let preResolved: (done: Bool, hasHops: Bool, failure: JumpChainResolutionError?) = stateLock.withLock {
+            (!resolvedJumpChain.isEmpty || didResolveJumpServer, !resolvedJumpChain.isEmpty, jumpResolutionFailure)
+        }
+        if preResolved.done {
+            if let failure = preResolved.failure {
+                throw failure
+            }
+            if !preResolved.hasHops {
+                throw JumpChainResolutionError.missingJumpHosts(session.effectiveJumpServerChain)
+            }
+            return
+        }
+
+        let timeout = jumpResolutionTimeout
+        let provider = jumpSessionsProvider
+        let sessions: [Session] = try await withThrowingTaskGroup(of: [Session].self) { group in
+            group.addTask {
+                if let provider {
+                    return try await provider()
                 }
-                if shouldResume {
-                    continuation.resume(returning: value)
-                }
+                return await MainActor.run { SessionStore.shared.sessions }
             }
-            Task { @MainActor in
-                let result = SSHArgumentBuilder.resolveJumpChain(for: session, availableSessions: SessionStore.shared.sessions)
-                resumeOnce((result.hops, true))
+            group.addTask {
+                try await Task.sleep(for: timeout)
+                throw JumpChainResolutionError.timedOut
             }
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(250)) {
-                resumeOnce(([], false))
+            guard let first = try await group.next() else {
+                throw JumpChainResolutionError.timedOut
             }
+            group.cancelAll()
+            return first
+        }
+
+        let result = SSHArgumentBuilder.resolveJumpChain(for: session, availableSessions: sessions)
+        if result.hasCycle {
+            stateLock.withLock {
+                self.didResolveJumpServer = true
+                self.jumpResolutionFailure = .cyclicJumpChain
+            }
+            throw JumpChainResolutionError.cyclicJumpChain
+        }
+        guard !result.hops.isEmpty else {
+            let err = JumpChainResolutionError.missingJumpHosts(session.effectiveJumpServerChain)
+            stateLock.withLock {
+                self.didResolveJumpServer = true
+                self.jumpResolutionFailure = err
+            }
+            throw err
         }
         stateLock.withLock {
-            if resolution.completed {
-                if !resolution.hops.isEmpty { self.resolvedJumpChain = resolution.hops }
-                self.didResolveJumpServer = true
-            }
+            self.resolvedJumpChain = result.hops
+            self.didResolveJumpServer = true
+            self.jumpResolutionFailure = nil
         }
+    }
+
+    /// Builds interactive PTY SSH arguments (including optional sanitized `tmux new -As` reconnect command).
+    public func interactiveSSHArguments(
+        logPath: String,
+        connectTimeout: Int,
+        privateKeyURL: URL? = nil,
+        certificateURL: URL? = nil,
+        isReconnect: Bool = false
+    ) -> [String] {
+        var sshArgs = ["-tt"] + Self.sshKeepAliveArguments(configuredInterval: session.keepAliveIntervalSeconds) + [
+            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "ConnectTimeout=\(max(2, connectTimeout))",
+            "-o", "LogLevel=DEBUG1",
+            "-E", logPath
+        ]
+        sshArgs.append(contentsOf: controlMuxConnectArguments())
+        sshArgs.append(contentsOf: sshAuthArgs(privateKeyURL: privateKeyURL, certificateURL: certificateURL))
+        sshArgs.append(contentsOf: advancedConnectionArgs(channel: .interactiveSSH))
+        sshArgs.append(contentsOf: [
+            "-p", "\(session.port)",
+            "\(session.username)@\(sshDestinationHost)"
+        ])
+        let configuredTmux = stateLock.withLock { storedTmuxSessionName }
+        if (isReconnect || configuredTmux != nil),
+           let tmuxCmd = Self.tmuxAttachCommand(sessionName: configuredTmux) {
+            sshArgs.append(tmuxCmd)
+        }
+        return sshArgs
     }
     
     public func connect() async throws {
         guard !Task.isCancelled else { throw CancellationError() }
         let attemptId = UUID()
+        let isReconnectAttempt = stateLock.withLock { hasEstablishedConnectionOnce }
 
         // Clean up any existing connection resources to prevent fd or process leaks on reconnect
         let needsCleanup = stateLock.withLock {
             ptyMasterFd != -1 || readSource != nil || childPid > 0 || connectionLogFd != -1 || handshakeState != nil || activeAttemptId != nil
         }
         if needsCleanup {
-            await disconnect()
+            await disconnect(cancelSelfHeal: !Self.isInsideSelfHealLoop)
         }
         guard !Task.isCancelled else { throw CancellationError() }
         
@@ -645,8 +831,13 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         previousProbe?.cancel()
         await previousProbe?.value
 
-        prevCpu = nil
-        prevNet = nil
+        stateLock.withLock {
+            prevCpu = nil
+            prevNet = nil
+            prevDiskIO = nil
+            cachedStaticHostInfo = nil
+            storedIsSuspendedWaitingForNetworkOrWake = false
+        }
         let initialStep = SSHConnectionState.connecting(step: "正在准备连接 \(session.host):\(session.port)...")
         let initialHandler = stateLock.withLock { () -> (@Sendable (SSHConnectionState) -> Void)? in
             activeAttemptId = attemptId
@@ -667,7 +858,13 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         }
         initialHandler?(initialStep)
         
-        await resolvePasswordIfNeeded()
+        do {
+            try await resolvePasswordIfNeeded()
+        } catch {
+            releasePoolLeaseIfNeeded()
+            transitionConnectionState(for: attemptId, to: .failed(error.localizedDescription))
+            throw error
+        }
         if Task.isCancelled || stateLock.withLock({ self.activeAttemptId != attemptId || self.explicitDisconnectRequested }) {
             releasePoolLeaseIfNeeded()
             transitionConnectionState(for: attemptId, to: .disconnected)
@@ -716,19 +913,13 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         // Setup command & arguments
         let timeoutSec = max(2, connectTimeoutSeconds)
         var binaryPath = "/usr/bin/ssh"
-        var sshArgs = ["-tt"] + Self.sshKeepAliveArguments(configuredInterval: session.keepAliveIntervalSeconds) + [
-            "-o", "StrictHostKeyChecking=accept-new",
-            "-o", "ConnectTimeout=\(timeoutSec)",
-            "-o", "LogLevel=DEBUG1",
-            "-E", logPath
-        ]
-        sshArgs.append(contentsOf: controlMuxConnectArguments())
-        sshArgs.append(contentsOf: sshAuthArgs(privateKeyURL: keyAccess?.url, certificateURL: certAccess?.url))
-        sshArgs.append(contentsOf: advancedConnectionArgs(channel: .interactiveSSH))
-        sshArgs.append(contentsOf: [
-            "-p", "\(session.port)",
-            "\(session.username)@\(sshDestinationHost)"
-        ])
+        var sshArgs = interactiveSSHArguments(
+            logPath: logPath,
+            connectTimeout: timeoutSec,
+            privateKeyURL: keyAccess?.url,
+            certificateURL: certAccess?.url,
+            isReconnect: isReconnectAttempt
+        )
         
         let usesSSHPAss = (currentResolvedPassword?.isEmpty == false) && (sshpassExecutablePath != nil)
         if let pw = currentResolvedPassword, !pw.isEmpty, let sshpass = sshpassExecutablePath {
@@ -928,8 +1119,10 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                     struct EOFAction {
                         var isCurrent: Bool
                         var wasEstablished: Bool
+                        var shouldAutoSelfHeal: Bool = false
                         var keepAlive: Task<Void, Never>?
                         var probe: Task<Void, Never>?
+                        var monitorProc: Process?
                         var keyAccess: FileAccessLease?
                         var certAccess: FileAccessLease?
                         var grants: ChildProcessFileGrants?
@@ -946,6 +1139,8 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                             self.keepAliveTask = nil
                             let pr = self.probeTask
                             self.probeTask = nil
+                            let mProc = self.activeMonitorStreamProcess
+                            self.activeMonitorStreamProcess = nil
                             let kAccess = self.connectionKeyAccess
                             let cAccess = self.connectionCertAccess
                             let gReq = self.connectionGrantRequest
@@ -955,6 +1150,8 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                             let exitedPid = self.childPid
                             self.childPid = -1
                             self.readSource = nil
+                            let userInitiated = self.explicitDisconnectRequested || Date().timeIntervalSince(self.lastUserExitCommandAt) < 4.0
+                            let shouldHeal = self.autoSelfHealEnabled && !userInitiated && !self.session.isLocal
                             var sHandler: (@Sendable (SSHConnectionState) -> Void)?
                             if self.storedConnectionState != .disconnected {
                                 self.storedConnectionState = .disconnected
@@ -963,8 +1160,10 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                             return EOFAction(
                                 isCurrent: true,
                                 wasEstablished: true,
+                                shouldAutoSelfHeal: shouldHeal,
                                 keepAlive: ka,
                                 probe: pr,
+                                monitorProc: mProc,
                                 keyAccess: kAccess,
                                 certAccess: cAccess,
                                 grants: gReq,
@@ -995,6 +1194,9 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                     if action.wasEstablished {
                         action.keepAlive?.cancel()
                         action.probe?.cancel()
+                        if let mProc = action.monitorProc {
+                            Self.stopCancelledProcess(mProc)
+                        }
                         self.endSessionActivityAssertion()
                         self.releasePoolLeaseIfNeeded()
                         action.grants?.close()
@@ -1010,6 +1212,9 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                             }
                         }
                         action.stateHandler?(.disconnected)
+                        if action.shouldAutoSelfHeal {
+                            self.scheduleSelfHealingReconnectIfNeeded()
+                        }
                     }
                     source.cancel()
                 }
@@ -1190,6 +1395,9 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                     fallbackTimerToCancel = tracker.ptyCloseFallbackTimer
                     tracker.ptyCloseFallbackTimer = nil
                     self.isActiveAttemptEstablished = true
+                    self.hasEstablishedConnectionOnce = true
+                    self.storedReconnectAttemptsUsed = 0
+                    self.storedIsSuspendedWaitingForNetworkOrWake = false
                     continuationToResume = tracker.continuation
                     tracker.continuation = nil
                     if continuationToResume != nil {
@@ -1595,7 +1803,28 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     }
     
     public func disconnect() async {
-        stateLock.withLock { explicitDisconnectRequested = true }
+        await disconnect(cancelSelfHeal: true)
+    }
+
+    private func disconnect(cancelSelfHeal: Bool) async {
+        let (healTask, monitorProc) = stateLock.withLock { () -> (Task<Void, Never>?, Process?) in
+            explicitDisconnectRequested = true
+            let ht: Task<Void, Never>?
+            if cancelSelfHeal {
+                ht = selfHealTask
+                selfHealTask = nil
+                storedIsSuspendedWaitingForNetworkOrWake = false
+            } else {
+                ht = nil
+            }
+            let mp = activeMonitorStreamProcess
+            activeMonitorStreamProcess = nil
+            return (ht, mp)
+        }
+        healTask?.cancel()
+        if let monitorProc {
+            Self.stopCancelledProcess(monitorProc)
+        }
         cancelPendingHandshakeOnDisconnect()
         self.connectionState = .disconnected
         endSessionActivityAssertion()
@@ -1622,7 +1851,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         } else {
             await cleanupControlSocketAsync()
         }
-        terminatePTYProcess()
+        terminatePTYProcess(cancelSelfHeal: cancelSelfHeal)
         // Once a read source owns the descriptor, only its cancel handler closes it.
         // Closing twice can close an unrelated descriptor reused by another connection.
         if source == nil, master >= 0 { close(master) }
@@ -1712,7 +1941,28 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     /// Synchronous exit cleanup: SSH ignores ordinary termination signals while attached to a PTY.
     /// Each spawned connection owns a process group, so this cannot target another session.
     public func terminatePTYProcess() {
-        stateLock.withLock { explicitDisconnectRequested = true }
+        terminatePTYProcess(cancelSelfHeal: true)
+    }
+
+    private func terminatePTYProcess(cancelSelfHeal: Bool) {
+        let (ht, mProc) = stateLock.withLock { () -> (Task<Void, Never>?, Process?) in
+            explicitDisconnectRequested = true
+            let heal: Task<Void, Never>?
+            if cancelSelfHeal {
+                heal = selfHealTask
+                selfHealTask = nil
+                storedIsSuspendedWaitingForNetworkOrWake = false
+            } else {
+                heal = nil
+            }
+            let mp = activeMonitorStreamProcess
+            activeMonitorStreamProcess = nil
+            return (heal, mp)
+        }
+        ht?.cancel()
+        if let mProc {
+            Self.stopCancelledProcess(mProc)
+        }
         cancelPendingHandshakeOnDisconnect()
         endSessionActivityAssertion()
         let (ka, pr, source, master, keyAccess, certAccess, grants, pid) = stateLock.withLock {
@@ -1960,7 +2210,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     }
 
     public func probeRemoteHome() async -> String? {
-        await resolvePasswordIfNeeded()
+        guard (try? await resolvePasswordIfNeeded()) != nil else { return nil }
         _ = ensurePoolLeaseIfNeeded()
         return await withControlSocketGate {
             let keyAccess: FileAccessLease?
@@ -2159,13 +2409,95 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         stateLock.withLock { keepAliveTask = task }
     }
 
-    private func runSingleAgentlessProbeCycle() async -> Bool {
+    private func configureAgentlessProcess(
+        _ process: Process,
+        command: String,
+        keyAccess: FileAccessLease?,
+        certAccess: FileAccessLease?
+    ) {
+        let sshpass = self.sshpassExecutablePath
+        let ctrlArgs = self.controlMasterArguments
+        let authArgs = self.sshAuthArgs(privateKeyURL: keyAccess?.url, certificateURL: certAccess?.url)
+        let jumpArgs = self.advancedConnectionArgs(channel: .nonInteractiveSSH)
+        let pw = self.currentResolvedPassword
+        let hasStoreAuth = self.distributionChannel == .appStore && !(pw?.isEmpty ?? true)
+        if let pw = pw, !pw.isEmpty, let passBin = sshpass {
+            process.executableURL = URL(fileURLWithPath: passBin)
+            process.arguments = sshpassArguments(secret: pw, tool: "/usr/bin/ssh") + [
+                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "ConnectTimeout=3",
+            ] + authArgs + jumpArgs + ctrlArgs + [
+                "-p", "\(self.session.port)",
+                "\(self.session.username)@\(self.sshDestinationHost)",
+                command
+            ]
+        } else {
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+            process.arguments = (hasStoreAuth ? [] : ["-o", "BatchMode=yes"]) + [
+                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "ConnectTimeout=3",
+            ] + authArgs + jumpArgs + ctrlArgs + [
+                "-p", "\(self.session.port)",
+                "\(self.session.username)@\(self.sshDestinationHost)",
+                command
+            ]
+        }
+        process.standardInput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+    }
+
+    private func probeStaticHostInfoOnce() async {
+        _ = ensurePoolLeaseIfNeeded()
+        await withControlSocketGate {
+            let process = Process()
+            guard let keyAccess = try? self.acquirePrivateKeyAccess() else { return }
+            defer { keyAccess.close() }
+            guard let certAccess = try? self.acquireCertificateAccess() else { return }
+            defer { certAccess.close() }
+            configureAgentlessProcess(process, command: AgentlessMonitor.staticProbeCommand, keyAccess: keyAccess, certAccess: certAccess)
+            do {
+                let grants = try self.configureStoreProcess(process, accesses: [keyAccess, certAccess])
+                defer { grants?.close() }
+                let outData = try await Self.runProbeProcess(process)
+                if process.terminationStatus == 0,
+                   !Task.isCancelled,
+                   let raw = String(data: outData, encoding: .utf8) {
+                    let info = AgentlessMonitor.parseStaticHostInfo(raw)
+                    self.stateLock.withLock {
+                        self.cachedStaticHostInfo = info
+                    }
+                }
+            } catch {
+                // Non-fatal: dynamic probe still provides fallback CPU/disk defaults.
+            }
+        }
+    }
+
+    private func dispatchParsedAgentlessFrame(_ frame: String) {
+        let (snapshot, handler): (ServerMetricsSnapshot, (@Sendable (ServerMetricsSnapshot) -> Void)?) = stateLock.withLock {
+            var cpu = self.prevCpu
+            var net = self.prevNet
+            var diskIO = self.prevDiskIO
+            let staticInfo = self.cachedStaticHostInfo
+            let snap = self.monitor.parseOutput(
+                frame,
+                prevCpu: &cpu,
+                prevNet: &net,
+                prevDiskIO: &diskIO,
+                staticInfo: staticInfo
+            )
+            self.prevCpu = cpu
+            self.prevNet = net
+            self.prevDiskIO = diskIO
+            return (snap, self.metricsHandler)
+        }
+        handler?(snapshot)
+    }
+
+    private func runSingleAgentlessProbeCycle(useDynamicCommand: Bool = true) async -> Bool {
         _ = ensurePoolLeaseIfNeeded()
         return await withControlSocketGate {
             let process = Process()
-            let sshpass = self.sshpassExecutablePath
-            let ctrlArgs = self.controlMasterArguments
-
             let keyAccess: FileAccessLease?
             do { keyAccess = try self.acquirePrivateKeyAccess() }
             catch { return true }
@@ -2176,33 +2508,8 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             catch { return true }
             defer { certAccess?.close() }
 
-            let authArgs = self.sshAuthArgs(privateKeyURL: keyAccess?.url, certificateURL: certAccess?.url)
-            let jumpArgs = self.advancedConnectionArgs(channel: .nonInteractiveSSH)
-            let pw = self.currentResolvedPassword
-            let hasStoreAuth = self.distributionChannel == .appStore && !(pw?.isEmpty ?? true)
-            if let pw = pw, !pw.isEmpty, let passBin = sshpass {
-                process.executableURL = URL(fileURLWithPath: passBin)
-                process.arguments = sshpassArguments(secret: pw, tool: "/usr/bin/ssh") + [
-                    "-o", "StrictHostKeyChecking=accept-new",
-                    "-o", "ConnectTimeout=3",
-                ] + authArgs + jumpArgs + ctrlArgs + [
-                    "-p", "\(self.session.port)",
-                    "\(self.session.username)@\(self.sshDestinationHost)",
-                    AgentlessMonitor.autoProbeCommand
-                ]
-            } else {
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-                process.arguments = (hasStoreAuth ? [] : ["-o", "BatchMode=yes"]) + [
-                    "-o", "StrictHostKeyChecking=accept-new",
-                    "-o", "ConnectTimeout=3",
-                ] + authArgs + jumpArgs + ctrlArgs + [
-                    "-p", "\(self.session.port)",
-                    "\(self.session.username)@\(self.sshDestinationHost)",
-                    AgentlessMonitor.autoProbeCommand
-                ]
-            }
-
-            process.standardError = FileHandle.nullDevice
+            let probeCmd = useDynamicCommand ? AgentlessMonitor.dynamicAutoProbeCommand : AgentlessMonitor.autoProbeCommand
+            configureAgentlessProcess(process, command: probeCmd, keyAccess: keyAccess, certAccess: certAccess)
 
             do {
                 let grants = try self.configureStoreProcess(process, accesses: [keyAccess, certAccess])
@@ -2212,13 +2519,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                 if process.terminationStatus == 0, !Task.isCancelled,
                    self.connectionState == .connected {
                     if let output = String(data: outData, encoding: .utf8) {
-                        let snapshot = self.monitor.parseOutput(
-                            output,
-                            prevCpu: &self.prevCpu,
-                            prevNet: &self.prevNet
-                        )
-                        let mHandler = self.stateLock.withLock { self.metricsHandler }
-                        mHandler?(snapshot)
+                        self.dispatchParsedAgentlessFrame(output)
                     }
                 }
             } catch {
@@ -2228,25 +2529,326 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         }
     }
 
+    private enum PersistentStreamOutcome {
+        case intervalChanged
+        case accessError
+        case disconnected(yieldedFrames: Bool)
+    }
+
+    private func runPersistentAgentlessStream(foregroundActive: Bool) async -> PersistentStreamOutcome {
+        _ = ensurePoolLeaseIfNeeded()
+        let interval = foregroundActive ? 2 : 10
+        let streamSetup: Result<(Process, Pipe, FileAccessLease?, FileAccessLease?, ChildProcessFileGrants?), Error> = await withControlSocketGate {
+            do {
+                let keyAccess = try self.acquirePrivateKeyAccess()
+                do {
+                    let certAccess = try self.acquireCertificateAccess()
+                    let process = Process()
+                    self.configureAgentlessProcess(
+                        process,
+                        command: AgentlessMonitor.persistentStreamProbeCommand(intervalSeconds: interval),
+                        keyAccess: keyAccess,
+                        certAccess: certAccess
+                    )
+                    let outPipe = Pipe()
+                    process.standardOutput = outPipe
+                    let grants = try self.configureStoreProcess(process, accesses: [keyAccess, certAccess])
+                    return .success((process, outPipe, keyAccess, certAccess, grants))
+                } catch {
+                    keyAccess?.close()
+                    throw error
+                }
+            } catch {
+                return .failure(error)
+            }
+        }
+
+        let (process, outPipe, keyAccess, certAccess, grants): (Process, Pipe, FileAccessLease?, FileAccessLease?, ChildProcessFileGrants?)
+        switch streamSetup {
+        case .success(let tuple):
+            (process, outPipe, keyAccess, certAccess, grants) = tuple
+        case .failure:
+            return .accessError
+        }
+
+        defer {
+            stateLock.withLock {
+                if activeMonitorStreamProcess === process {
+                    activeMonitorStreamProcess = nil
+                }
+            }
+            grants?.close()
+            keyAccess?.close()
+            certAccess?.close()
+        }
+
+        final class StreamParseBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var utf8 = UTF8StreamDecoder()
+            private var decoder = AgentlessMonitor.AgentlessFrameDecoder()
+            var yieldedCount = 0
+
+            func consume(_ chunk: Data) -> [String] {
+                lock.withLock {
+                    let decoded = utf8.decode(chunk)
+                    let frames = decoder.append(decoded)
+                    yieldedCount += frames.count
+                    return frames
+                }
+            }
+
+            func finish() -> [String] {
+                lock.withLock {
+                    let rem = utf8.finish()
+                    let frames = rem.isEmpty ? [] : decoder.append(rem)
+                    yieldedCount += frames.count
+                    return frames
+                }
+            }
+        }
+
+        let parseBox = StreamParseBox()
+        outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                let trailingFrames = parseBox.finish()
+                for frame in trailingFrames {
+                    guard let self, self.connectionState == .connected else { break }
+                    self.dispatchParsedAgentlessFrame(frame)
+                }
+                return
+            }
+            let frames = parseBox.consume(chunk)
+            for frame in frames {
+                guard let self, !Task.isCancelled, self.connectionState == .connected else { break }
+                self.dispatchParsedAgentlessFrame(frame)
+            }
+        }
+
+        stateLock.withLock {
+            activeMonitorStreamProcess = process
+        }
+
+        do {
+            try await Self.runTransferProcess(process)
+        } catch {
+            // Cancelled or failed
+        }
+
+        outPipe.fileHandleForReading.readabilityHandler = nil
+        try? outPipe.fileHandleForWriting.close()
+        try? outPipe.fileHandleForReading.close()
+
+        let currentForeground = stateLock.withLock { storedMonitorForegroundActive }
+        if !Task.isCancelled && connectionState == .connected && currentForeground != foregroundActive {
+            return .intervalChanged
+        }
+        return .disconnected(yieldedFrames: parseBox.yieldedCount > 0)
+    }
+
     private func startAgentlessProbeLoop() {
         let task = Task.detached(priority: .background) { [weak self] in
-            try? await Task.sleep(nanoseconds: 600_000_000)
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard let self = self, !Task.isCancelled, self.connectionState == .connected else { return }
+
+            // 1. One-time static hardware/OS probe
+            await self.probeStaticHostInfoOnce()
+            guard !Task.isCancelled, self.connectionState == .connected else { return }
+
+            // 2. Prefer persistent single-stream framed collection; fall back smoothly if stream fails.
+            var consecutiveStreamFailures = 0
             while !Task.isCancelled {
-                guard let self = self, self.connectionState == .connected else { break }
-                // Release controlSocketGate before sleeping so one-shot commands / SFTP are never blocked.
-                let hadAccessError = await self.runSingleAgentlessProbeCycle()
-                guard !Task.isCancelled else { break }
-                if hadAccessError {
-                    try? await Task.sleep(nanoseconds: 2_000_000_000)
-                    continue
+                guard self.connectionState == .connected else { break }
+                let foregroundActive = self.stateLock.withLock { self.storedMonitorForegroundActive }
+                let canStream = !self.disableControlPersist
+                    && (self.distributionChannel != .appStore || self.sandboxPaths.canUseControlSocket)
+                    && consecutiveStreamFailures < 3
+
+                if canStream {
+                    let outcome = await self.runPersistentAgentlessStream(foregroundActive: foregroundActive)
+                    guard !Task.isCancelled, self.connectionState == .connected else { break }
+                    switch outcome {
+                    case .intervalChanged:
+                        continue
+                    case .accessError:
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        continue
+                    case .disconnected(let yieldedFrames):
+                        consecutiveStreamFailures = yieldedFrames ? 0 : (consecutiveStreamFailures + 1)
+                        _ = await self.runSingleAgentlessProbeCycle(useDynamicCommand: true)
+                        try? await Task.sleep(nanoseconds: UInt64(foregroundActive ? 2 : 10) * 1_000_000_000)
+                    }
+                } else {
+                    let hadAccessError = await self.runSingleAgentlessProbeCycle(useDynamicCommand: true)
+                    guard !Task.isCancelled else { break }
+                    if hadAccessError {
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        continue
+                    }
+                    let intervalNs: UInt64 = (self.distributionChannel == .appStore && !self.sandboxPaths.canUseControlSocket)
+                        ? 8_000_000_000
+                        : UInt64(foregroundActive ? 2 : 10) * 1_000_000_000
+                    try? await Task.sleep(nanoseconds: intervalNs)
                 }
-                let intervalNs: UInt64 = (self.distributionChannel == .appStore && !self.sandboxPaths.canUseControlSocket)
-                    ? 8_000_000_000
-                    : 1_500_000_000
-                try? await Task.sleep(nanoseconds: intervalNs)
             }
         }
         stateLock.withLock { probeTask = task }
+    }
+
+    // MARK: - Network & Wake Self-Healing Reconnect (v1.32.0)
+
+    /// Triggers network/sleep-aware staggered reconnection when an established session disconnects unexpectedly.
+    public func scheduleSelfHealingReconnectIfNeeded() {
+        let shouldStart = stateLock.withLock { () -> Bool in
+            guard autoSelfHealEnabled,
+                  !explicitDisconnectRequested,
+                  !session.isLocal,
+                  selfHealTask == nil else {
+                return false
+            }
+            return true
+        }
+        guard shouldStart else { return }
+
+        let task = Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            defer {
+                self.stateLock.withLock {
+                    self.selfHealTask = nil
+                }
+            }
+            await self.runSelfHealingReconnectLoop()
+        }
+        stateLock.withLock {
+            if selfHealTask == nil && !explicitDisconnectRequested {
+                selfHealTask = task
+            } else {
+                task.cancel()
+            }
+        }
+    }
+
+    private func runSelfHealingReconnectLoop() async {
+        while !Task.isCancelled {
+            let aborted = stateLock.withLock { explicitDisconnectRequested }
+            if aborted { return }
+
+            let monitorState = networkWakeMonitor.currentState
+            if !Self.shouldConsumeReconnectAttempt(monitorState: monitorState) {
+                stateLock.withLock { storedIsSuspendedWaitingForNetworkOrWake = true }
+                let step = monitorState.isSystemSleeping
+                    ? "系统休眠中，唤醒后自动恢复连接..."
+                    : "网络已断开，等待网络恢复后自动重连..."
+                emitSelfHealState(.connecting(step: step))
+                await waitUntilConnectivityAndAwake()
+                continue
+            }
+
+            let attemptIndex: Int? = stateLock.withLock {
+                storedIsSuspendedWaitingForNetworkOrWake = false
+                guard storedReconnectAttemptsUsed < maxAutoReconnectAttempts else { return nil }
+                return storedReconnectAttemptsUsed
+            }
+            guard let attemptIndex else {
+                emitSelfHealState(.failed("自动重连已达最大重试次数 (\(maxAutoReconnectAttempts))"))
+                return
+            }
+
+            let delaySeconds = max(0.0, reconnectDelayCalculator(reconnectSlot, attemptIndex))
+            emitSelfHealState(.connecting(step: "网络已就绪，正在准备错峰自动重连 (\(attemptIndex + 1)/\(maxAutoReconnectAttempts))..."))
+
+            let interruptedByOfflineOrSleep = await sleepWithConnectivityInterrupt(seconds: delaySeconds)
+            if Task.isCancelled || stateLock.withLock({ explicitDisconnectRequested }) { return }
+            if interruptedByOfflineOrSleep || !Self.shouldConsumeReconnectAttempt(monitorState: networkWakeMonitor.currentState) {
+                // Never consume retry budget when offline or entering sleep.
+                continue
+            }
+
+            let canProceed = stateLock.withLock { () -> Bool in
+                guard !explicitDisconnectRequested,
+                      storedReconnectAttemptsUsed < maxAutoReconnectAttempts else {
+                    return false
+                }
+                storedReconnectAttemptsUsed += 1
+                return true
+            }
+            guard canProceed else { return }
+
+            do {
+                let connectOp = self.autoReconnectConnectAction
+                try await Self.$isInsideSelfHealLoop.withValue(true) {
+                    if let connectOp {
+                        try await connectOp()
+                    } else {
+                        try await self.connect()
+                    }
+                }
+                stateLock.withLock {
+                    storedReconnectAttemptsUsed = 0
+                    storedIsSuspendedWaitingForNetworkOrWake = false
+                }
+                return
+            } catch is CancellationError {
+                return
+            } catch {
+                // Retry loop continues; if offline/sleep caused failure, next iteration suspends without burning extra retries.
+                continue
+            }
+        }
+    }
+
+    private func emitSelfHealState(_ state: SSHConnectionState) {
+        let handler = stateLock.withLock { () -> (@Sendable (SSHConnectionState) -> Void)? in
+            guard !explicitDisconnectRequested, storedConnectionState != state else { return nil }
+            storedConnectionState = state
+            return stateChangeHandler
+        }
+        handler?(state)
+    }
+
+    private func waitUntilConnectivityAndAwake() async {
+        let stream = networkWakeMonitor.events()
+        if Self.shouldConsumeReconnectAttempt(monitorState: networkWakeMonitor.currentState) {
+            return
+        }
+        for await _ in stream {
+            if Task.isCancelled || stateLock.withLock({ explicitDisconnectRequested }) {
+                return
+            }
+            if Self.shouldConsumeReconnectAttempt(monitorState: networkWakeMonitor.currentState) {
+                return
+            }
+        }
+    }
+
+    private func sleepWithConnectivityInterrupt(seconds: TimeInterval) async -> Bool {
+        guard seconds > 0 else {
+            return !Self.shouldConsumeReconnectAttempt(monitorState: networkWakeMonitor.currentState)
+        }
+        let stream = networkWakeMonitor.events()
+        if !Self.shouldConsumeReconnectAttempt(monitorState: networkWakeMonitor.currentState) {
+            return true
+        }
+        let delayNs = UInt64(seconds * 1_000_000_000)
+        return await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                try? await Task.sleep(nanoseconds: delayNs)
+                return false
+            }
+            group.addTask {
+                for await _ in stream {
+                    if Task.isCancelled { return true }
+                    if !Self.shouldConsumeReconnectAttempt(monitorState: self.networkWakeMonitor.currentState) {
+                        return true
+                    }
+                }
+                return true
+            }
+            let first = await group.next() ?? true
+            group.cancelAll()
+            return first
+        }
     }
     
     /// Environment for the ssh child; ssh forwards TERM to the remote PTY request.
@@ -2310,7 +2912,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
 
     /// Executes a one-shot remote command over multiplexed SSH socket
     public func executeCommand(_ command: String) async throws -> String {
-        await resolvePasswordIfNeeded()
+        try await resolvePasswordIfNeeded()
         _ = ensurePoolLeaseIfNeeded()
         return try await withControlSocketGate {
             let process = Process()
@@ -2331,7 +2933,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
 
     /// Executes a one-shot remote command and captures stdout, stderr, exit code, and duration in milliseconds.
     public func executeCommandWithResult(_ command: String) async throws -> SSHCommandResult {
-        await resolvePasswordIfNeeded()
+        try await resolvePasswordIfNeeded()
         _ = ensurePoolLeaseIfNeeded()
         return try await withControlSocketGate {
             let process = Process()
@@ -2371,11 +2973,15 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
 
     /// Tests connectivity and credential authentication to the remote SSH server
     public func testConnection(explicitPassword: String? = nil, timeoutSeconds: Int = 5) async -> SSHTestConnectionResult {
-        if let explicitPassword {
-            stateLock.withLock { self.resolvedPassword = explicitPassword }
-            await resolveJumpServerIfNeeded()
-        } else {
-            await resolvePasswordIfNeeded()
+        do {
+            if let explicitPassword {
+                stateLock.withLock { self.resolvedPassword = explicitPassword }
+                try await resolveJumpServerIfNeeded()
+            } else {
+                try await resolvePasswordIfNeeded()
+            }
+        } catch {
+            return SSHTestConnectionResult(isSuccess: false, latencyMs: 0, errorMessage: error.localizedDescription)
         }
         
         let start = Date()
@@ -2609,7 +3215,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     
     // SFTP implementation
     public func listDirectory(path: String) async throws -> [SFTPItem] {
-        await resolvePasswordIfNeeded()
+        try await resolvePasswordIfNeeded()
         _ = ensurePoolLeaseIfNeeded()
         let keyAccess = try acquirePrivateKeyAccess()
         defer { keyAccess?.close() }
@@ -2852,7 +3458,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     }
 
     public func downloadFile(remotePath: String, localURL: URL, progress: @Sendable @escaping (Double) -> Void) async throws {
-        await resolvePasswordIfNeeded()
+        try await resolvePasswordIfNeeded()
         _ = ensurePoolLeaseIfNeeded()
         let resolvedRemotePath = await resolveRemotePathForTransfer(remotePath)
         let keyAccess = try acquirePrivateKeyAccess()
@@ -2907,7 +3513,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     }
     
     public func uploadFile(localURL: URL, remotePath: String, progress: @Sendable @escaping (Double) -> Void) async throws {
-        await resolvePasswordIfNeeded()
+        try await resolvePasswordIfNeeded()
         _ = ensurePoolLeaseIfNeeded()
         let resolvedRemotePath = await resolveRemotePathForTransfer(remotePath)
         let keyAccess = try acquirePrivateKeyAccess()
@@ -3115,7 +3721,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     }
 
     private func executeRemoteCommand(_ cmd: String) async throws {
-        await resolvePasswordIfNeeded()
+        try await resolvePasswordIfNeeded()
         _ = ensurePoolLeaseIfNeeded()
         try await withControlSocketGate {
             let keyAccess = try acquirePrivateKeyAccess()

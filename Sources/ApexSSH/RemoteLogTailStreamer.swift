@@ -43,14 +43,15 @@ public final class RemoteLogTailStreamer: ObservableObject {
     public typealias StreamFactory = @Sendable (_ remotePath: String, _ initialLines: Int) -> AsyncThrowingStream<String, Error>
 
     @Published public private(set) var lines: [RemoteLogLine] = []
+    @Published public private(set) var cachedFilteredLines: [RemoteLogLine] = []
     @Published public private(set) var state: RemoteLogTailState = .idle
     @Published public var isAutoScrollEnabled: Bool = true
     @Published public private(set) var isPaused: Bool = false
     @Published public var filterQuery: String = "" {
-        didSet { recomputeFilterRegex() }
+        didSet { handleFilterCriteriaChanged() }
     }
     @Published public var isRegexFilter: Bool = false {
-        didSet { recomputeFilterRegex() }
+        didSet { handleFilterCriteriaChanged() }
     }
     @Published public var wrapLines: Bool = false
     @Published public private(set) var droppedLineCount: Int = 0
@@ -60,12 +61,21 @@ public final class RemoteLogTailStreamer: ObservableObject {
     public let remotePath: String
     public let initialLines: Int
     public let maxLines: Int
+    public let filterDebounceNanoseconds: UInt64
+
+    /// Instrumentation counters for verifying incremental vs full-pass filtering behavior.
+    public private(set) var fullFilterRebuildCount: Int = 0
+    public private(set) var incrementalFilteredLineCount: Int = 0
 
     private let session: SSHSessionProtocol?
     private let streamFactory: StreamFactory?
     private var nextLineID: Int = 1
     private var pausedBuffer: [RemoteLogLine] = []
     private var streamTask: Task<Void, Never>?
+    private var filterDebounceTask: Task<Void, Never>?
+    private var filterRebuildTask: Task<Void, Never>?
+    private var filterGeneration: UInt64 = 0
+    private var isFilterCacheDirty: Bool = false
     private var compiledRegex: NSRegularExpression?
 
     public init(
@@ -73,17 +83,21 @@ public final class RemoteLogTailStreamer: ObservableObject {
         session: SSHSessionProtocol? = nil,
         initialLines: Int = 500,
         maxLines: Int = 10_000,
+        filterDebounceNanoseconds: UInt64 = 120_000_000,
         streamFactory: StreamFactory? = nil
     ) {
         self.remotePath = remotePath
         self.session = session
         self.initialLines = max(1, initialLines)
         self.maxLines = max(1, maxLines)
+        self.filterDebounceNanoseconds = filterDebounceNanoseconds
         self.streamFactory = streamFactory
     }
 
     deinit {
         streamTask?.cancel()
+        filterDebounceTask?.cancel()
+        filterRebuildTask?.cancel()
     }
 
     // MARK: - Pure Helpers
@@ -109,22 +123,166 @@ public final class RemoteLogTailStreamer: ObservableObject {
 
     // MARK: - Filtering & Export
 
+    /// Returns cached filtered lines in O(1) without re-running regex across all buffered lines on redraw.
     public var filteredLines: [RemoteLogLine] {
         let trimmed = filterQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return lines }
-        if isRegexFilter {
-            guard let regex = compiledRegex else { return [] }
-            return lines.filter { line in
-                let range = NSRange(location: 0, length: (line.text as NSString).length)
-                return regex.firstMatch(in: line.text, options: [], range: range) != nil
-            }
-        } else {
-            return lines.filter { $0.text.localizedCaseInsensitiveContains(trimmed) }
-        }
+        return cachedFilteredLines
     }
 
     public var filteredOutputText: String {
         filteredLines.map(\.text).joined(separator: "\n")
+    }
+
+    /// Forces immediate synchronous completion of any pending debounced filter rebuild.
+    public func rebuildFilterCacheNow() {
+        filterDebounceTask?.cancel()
+        filterDebounceTask = nil
+        filterRebuildTask?.cancel()
+        filterRebuildTask = nil
+        filterGeneration &+= 1
+        recomputeFilterRegex()
+        rebuildCacheSynchronously()
+    }
+
+    private func handleFilterCriteriaChanged() {
+        recomputeFilterRegex()
+        filterGeneration &+= 1
+        let generation = filterGeneration
+        filterDebounceTask?.cancel()
+        filterDebounceTask = nil
+        filterRebuildTask?.cancel()
+        filterRebuildTask = nil
+
+        let trimmed = filterQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            isFilterCacheDirty = false
+            cachedFilteredLines.removeAll(keepingCapacity: false)
+            return
+        }
+        if isRegexFilter && compiledRegex == nil {
+            isFilterCacheDirty = false
+            cachedFilteredLines.removeAll(keepingCapacity: false)
+            return
+        }
+
+        if lines.count <= 500 || filterDebounceNanoseconds == 0 {
+            rebuildCacheSynchronously()
+            return
+        }
+
+        isFilterCacheDirty = true
+        let debounceNs = filterDebounceNanoseconds
+        filterDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: debounceNs)
+            guard let self, !Task.isCancelled, self.filterGeneration == generation else { return }
+            self.triggerFilterRebuild(forGeneration: generation)
+        }
+    }
+
+    private func rebuildCacheSynchronously() {
+        let trimmed = filterQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            cachedFilteredLines.removeAll(keepingCapacity: false)
+            isFilterCacheDirty = false
+            return
+        }
+        if isRegexFilter && compiledRegex == nil {
+            cachedFilteredLines.removeAll(keepingCapacity: false)
+            isFilterCacheDirty = false
+            return
+        }
+        cachedFilteredLines = Self.filterEntries(
+            lines,
+            trimmedQuery: trimmed,
+            isRegex: isRegexFilter,
+            regex: compiledRegex
+        )
+        isFilterCacheDirty = false
+        fullFilterRebuildCount += 1
+    }
+
+    private func triggerFilterRebuild(forGeneration generation: UInt64) {
+        let trimmed = filterQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            cachedFilteredLines.removeAll(keepingCapacity: false)
+            isFilterCacheDirty = false
+            return
+        }
+        if isRegexFilter && compiledRegex == nil {
+            cachedFilteredLines.removeAll(keepingCapacity: false)
+            isFilterCacheDirty = false
+            return
+        }
+
+        if lines.count <= 2000 {
+            rebuildCacheSynchronously()
+            return
+        }
+
+        let snapshot = lines
+        let regex = compiledRegex
+        let isRegex = isRegexFilter
+        let lastSnapshotID = snapshot.last?.id ?? 0
+
+        filterRebuildTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let matched = Self.filterEntries(
+                snapshot,
+                trimmedQuery: trimmed,
+                isRegex: isRegex,
+                regex: regex
+            )
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.filterGeneration == generation else { return }
+                var merged = matched
+                if let minKeptID = self.lines.first?.id,
+                   let firstKeepIdx = merged.firstIndex(where: { $0.id >= minKeptID }) {
+                    if firstKeepIdx > 0 {
+                        merged.removeFirst(firstKeepIdx)
+                    }
+                } else if self.lines.isEmpty {
+                    merged.removeAll(keepingCapacity: false)
+                } else if let minKeptID = self.lines.first?.id, (merged.last?.id ?? -1) < minKeptID {
+                    merged.removeAll(keepingCapacity: false)
+                }
+
+                if let newestID = self.lines.last?.id, newestID > lastSnapshotID {
+                    let deltaStart = self.lines.firstIndex(where: { $0.id > lastSnapshotID }) ?? self.lines.endIndex
+                    let delta = self.lines[deltaStart...]
+                    if !delta.isEmpty {
+                        self.incrementalFilteredLineCount += delta.count
+                        let deltaMatches = Self.filterEntries(
+                            delta,
+                            trimmedQuery: trimmed,
+                            isRegex: isRegex,
+                            regex: regex
+                        )
+                        merged.append(contentsOf: deltaMatches)
+                    }
+                }
+                self.cachedFilteredLines = merged
+                self.isFilterCacheDirty = false
+                self.fullFilterRebuildCount += 1
+            }
+        }
+    }
+
+    nonisolated private static func filterEntries<S: Sequence>(
+        _ entries: S,
+        trimmedQuery: String,
+        isRegex: Bool,
+        regex: NSRegularExpression?
+    ) -> [RemoteLogLine] where S.Element == RemoteLogLine {
+        if isRegex {
+            guard let regex else { return [] }
+            return entries.filter { line in
+                let range = NSRange(location: 0, length: (line.text as NSString).length)
+                return regex.firstMatch(in: line.text, options: [], range: range) != nil
+            }
+        } else {
+            return entries.filter { $0.text.localizedCaseInsensitiveContains(trimmedQuery) }
+        }
     }
 
     private func recomputeFilterRegex() {
@@ -201,6 +359,10 @@ public final class RemoteLogTailStreamer: ObservableObject {
     private func stop(resetState: Bool) {
         streamTask?.cancel()
         streamTask = nil
+        filterDebounceTask?.cancel()
+        filterDebounceTask = nil
+        filterRebuildTask?.cancel()
+        filterRebuildTask = nil
         isPaused = false
         pausedBuffer.removeAll()
         pendingPausedCount = 0
@@ -240,9 +402,11 @@ public final class RemoteLogTailStreamer: ObservableObject {
 
     public func clear() {
         lines.removeAll()
+        cachedFilteredLines.removeAll()
         pausedBuffer.removeAll()
         pendingPausedCount = 0
         droppedLineCount = 0
+        isFilterCacheDirty = false
     }
 
     // MARK: - Line Ingestion & Ring Buffer
@@ -284,10 +448,41 @@ public final class RemoteLogTailStreamer: ObservableObject {
 
     private func appendEntriesToRingBuffer(_ entries: [RemoteLogLine]) {
         lines.append(contentsOf: entries)
+        var evicted = false
         if lines.count > maxLines {
             let overflow = lines.count - maxLines
             lines.removeFirst(overflow)
             droppedLineCount += overflow
+            evicted = true
+        }
+
+        let trimmed = filterQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isFilterCacheDirty else { return }
+        if isRegexFilter && compiledRegex == nil { return }
+
+        if evicted {
+            if let minKeptID = lines.first?.id {
+                if let firstKeepIdx = cachedFilteredLines.firstIndex(where: { $0.id >= minKeptID }) {
+                    if firstKeepIdx > 0 {
+                        cachedFilteredLines.removeFirst(firstKeepIdx)
+                    }
+                } else {
+                    cachedFilteredLines.removeAll(keepingCapacity: true)
+                }
+            } else {
+                cachedFilteredLines.removeAll(keepingCapacity: true)
+            }
+        }
+
+        incrementalFilteredLineCount += entries.count
+        let newlyMatched = Self.filterEntries(
+            entries,
+            trimmedQuery: trimmed,
+            isRegex: isRegexFilter,
+            regex: compiledRegex
+        )
+        if !newlyMatched.isEmpty {
+            cachedFilteredLines.append(contentsOf: newlyMatched)
         }
     }
 

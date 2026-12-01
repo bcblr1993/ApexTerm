@@ -7,12 +7,12 @@ public final class AgentlessMonitor: Sendable {
     
     /// Script payload sent to remote Linux host over lightweight SSH channel
     public static let linuxProbeCommand = """
-    LC_ALL=C; export LC_ALL; cat /proc/stat /proc/meminfo /proc/net/dev 2>/dev/null; echo "---DF---"; df -kP / 2>/dev/null | tail -1; echo "---UPTIME---"; cat /proc/uptime 2>/dev/null; echo "---LOAD---"; cat /proc/loadavg 2>/dev/null; echo "---TOP---"; (ps -eo pid,user,%cpu,%mem,comm --sort=-%cpu 2>/dev/null || ps -eo pid,user,%cpu,%mem,comm 2>/dev/null || ps -o pid,user,rss,comm 2>/dev/null) | head -6; echo "---CPUMODEL---"; (grep -m1 "model name" /proc/cpuinfo 2>/dev/null || grep -m1 "Hardware" /proc/cpuinfo 2>/dev/null || uname -m) | cut -d: -f2 | sed 's/^[ \t]*//'; echo "---DISKTYPE---"; ROOT_DEV=$(df -P / 2>/dev/null | tail -1 | awk '{print $1}' | sed 's|/dev/||'); PARENT_DEV=$(echo "$ROOT_DEV" | sed -E 's/p?[0-9]+$//'); if [ -f "/sys/block/$PARENT_DEV/queue/rotational" ]; then if [ "$(cat /sys/block/$PARENT_DEV/queue/rotational 2>/dev/null)" = "0" ]; then if echo "$ROOT_DEV" | grep -q "nvme"; then echo "NVMe SSD"; else echo "SSD"; fi; else echo "HDD"; fi; elif echo "$ROOT_DEV" | grep -q "nvme"; then echo "NVMe SSD"; elif lsblk -d -n -o rota "/dev/$PARENT_DEV" 2>/dev/null | grep -q "0"; then echo "SSD"; elif lsblk -d -n -o rota "/dev/$PARENT_DEV" 2>/dev/null | grep -q "1"; then echo "HDD"; else echo "SSD"; fi
+    LC_ALL=C; export LC_ALL; cat /proc/stat /proc/meminfo /proc/net/dev 2>/dev/null; echo "---DISKSTATS---"; cat /proc/diskstats 2>/dev/null; echo "---DF---"; df -kPT 2>/dev/null || df -kP 2>/dev/null; echo "---UPTIME---"; cat /proc/uptime 2>/dev/null; echo "---LOAD---"; cat /proc/loadavg 2>/dev/null; echo "---TOP---"; (ps -eo pid,user,%cpu,%mem,comm --sort=-%cpu 2>/dev/null || ps -eo pid,user,%cpu,%mem,comm 2>/dev/null || ps -o pid,user,rss,comm 2>/dev/null) | head -6; echo "---CPUMODEL---"; (grep -m1 "model name" /proc/cpuinfo 2>/dev/null || grep -m1 "Hardware" /proc/cpuinfo 2>/dev/null || uname -m) | cut -d: -f2 | sed 's/^[ \t]*//'; echo "---DISKTYPE---"; ROOT_DEV=$(df -P / 2>/dev/null | tail -1 | awk '{print $1}' | sed 's|/dev/||'); PARENT_DEV=$(echo "$ROOT_DEV" | sed -E 's/p?[0-9]+$//'); if [ -f "/sys/block/$PARENT_DEV/queue/rotational" ]; then if [ "$(cat /sys/block/$PARENT_DEV/queue/rotational 2>/dev/null)" = "0" ]; then if echo "$ROOT_DEV" | grep -q "nvme"; then echo "NVMe SSD"; else echo "SSD"; fi; else echo "HDD"; fi; elif echo "$ROOT_DEV" | grep -q "nvme"; then echo "NVMe SSD"; elif lsblk -d -n -o rota "/dev/$PARENT_DEV" 2>/dev/null | grep -q "0"; then echo "SSD"; elif lsblk -d -n -o rota "/dev/$PARENT_DEV" 2>/dev/null | grep -q "1"; then echo "HDD"; else echo "SSD"; fi; if command -v nvidia-smi >/dev/null 2>&1; then echo "---GPU---"; nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null; fi
     """
     
     /// Script payload sent to remote macOS host
     public static let macosProbeCommand = """
-    LC_ALL=C; export LC_ALL; top -l 1 -n 0 -s 0 | grep -E "CPU usage|PhysMem"; echo "---SWAP---"; sysctl -n vm.swapusage 2>/dev/null; echo "---CORES---"; sysctl -n hw.ncpu 2>/dev/null || echo "8"; echo "---DF---"; df -kP / | tail -1; echo "---UPTIME---"; uptime; echo "---NET---"; netstat -ib -n 2>/dev/null | awk '$1 ~ /^en[0-9]+$/ && $3 ~ /^<Link#/ { rx += $(NF-4); tx += $(NF-1) } END { printf "en0 1500 <Link#1> 00:00:00:00:00:00 0 0 %.0f 0 0 %.0f 0\\n", rx, tx }'; echo "---TOP---"; ps -eo pid,user,%cpu,%mem,comm -r 2>/dev/null | head -6; echo "---CPUMODEL---"; sysctl -n machdep.cpu.brand_string 2>/dev/null || sysctl -n hw.model; echo "---DISKTYPE---"; if diskutil info / 2>/dev/null | grep -q "Solid State: *Yes"; then if diskutil info / 2>/dev/null | grep -E -q "Apple Fabric|PCI-Express|NVMe"; then echo "NVMe SSD"; else echo "SSD"; fi; else echo "HDD"; fi
+    LC_ALL=C; export LC_ALL; top -l 1 -n 0 -s 0 | grep -E "CPU usage|PhysMem"; echo "---SWAP---"; sysctl -n vm.swapusage 2>/dev/null; echo "---CORES---"; sysctl -n hw.ncpu 2>/dev/null || echo "8"; echo "---DF---"; df -kP 2>/dev/null; echo "---UPTIME---"; uptime; echo "---NET---"; netstat -ib -n 2>/dev/null | awk '$1 ~ /^en[0-9]+$/ && $3 ~ /^<Link#/ { rx += $(NF-4); tx += $(NF-1) } END { printf "en0 1500 <Link#1> 00:00:00:00:00:00 0 0 %.0f 0 0 %.0f 0\\n", rx, tx }'; echo "---TOP---"; ps -eo pid,user,%cpu,%mem,comm -r 2>/dev/null | head -6; echo "---CPUMODEL---"; sysctl -n machdep.cpu.brand_string 2>/dev/null || sysctl -n hw.model; echo "---DISKTYPE---"; if diskutil info / 2>/dev/null | grep -q "Solid State: *Yes"; then if diskutil info / 2>/dev/null | grep -E -q "Apple Fabric|PCI-Express|NVMe"; then echo "NVMe SSD"; else echo "SSD"; fi; else echo "HDD"; fi
     """
     
     /// Auto-detecting multi-OS probe command
@@ -24,6 +24,181 @@ public final class AgentlessMonitor: Sendable {
         \(linuxProbeCommand)
     fi
     """
+
+    // MARK: - Static/Dynamic Separation & Persistent Single-Stream Probe (v1.32.0)
+
+    public static let frameStartMarker = "===AETHER_FRAME_START==="
+    public static let frameEndMarker = "===AETHER_FRAME_END==="
+
+    /// One-time static hardware/OS probe executed once after connection establishment.
+    public static let staticProbeCommand = """
+    LC_ALL=C; export LC_ALL
+    echo "---OS---"
+    uname -s 2>/dev/null
+    uname -m 2>/dev/null
+    if [ "$(uname)" = "Darwin" ]; then
+        sw_vers -productName 2>/dev/null; sw_vers -productVersion 2>/dev/null
+        echo "---CORES---"
+        sysctl -n hw.ncpu 2>/dev/null || echo "8"
+        echo "---CPUMODEL---"
+        sysctl -n machdep.cpu.brand_string 2>/dev/null || sysctl -n hw.model 2>/dev/null
+        echo "---DISKTYPE---"
+        if diskutil info / 2>/dev/null | grep -q "Solid State: *Yes"; then
+            if diskutil info / 2>/dev/null | grep -E -q "Apple Fabric|PCI-Express|NVMe"; then echo "NVMe SSD"; else echo "SSD"; fi
+        else
+            echo "HDD"
+        fi
+    else
+        (grep -m1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"') || uname -rs 2>/dev/null
+        echo "---CORES---"
+        nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo "1"
+        echo "---CPUMODEL---"
+        (grep -m1 "model name" /proc/cpuinfo 2>/dev/null || grep -m1 "Hardware" /proc/cpuinfo 2>/dev/null || uname -m) | cut -d: -f2 | sed 's/^[ \t]*//'
+        echo "---DISKTYPE---"
+        ROOT_DEV=$(df -P / 2>/dev/null | tail -1 | awk '{print $1}' | sed 's|/dev/||')
+        PARENT_DEV=$(echo "$ROOT_DEV" | sed -E 's/p?[0-9]+$//')
+        if [ -f "/sys/block/$PARENT_DEV/queue/rotational" ]; then
+            if [ "$(cat /sys/block/$PARENT_DEV/queue/rotational 2>/dev/null)" = "0" ]; then
+                if echo "$ROOT_DEV" | grep -q "nvme"; then echo "NVMe SSD"; else echo "SSD"; fi
+            else
+                echo "HDD"
+            fi
+        elif echo "$ROOT_DEV" | grep -q "nvme"; then
+            echo "NVMe SSD"
+        elif lsblk -d -n -o rota "/dev/$PARENT_DEV" 2>/dev/null | grep -q "0"; then
+            echo "SSD"
+        elif lsblk -d -n -o rota "/dev/$PARENT_DEV" 2>/dev/null | grep -q "1"; then
+            echo "HDD"
+        else
+            echo "SSD"
+        fi
+        if command -v nvidia-smi >/dev/null 2>&1; then
+            echo "---GPUMODEL---"
+            nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1
+        fi
+    fi
+    """
+
+    /// Dynamic-only Linux metrics snippet (excludes static cpuinfo/lsblk queries).
+    public static let dynamicLinuxProbeSnippet = """
+    cat /proc/stat /proc/meminfo /proc/net/dev 2>/dev/null; echo "---DISKSTATS---"; cat /proc/diskstats 2>/dev/null; echo "---DF---"; df -kPT 2>/dev/null || df -kP 2>/dev/null; echo "---UPTIME---"; cat /proc/uptime 2>/dev/null; echo "---LOAD---"; cat /proc/loadavg 2>/dev/null; echo "---TOP---"; (ps -eo pid,user,%cpu,%mem,comm --sort=-%cpu 2>/dev/null || ps -eo pid,user,%cpu,%mem,comm 2>/dev/null || ps -o pid,user,rss,comm 2>/dev/null) | head -6; if command -v nvidia-smi >/dev/null 2>&1; then echo "---GPU---"; nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null; fi
+    """
+
+    /// Dynamic-only macOS metrics snippet (excludes static brand_string/diskutil queries).
+    public static let dynamicMacOSProbeSnippet = """
+    top -l 1 -n 0 -s 0 | grep -E "CPU usage|PhysMem"; echo "---SWAP---"; sysctl -n vm.swapusage 2>/dev/null; echo "---CORES---"; sysctl -n hw.ncpu 2>/dev/null || echo "8"; echo "---DF---"; df -kP 2>/dev/null; echo "---UPTIME---"; uptime; echo "---NET---"; netstat -ib -n 2>/dev/null | awk '$1 ~ /^en[0-9]+$/ && $3 ~ /^<Link#/ { rx += $(NF-4); tx += $(NF-1) } END { printf "en0 1500 <Link#1> 00:00:00:00:00:00 0 0 %.0f 0 0 %.0f 0\\n", rx, tx }'; echo "---TOP---"; ps -eo pid,user,%cpu,%mem,comm -r 2>/dev/null | head -6
+    """
+
+    /// One-shot dynamic probe used as fallback when persistent streaming is unavailable.
+    public static let dynamicAutoProbeCommand = """
+    LC_ALL=C; export LC_ALL
+    if [ "$(uname)" = "Darwin" ]; then
+        \(dynamicMacOSProbeSnippet)
+    else
+        \(dynamicLinuxProbeSnippet)
+    fi
+    """
+
+    /// Generates a persistent framed single-stream probe command (`===AETHER_FRAME_START===` / `===AETHER_FRAME_END===`)
+    /// with POSIX `trap` + broken-pipe `exit 0` guards so disconnecting the SSH pipe never leaves remote orphan loops.
+    public static func persistentStreamProbeCommand(intervalSeconds: Int = 2) -> String {
+        let interval = min(max(intervalSeconds, 1), 60)
+        return """
+        LC_ALL=C; export LC_ALL
+        trap 'exit 0' PIPE INT TERM HUP
+        OS_NAME=$(uname -s 2>/dev/null || echo Linux)
+        while :; do
+            printf '%s\\n' '\(frameStartMarker)' || exit 0
+            if [ "$OS_NAME" = "Darwin" ]; then
+                \(dynamicMacOSProbeSnippet)
+            else
+                \(dynamicLinuxProbeSnippet)
+            fi
+            printf '%s\\n' '\(frameEndMarker)' || exit 0
+            sleep \(interval) || exit 0
+        done
+        """
+    }
+
+    /// Parses output from `staticProbeCommand` into cached `StaticHostInfo`.
+    public static func parseStaticHostInfo(_ raw: String) -> StaticHostInfo {
+        var info = StaticHostInfo()
+        var currentSection = ""
+        var osLines: [String] = []
+        for rawLine in raw.split(separator: "\n", omittingEmptySubsequences: true) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if trimmed.hasPrefix("---") && trimmed.hasSuffix("---") {
+                currentSection = trimmed
+                continue
+            }
+            switch currentSection {
+            case "---OS---":
+                osLines.append(trimmed)
+            case "---CORES---":
+                if let c = Int(trimmed), c > 0 { info.cpuCores = c }
+            case "---CPUMODEL---":
+                if info.cpuModel.isEmpty { info.cpuModel = trimmed }
+            case "---DISKTYPE---":
+                if info.diskType.isEmpty {
+                    info.diskType = trimmed
+                    info.isSSD = !trimmed.contains("HDD")
+                }
+            case "---GPUMODEL---":
+                if info.gpuModel == nil { info.gpuModel = trimmed }
+            default:
+                break
+            }
+        }
+        if let firstOS = osLines.first {
+            if osLines.count >= 3 && firstOS == "Darwin" {
+                info.architecture = osLines[1]
+                info.osName = osLines.dropFirst(2).joined(separator: " ")
+            } else if osLines.count >= 2 {
+                info.architecture = osLines[1]
+                info.osName = osLines.count >= 3 ? osLines[2] : firstOS
+            } else {
+                info.osName = firstOS
+            }
+        }
+        return info
+    }
+
+    /// Incremental UTF-8 frame extractor for `persistentStreamProbeCommand` output.
+    public struct AgentlessFrameDecoder: Sendable {
+        private var buffer = ""
+        private static let maxBufferChars = 512 * 1024
+
+        public init() {}
+
+        public mutating func append(_ chunk: String) -> [String] {
+            guard !chunk.isEmpty else { return [] }
+            let normalized = chunk.contains("\r") ? chunk.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n") : chunk
+            buffer.append(normalized)
+            if buffer.count > Self.maxBufferChars {
+                buffer = String(buffer.suffix(Self.maxBufferChars / 2))
+            }
+
+            var frames: [String] = []
+            while let startRange = buffer.range(of: AgentlessMonitor.frameStartMarker) {
+                let payloadStart = startRange.upperBound
+                guard let endRange = buffer.range(of: AgentlessMonitor.frameEndMarker, range: payloadStart..<buffer.endIndex) else {
+                    // Discard any partial noise before the active frame start marker.
+                    if startRange.lowerBound > buffer.startIndex {
+                        buffer.removeSubrange(buffer.startIndex..<startRange.lowerBound)
+                    }
+                    break
+                }
+                let frameBody = String(buffer[payloadStart..<endRange.lowerBound])
+                    .trimmingCharacters(in: .newlines)
+                if !frameBody.isEmpty {
+                    frames.append(frameBody)
+                }
+                buffer.removeSubrange(buffer.startIndex..<endRange.upperBound)
+            }
+            return frames
+        }
+    }
     
     /// Full process inspection command returning Top 45 processes with complete attributes (including BusyBox/POSIX fallbacks)
     public static let processInspectorProbeCommand = """
@@ -519,51 +694,104 @@ public final class AgentlessMonitor: Sendable {
             self.smoothedTxRate = smoothedTxRate
         }
     }
-    
+
+    // Previous Disk I/O state for calculating deltas from `/proc/diskstats`
+    public struct DiskIOTickState: Sendable {
+        public let sectorsRead: UInt64
+        public let sectorsWritten: UInt64
+        public let readsCompleted: UInt64
+        public let writesCompleted: UInt64
+        public let timestamp: Date
+        public let remoteUptime: Double
+        public let smoothedReadBytesPerSec: Double
+        public let smoothedWriteBytesPerSec: Double
+        public let deviceCount: Int
+
+        public init(
+            sectorsRead: UInt64 = 0,
+            sectorsWritten: UInt64 = 0,
+            readsCompleted: UInt64 = 0,
+            writesCompleted: UInt64 = 0,
+            timestamp: Date = Date(),
+            remoteUptime: Double = 0,
+            smoothedReadBytesPerSec: Double = 0,
+            smoothedWriteBytesPerSec: Double = 0,
+            deviceCount: Int = 0
+        ) {
+            self.sectorsRead = sectorsRead
+            self.sectorsWritten = sectorsWritten
+            self.readsCompleted = readsCompleted
+            self.writesCompleted = writesCompleted
+            self.timestamp = timestamp
+            self.remoteUptime = remoteUptime
+            self.smoothedReadBytesPerSec = smoothedReadBytesPerSec
+            self.smoothedWriteBytesPerSec = smoothedWriteBytesPerSec
+            self.deviceCount = deviceCount
+        }
+    }
+
+    private static let virtualFilesystems: Set<String> = [
+        "tmpfs", "devtmpfs", "overlay", "squashfs", "proc", "sysfs",
+        "udev", "devfs", "cgroup", "cgroup2", "pstore", "bpf",
+        "tracefs", "debugfs", "securityfs", "fusectl", "configfs",
+        "hugetlbfs", "mqueue", "ramfs", "devpts", "autofs", "efivarfs",
+        "binfmt_misc", "nsfs", "rpc_pipefs", "none"
+    ]
+
     /// Auto-detects Linux vs macOS and parses accordingly
     public func parseOutput(
         _ raw: String,
         prevCpu: inout CpuTickState?,
         prevNet: inout NetTickState?
     ) -> ServerMetricsSnapshot {
+        var ignoredDiskIO: DiskIOTickState? = nil
+        return parseOutput(raw, prevCpu: &prevCpu, prevNet: &prevNet, prevDiskIO: &ignoredDiskIO, staticInfo: nil)
+    }
+
+    /// Auto-detects Linux vs macOS and parses with optional disk I/O tick state and cached static host metadata.
+    public func parseOutput(
+        _ raw: String,
+        prevCpu: inout CpuTickState?,
+        prevNet: inout NetTickState?,
+        prevDiskIO: inout DiskIOTickState?,
+        staticInfo: StaticHostInfo? = nil
+    ) -> ServerMetricsSnapshot {
         if raw.contains("CPU usage:") || raw.contains("PhysMem:") {
-            return parseMacOSOutput(raw, prevNet: &prevNet)
+            return parseMacOSOutput(raw, prevNet: &prevNet, staticInfo: staticInfo)
         } else {
-            return parseLinuxOutput(raw, prevCpu: &prevCpu, prevNet: &prevNet)
+            return parseLinuxOutput(raw, prevCpu: &prevCpu, prevNet: &prevNet, prevDiskIO: &prevDiskIO, staticInfo: staticInfo)
         }
     }
     
     /// Parse macOS probe stdout into ServerMetricsSnapshot
     public func parseMacOSOutput(
         _ raw: String,
-        prevNet: inout NetTickState?
+        prevNet: inout NetTickState?,
+        staticInfo: StaticHostInfo? = nil
     ) -> ServerMetricsSnapshot {
         var cpuPercent = 0.0
-        var cpuCores = 8
-        var cpuModel = ""
+        var cpuCores = staticInfo?.cpuCores ?? 0
+        if cpuCores <= 0 { cpuCores = 8 }
+        var cpuModel = staticInfo?.cpuModel ?? ""
         var memTotal: UInt64 = 0
         var memUsed: UInt64 = 0
         var swapTotal: UInt64 = 0
         var swapUsed: UInt64 = 0
         var netRxTotal: UInt64 = 0
         var netTxTotal: UInt64 = 0
-        var diskTotal: UInt64 = 0
-        var diskUsed: UInt64 = 0
-        var diskDevice = ""
-        var diskMountPoint = "/"
-        var diskType = ""
-        var isSSD = true
+        var diskType = staticInfo?.diskType ?? ""
+        var isSSD = staticInfo?.isSSD ?? true
+        var parsedDiskRows: [(filesystem: String, mountPoint: String, totalBytes: UInt64, usedBytes: UInt64)] = []
         var load1 = 0.0
         var load5 = 0.0
         var load15 = 0.0
         var uptime: UInt64 = 0
         var topProcesses: [ProcessMetricItem] = []
         
-        let lines = raw.components(separatedBy: "\n")
         var currentSection = ""
         
-        for line in lines {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
+        for rawLine in raw.split(separator: "\n", omittingEmptySubsequences: true) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty { continue }
             
             if trimmed.hasPrefix("---") && trimmed.hasSuffix("---") {
@@ -572,38 +800,33 @@ public final class AgentlessMonitor: Sendable {
             }
             
             if currentSection == "---CPUMODEL---" {
-                if cpuModel.isEmpty && !trimmed.isEmpty {
+                if cpuModel.isEmpty || cpuModel == (staticInfo?.cpuModel ?? "") {
                     cpuModel = trimmed
                 }
                 continue
             }
             
             if currentSection == "---DISKTYPE---" {
-                if diskType.isEmpty && !trimmed.isEmpty {
-                    diskType = trimmed
-                    isSSD = !trimmed.contains("HDD")
-                }
+                diskType = trimmed
+                isSSD = !trimmed.contains("HDD")
                 continue
             }
             
             if trimmed.hasPrefix("CPU usage:") {
-                // Example: CPU usage: 7.82% user, 11.38% sys, 80.78% idle
                 if let idleRange = trimmed.range(of: "% idle") {
                     let beforeIdle = trimmed[..<idleRange.lowerBound]
                     if let lastSpace = beforeIdle.lastIndex(of: " ") {
-                        let idleStr = String(beforeIdle[lastSpace...]).trimmingCharacters(in: .whitespaces)
+                        let idleStr = beforeIdle[lastSpace...].trimmingCharacters(in: .whitespaces)
                         if let idleVal = Double(idleStr) {
                             cpuPercent = max(0.0, min(100.0, 100.0 - idleVal))
                         }
                     }
                 }
             } else if trimmed.hasPrefix("PhysMem:") {
-                // Example: PhysMem: 15G used (1740M wired, 2732M compressor), 182M unused.
                 memUsed = parseMemUnit(trimmed, keyword: "used")
                 let unused = parseMemUnit(trimmed, keyword: "unused")
                 memTotal = memUsed + unused
             } else if currentSection == "---SWAP---" || (trimmed.contains("total =") && trimmed.contains("used =")) {
-                // Example: total = 2048.00M  used = 512.25M  free = 1535.75M  (encrypted)
                 swapTotal = parseSwapKeyword(trimmed, keyword: "total =")
                 swapUsed = parseSwapKeyword(trimmed, keyword: "used =")
             } else if currentSection == "---CORES---" {
@@ -611,22 +834,13 @@ public final class AgentlessMonitor: Sendable {
                     cpuCores = c
                 }
             } else if currentSection == "---DF---" {
-                let parts = trimmed.split(whereSeparator: { $0.isWhitespace })
-                if parts.count >= 4 {
-                    diskDevice = String(parts[0])
-                    if parts.count >= 6 {
-                        diskMountPoint = String(parts[5])
-                    }
-                    if let total1K = UInt64(parts[1]), let used1K = UInt64(parts[2]) {
-                        diskTotal = total1K * 1024
-                        diskUsed = used1K * 1024
-                    }
+                if let row = Self.parseDFLine(String(rawLine), isMacOS: true) {
+                    parsedDiskRows.append(row)
                 }
             } else if currentSection == "---UPTIME---" {
-                // Example: 6:51 up 6 days, 22:50, 3 users, load averages: 1.16 1.13 1.15
                 if let loadRange = trimmed.range(of: "load averages:") ?? trimmed.range(of: "load average:") {
                     let loadsStr = trimmed[loadRange.upperBound...].trimmingCharacters(in: .whitespaces)
-                    let loads = loadsStr.components(separatedBy: " ").filter { !$0.isEmpty }
+                    let loads = loadsStr.split(separator: " ", omittingEmptySubsequences: true)
                     if loads.count >= 3 {
                         load1 = Double(loads[0].replacingOccurrences(of: ",", with: "")) ?? 0.0
                         load5 = Double(loads[1].replacingOccurrences(of: ",", with: "")) ?? 0.0
@@ -635,7 +849,6 @@ public final class AgentlessMonitor: Sendable {
                 }
                 uptime = parseMacOSUptime(trimmed)
             } else if currentSection == "---NET---" {
-                // Example: en0 1500 <Link#6> 14:98:77:5a:b4:d5 48176988 0 46142541246 20691726 0 5206320117 0
                 let parts = trimmed.split(whereSeparator: { $0.isWhitespace })
                 if parts.count >= 10 {
                     let rxIdx = parts.count >= 11 ? parts.count - 5 : 6
@@ -658,7 +871,6 @@ public final class AgentlessMonitor: Sendable {
             }
         }
         
-        // Calculate network rate with smooth EMA filter
         var rxRate = 0.0
         var txRate = 0.0
         let now = Date()
@@ -688,11 +900,9 @@ public final class AgentlessMonitor: Sendable {
             isSSD = true
         }
         
-        let rootPartition = DiskPartitionItem(
-            filesystem: diskDevice.isEmpty ? "/dev/disk3s1s1" : diskDevice,
-            mountPoint: diskMountPoint,
-            totalBytes: diskTotal,
-            usedBytes: diskUsed,
+        let (partitions, rootRow) = Self.finalizeDiskPartitions(
+            parsedDiskRows,
+            defaultFilesystem: "/dev/disk3s1s1",
             isSSD: isSSD,
             diskType: diskType
         )
@@ -709,25 +919,26 @@ public final class AgentlessMonitor: Sendable {
             swapUsedBytes: swapUsed,
             networkRxBytesPerSec: rxRate,
             networkTxBytesPerSec: txRate,
-            diskTotalBytes: diskTotal,
-            diskUsedBytes: diskUsed,
-            diskDevice: diskDevice,
-            diskMountPoint: diskMountPoint,
+            diskTotalBytes: rootRow.totalBytes,
+            diskUsedBytes: rootRow.usedBytes,
+            diskDevice: parsedDiskRows.isEmpty ? "" : rootRow.filesystem,
+            diskMountPoint: rootRow.mountPoint,
             diskType: diskType,
             isSSD: isSSD,
-            disks: [rootPartition],
+            disks: partitions,
             loadAvg1m: load1,
             loadAvg5m: load5,
             loadAvg15m: load15,
             uptimeSeconds: uptime,
-            topProcesses: topProcesses
+            topProcesses: topProcesses,
+            osName: staticInfo?.osName.isEmpty == false ? staticInfo?.osName : nil,
+            architecture: staticInfo?.architecture.isEmpty == false ? staticInfo?.architecture : nil
         )
     }
     
     private func parseMemUnit(_ text: String, keyword: String) -> UInt64 {
         guard let range = text.range(of: keyword) else { return 0 }
         let sub = text[..<range.lowerBound].trimmingCharacters(in: .whitespaces)
-        // Find digits before unit like 15G or 182M
         var numStr = ""
         var unit = "M"
         for char in sub.reversed() {
@@ -794,261 +1005,762 @@ public final class AgentlessMonitor: Sendable {
         return daysSec + subDaySec
     }
     
-    /// Parse Linux probe stdout into ServerMetricsSnapshot
+    private static let virtualFilesystemBytes: [[UInt8]] = [
+        Array("tmpfs".utf8), Array("devtmpfs".utf8), Array("overlay".utf8), Array("squashfs".utf8),
+        Array("proc".utf8), Array("sysfs".utf8), Array("udev".utf8), Array("devfs".utf8),
+        Array("cgroup".utf8), Array("cgroup2".utf8), Array("pstore".utf8), Array("bpf".utf8),
+        Array("tracefs".utf8), Array("debugfs".utf8), Array("securityfs".utf8), Array("fusectl".utf8),
+        Array("configfs".utf8), Array("hugetlbfs".utf8), Array("mqueue".utf8), Array("ramfs".utf8),
+        Array("devpts".utf8), Array("autofs".utf8), Array("efivarfs".utf8), Array("binfmt_misc".utf8),
+        Array("nsfs".utf8), Array("rpc_pipefs".utf8), Array("none".utf8)
+    ]
+
+    @inline(__always)
+    private static func sliceString(_ buf: UnsafeBufferPointer<UInt8>, _ start: Int, _ end: Int) -> String {
+        String(decoding: UnsafeBufferPointer(rebasing: buf[start..<end]), as: UTF8.self)
+    }
+
+    @inline(__always)
+    private static func trimASCIIBytes(_ buf: UnsafeBufferPointer<UInt8>, _ start: inout Int, _ end: inout Int) {
+        while start < end {
+            let b = buf[start]
+            if b == 0x20 || b == 0x09 || b == 0x0D { start &+= 1 } else { break }
+        }
+        while end > start {
+            let b = buf[end &- 1]
+            if b == 0x20 || b == 0x09 || b == 0x0D { end &-= 1 } else { break }
+        }
+    }
+
+    @inline(__always)
+    private static func nextASCIIToken(_ buf: UnsafeBufferPointer<UInt8>, pos: inout Int, end: Int) -> (Int, Int)? {
+        while pos < end {
+            let b = buf[pos]
+            if b == 0x20 || b == 0x09 || b == 0x0D { pos &+= 1 } else { break }
+        }
+        guard pos < end else { return nil }
+        let tokStart = pos
+        while pos < end {
+            let b = buf[pos]
+            if b == 0x20 || b == 0x09 || b == 0x0D { break }
+            pos &+= 1
+        }
+        return (tokStart, pos)
+    }
+
+    @inline(__always)
+    private static func nextNetToken(_ buf: UnsafeBufferPointer<UInt8>, pos: inout Int, end: Int) -> (Int, Int)? {
+        while pos < end {
+            let b = buf[pos]
+            if b == 0x20 || b == 0x09 || b == 0x0D || b == 0x3A { pos &+= 1 } else { break }
+        }
+        guard pos < end else { return nil }
+        let tokStart = pos
+        while pos < end {
+            let b = buf[pos]
+            if b == 0x20 || b == 0x09 || b == 0x0D || b == 0x3A { break }
+            pos &+= 1
+        }
+        return (tokStart, pos)
+    }
+
+    @inline(__always)
+    private static func parseASCIIUInt64(_ buf: UnsafeBufferPointer<UInt8>, _ start: Int, _ end: Int) -> UInt64? {
+        guard start < end else { return nil }
+        var value: UInt64 = 0
+        var i = start
+        if end - start > 19 {
+            return UInt64(sliceString(buf, start, end))
+        }
+        while i < end {
+            let d = buf[i] &- 48
+            if d > 9 { return nil }
+            value = value &* 10 &+ UInt64(d)
+            i &+= 1
+        }
+        return value
+    }
+
+    @inline(__always)
+    private static func bytesEqual(_ buf: UnsafeBufferPointer<UInt8>, _ start: Int, _ end: Int, _ target: StaticString) -> Bool {
+        let len = target.utf8CodeUnitCount
+        guard end - start == len else { return false }
+        return target.withUTF8Buffer { tBuf in
+            for i in 0..<len {
+                if buf[start &+ i] != tBuf[i] { return false }
+            }
+            return true
+        }
+    }
+
+    @inline(__always)
+    private static func bytesHasPrefix(_ buf: UnsafeBufferPointer<UInt8>, _ start: Int, _ end: Int, _ prefix: StaticString) -> Bool {
+        let len = prefix.utf8CodeUnitCount
+        guard end - start >= len else { return false }
+        return prefix.withUTF8Buffer { pBuf in
+            for i in 0..<len {
+                if buf[start &+ i] != pBuf[i] { return false }
+            }
+            return true
+        }
+    }
+
+    @inline(__always)
+    private static func isVirtualFilesystemBytes(_ buf: UnsafeBufferPointer<UInt8>, _ start: Int, _ end: Int) -> Bool {
+        let len = end - start
+        for vfs in virtualFilesystemBytes {
+            if vfs.count != len { continue }
+            var match = true
+            for i in 0..<len {
+                var b = buf[start &+ i]
+                if b >= 65 && b <= 90 { b &+= 32 }
+                if b != vfs[i] { match = false; break }
+            }
+            if match { return true }
+        }
+        return false
+    }
+
+    /// Parse Linux probe stdout into ServerMetricsSnapshot (preserving 2-inout signature for callers/benchmarks)
     public func parseLinuxOutput(
         _ raw: String,
         prevCpu: inout CpuTickState?,
         prevNet: inout NetTickState?
     ) -> ServerMetricsSnapshot {
-        var cpuPercent = 0.0
-        var cpuCores = 0
-        var cpuModel = ""
-        var memTotal: UInt64 = 0
-        var memAvailable: UInt64 = 0
-        var memFree: UInt64 = 0
-        var memBuffers: UInt64 = 0
-        var memCached: UInt64 = 0
-        var swapTotal: UInt64 = 0
-        var swapFree: UInt64 = 0
-        var netRxTotal: UInt64 = 0
-        var netTxTotal: UInt64 = 0
-        var diskTotal: UInt64 = 0
-        var diskUsed: UInt64 = 0
-        var diskDevice = ""
-        var diskMountPoint = "/"
-        var diskType = ""
-        var isSSD = true
-        var load1 = 0.0
-        var load5 = 0.0
-        var load15 = 0.0
-        var uptime: UInt64 = 0
-        var uptimeExact: Double = 0.0
-        var topProcesses: [ProcessMetricItem] = []
-        
-        let lines = raw.components(separatedBy: "\n")
-        var currentSection = ""
-        
-        for line in lines {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty { continue }
-            
-            if trimmed.hasPrefix("---") && trimmed.hasSuffix("---") {
-                currentSection = trimmed
-                continue
+        var ignoredDiskIO: DiskIOTickState? = nil
+        return parseLinuxOutput(raw, prevCpu: &prevCpu, prevNet: &prevNet, prevDiskIO: &ignoredDiskIO, staticInfo: nil)
+    }
+
+    /// Parse Linux probe stdout into ServerMetricsSnapshot with optional disk I/O delta tracking & cached static metadata.
+    public func parseLinuxOutput(
+        _ raw: String,
+        prevCpu: inout CpuTickState?,
+        prevNet: inout NetTickState?,
+        prevDiskIO: inout DiskIOTickState?,
+        staticInfo: StaticHostInfo? = nil
+    ) -> ServerMetricsSnapshot {
+        var mutableRaw = raw
+        var nextCpu = prevCpu
+        var nextNet = prevNet
+        var nextDiskIO = prevDiskIO
+
+        let snapshot = mutableRaw.withUTF8 { buf -> ServerMetricsSnapshot in
+            var cpuPercent = 0.0
+            var cpuCores = 0
+            var cpuModel = staticInfo?.cpuModel ?? ""
+            var memTotal: UInt64 = 0
+            var memAvailable: UInt64 = 0
+            var memFree: UInt64 = 0
+            var memBuffers: UInt64 = 0
+            var memCached: UInt64 = 0
+            var swapTotal: UInt64 = 0
+            var swapFree: UInt64 = 0
+            var netRxTotal: UInt64 = 0
+            var netTxTotal: UInt64 = 0
+            var diskType = staticInfo?.diskType ?? ""
+            var isSSD = staticInfo?.isSSD ?? true
+            var parsedDiskRows: [(filesystem: String, mountPoint: String, totalBytes: UInt64, usedBytes: UInt64)] = []
+            var load1 = 0.0
+            var load5 = 0.0
+            var load15 = 0.0
+            var uptime: UInt64 = 0
+            var uptimeExact: Double = 0.0
+            var topProcesses: [ProcessMetricItem] = []
+            var gpus: [GPUMetricItem] = []
+
+            var wholeDiskCount = 0
+            var wholeReads: UInt64 = 0
+            var wholeSectorsRead: UInt64 = 0
+            var wholeWrites: UInt64 = 0
+            var wholeSectorsWritten: UInt64 = 0
+            var partDiskCount = 0
+            var partReads: UInt64 = 0
+            var partSectorsRead: UInt64 = 0
+            var partWrites: UInt64 = 0
+            var partSectorsWritten: UInt64 = 0
+
+            enum Section {
+                case root, cpuModel, diskType, diskStats, gpu, top, df, uptime, load, other
             }
-            
-            if currentSection == "---CPUMODEL---" {
-                if cpuModel.isEmpty && !trimmed.isEmpty {
-                    cpuModel = trimmed
+            var section: Section = .root
+
+            let totalBytes = buf.count
+            var cursor = 0
+            while cursor < totalBytes {
+                var lineEnd = cursor
+                while lineEnd < totalBytes && buf[lineEnd] != 0x0A {
+                    lineEnd &+= 1
                 }
-                continue
-            }
-            
-            if currentSection == "---DISKTYPE---" {
-                if diskType.isEmpty && !trimmed.isEmpty {
-                    diskType = trimmed
-                    isSSD = !trimmed.contains("HDD")
+                var s = cursor
+                var e = lineEnd
+                cursor = lineEnd &+ 1
+
+                Self.trimASCIIBytes(buf, &s, &e)
+                guard s < e else { continue }
+
+                let len = e &- s
+                if len >= 6
+                    && buf[s] == 0x2D && buf[s &+ 1] == 0x2D && buf[s &+ 2] == 0x2D
+                    && buf[e &- 1] == 0x2D && buf[e &- 2] == 0x2D && buf[e &- 3] == 0x2D {
+                    if Self.bytesEqual(buf, s, e, "---CPUMODEL---") { section = .cpuModel }
+                    else if Self.bytesEqual(buf, s, e, "---DISKTYPE---") { section = .diskType }
+                    else if Self.bytesEqual(buf, s, e, "---DISKSTATS---") { section = .diskStats }
+                    else if Self.bytesEqual(buf, s, e, "---GPU---") { section = .gpu }
+                    else if Self.bytesEqual(buf, s, e, "---TOP---") { section = .top }
+                    else if Self.bytesEqual(buf, s, e, "---DF---") { section = .df }
+                    else if Self.bytesEqual(buf, s, e, "---UPTIME---") { section = .uptime }
+                    else if Self.bytesEqual(buf, s, e, "---LOAD---") { section = .load }
+                    else { section = .other }
+                    continue
                 }
-                continue
-            }
-            
-            if currentSection == "---TOP---" {
-                let parts = trimmed.split(whereSeparator: { $0.isWhitespace })
-                if parts.count >= 5 {
-                    if parts[0] == "PID" || parts[0] == "pid" { continue }
-                    if let pid = Int(parts[0]),
-                       let cpu = Double(parts[2]),
-                       let mem = Double(parts[3]) {
-                        let user = String(parts[1])
-                        let cmd = parts.dropFirst(4).joined(separator: " ")
-                        topProcesses.append(ProcessMetricItem(pid: pid, user: user, cpuPercent: cpu, memPercent: mem, command: cmd))
+
+                switch section {
+                case .cpuModel:
+                    if cpuModel.isEmpty || cpuModel == (staticInfo?.cpuModel ?? "") {
+                        cpuModel = Self.sliceString(buf, s, e)
                     }
-                } else if parts.count == 4,
-                          parts[0] != "PID", parts[0] != "pid",
-                          let pid = Int(parts[0]),
-                          Double(parts[2]) != nil {
-                    // BusyBox fallback: pid,user,rss,comm
-                    let user = String(parts[1])
-                    let cmd = String(parts[3])
-                    topProcesses.append(ProcessMetricItem(pid: pid, user: user, cpuPercent: 0.0, memPercent: 0.0, command: cmd))
-                }
-                continue
-            }
-            
-            if currentSection == "---DF---" {
-                let parts = trimmed.split(whereSeparator: { $0.isWhitespace })
-                if parts.count >= 4 {
-                    // Filesystem 1K-blocks Used Available Use% Mounted on
-                    diskDevice = String(parts[0])
-                    if parts.count >= 6 {
-                        diskMountPoint = String(parts[5])
+                case .diskType:
+                    let str = Self.sliceString(buf, s, e)
+                    diskType = str
+                    isSSD = !str.contains("HDD")
+                case .diskStats:
+                    var p = s
+                    guard Self.nextASCIIToken(buf, pos: &p, end: e) != nil,
+                          Self.nextASCIIToken(buf, pos: &p, end: e) != nil,
+                          let dev = Self.nextASCIIToken(buf, pos: &p, end: e),
+                          let tReads = Self.nextASCIIToken(buf, pos: &p, end: e),
+                          Self.nextASCIIToken(buf, pos: &p, end: e) != nil,
+                          let tSecRead = Self.nextASCIIToken(buf, pos: &p, end: e),
+                          Self.nextASCIIToken(buf, pos: &p, end: e) != nil,
+                          let tWrites = Self.nextASCIIToken(buf, pos: &p, end: e),
+                          Self.nextASCIIToken(buf, pos: &p, end: e) != nil,
+                          let tSecWritten = Self.nextASCIIToken(buf, pos: &p, end: e),
+                          let reads = Self.parseASCIIUInt64(buf, tReads.0, tReads.1),
+                          let secRead = Self.parseASCIIUInt64(buf, tSecRead.0, tSecRead.1),
+                          let writes = Self.parseASCIIUInt64(buf, tWrites.0, tWrites.1),
+                          let secWritten = Self.parseASCIIUInt64(buf, tSecWritten.0, tSecWritten.1) else {
+                        continue
                     }
-                    if let total1K = UInt64(parts[1]), let used1K = UInt64(parts[2]) {
-                        diskTotal = total1K * 1024
-                        diskUsed = used1K * 1024
+                    if Self.isIgnoredDiskStatDeviceBytes(buf, dev.0, dev.1) { continue }
+                    if Self.isWholeBlockDeviceBytes(buf, dev.0, dev.1) {
+                        wholeDiskCount &+= 1
+                        wholeReads &+= reads
+                        wholeSectorsRead &+= secRead
+                        wholeWrites &+= writes
+                        wholeSectorsWritten &+= secWritten
+                    } else {
+                        partDiskCount &+= 1
+                        partReads &+= reads
+                        partSectorsRead &+= secRead
+                        partWrites &+= writes
+                        partSectorsWritten &+= secWritten
                     }
-                }
-                continue
-            }
-            
-            if currentSection == "---UPTIME---" {
-                let parts = trimmed.split(whereSeparator: { $0.isWhitespace })
-                if let upSec = parts.first, let val = Double(upSec) {
-                    uptime = UInt64(val)
-                    uptimeExact = val
-                }
-                continue
-            }
-            
-            if currentSection == "---LOAD---" {
-                let parts = trimmed.split(whereSeparator: { $0.isWhitespace })
-                if parts.count >= 3 {
-                    load1 = Double(parts[0]) ?? 0.0
-                    load5 = Double(parts[1]) ?? 0.0
-                    load15 = Double(parts[2]) ?? 0.0
-                }
-                continue
-            }
-            
-            // Default section: /proc/stat, /proc/meminfo, /proc/net/dev
-            if trimmed.hasPrefix("cpu ") {
-                let parts = trimmed.split(whereSeparator: { $0.isWhitespace })
-                if parts.count >= 5 {
-                    let user = UInt64(parts[1]) ?? 0
-                    let nice = UInt64(parts[2]) ?? 0
-                    let system = UInt64(parts[3]) ?? 0
-                    let idle = UInt64(parts[4]) ?? 0
-                    let iowait = parts.count > 5 ? (UInt64(parts[5]) ?? 0) : 0
-                    let irq = parts.count > 6 ? (UInt64(parts[6]) ?? 0) : 0
-                    let softirq = parts.count > 7 ? (UInt64(parts[7]) ?? 0) : 0
-                    let steal = parts.count > 8 ? (UInt64(parts[8]) ?? 0) : 0
-                    
-                    let idleTime = idle + iowait
-                    let nonIdleTime = user + nice + system + irq + softirq + steal
-                    let totalTime = idleTime + nonIdleTime
-                    
-                    if let prev = prevCpu, totalTime > prev.total, idleTime >= prev.idle {
-                        let totalDelta = totalTime - prev.total
-                        let idleDelta = idleTime - prev.idle
-                        if totalDelta > 0 && totalDelta >= idleDelta {
-                            cpuPercent = Double(totalDelta - idleDelta) / Double(totalDelta) * 100.0
+                case .gpu:
+                    if let gpu = Self.parseNvidiaSMIBytes(buf, s, e) {
+                        gpus.append(gpu)
+                    }
+                case .top:
+                    var p = s
+                    guard let t0 = Self.nextASCIIToken(buf, pos: &p, end: e),
+                          let t1 = Self.nextASCIIToken(buf, pos: &p, end: e),
+                          let t2 = Self.nextASCIIToken(buf, pos: &p, end: e),
+                          let t3 = Self.nextASCIIToken(buf, pos: &p, end: e) else { continue }
+                    if Self.bytesEqual(buf, t0.0, t0.1, "PID") || Self.bytesEqual(buf, t0.0, t0.1, "pid") { continue }
+                    guard let pid = Int(Self.sliceString(buf, t0.0, t0.1)) else { continue }
+                    if let t4 = Self.nextASCIIToken(buf, pos: &p, end: e) {
+                        if let cpu = Double(Self.sliceString(buf, t2.0, t2.1)),
+                           let mem = Double(Self.sliceString(buf, t3.0, t3.1)) {
+                            let user = Self.sliceString(buf, t1.0, t1.1)
+                            let cmd = Self.sliceString(buf, t4.0, e)
+                            topProcesses.append(ProcessMetricItem(pid: pid, user: user, cpuPercent: cpu, memPercent: mem, command: cmd))
+                        }
+                    } else if Double(Self.sliceString(buf, t2.0, t2.1)) != nil {
+                        let user = Self.sliceString(buf, t1.0, t1.1)
+                        let cmd = Self.sliceString(buf, t3.0, t3.1)
+                        topProcesses.append(ProcessMetricItem(pid: pid, user: user, cpuPercent: 0.0, memPercent: 0.0, command: cmd))
+                    }
+                case .df:
+                    if let row = Self.parseDFBytes(buf, s, e, isMacOS: false) {
+                        parsedDiskRows.append(row)
+                    }
+                case .uptime:
+                    var p = s
+                    if let t0 = Self.nextASCIIToken(buf, pos: &p, end: e),
+                       let val = Double(Self.sliceString(buf, t0.0, t0.1)) {
+                        uptime = UInt64(val)
+                        uptimeExact = val
+                    }
+                case .load:
+                    var p = s
+                    if let t0 = Self.nextASCIIToken(buf, pos: &p, end: e),
+                       let t1 = Self.nextASCIIToken(buf, pos: &p, end: e),
+                       let t2 = Self.nextASCIIToken(buf, pos: &p, end: e) {
+                        load1 = Double(Self.sliceString(buf, t0.0, t0.1)) ?? 0.0
+                        load5 = Double(Self.sliceString(buf, t1.0, t1.1)) ?? 0.0
+                        load15 = Double(Self.sliceString(buf, t2.0, t2.1)) ?? 0.0
+                    }
+                case .other:
+                    continue
+                case .root:
+                    if len >= 4 && buf[s] == 0x63 && buf[s &+ 1] == 0x70 && buf[s &+ 2] == 0x75 { // "cpu"
+                        let b3 = buf[s &+ 3]
+                        if b3 == 0x20 || b3 == 0x09 {
+                            var p = s &+ 4
+                            if let t1 = Self.nextASCIIToken(buf, pos: &p, end: e),
+                               let t2 = Self.nextASCIIToken(buf, pos: &p, end: e),
+                               let t3 = Self.nextASCIIToken(buf, pos: &p, end: e),
+                               let t4 = Self.nextASCIIToken(buf, pos: &p, end: e) {
+                                let user = Self.parseASCIIUInt64(buf, t1.0, t1.1) ?? 0
+                                let nice = Self.parseASCIIUInt64(buf, t2.0, t2.1) ?? 0
+                                let system = Self.parseASCIIUInt64(buf, t3.0, t3.1) ?? 0
+                                let idle = Self.parseASCIIUInt64(buf, t4.0, t4.1) ?? 0
+                                let iowait = Self.nextASCIIToken(buf, pos: &p, end: e).flatMap { Self.parseASCIIUInt64(buf, $0.0, $0.1) } ?? 0
+                                let irq = Self.nextASCIIToken(buf, pos: &p, end: e).flatMap { Self.parseASCIIUInt64(buf, $0.0, $0.1) } ?? 0
+                                let softirq = Self.nextASCIIToken(buf, pos: &p, end: e).flatMap { Self.parseASCIIUInt64(buf, $0.0, $0.1) } ?? 0
+                                let steal = Self.nextASCIIToken(buf, pos: &p, end: e).flatMap { Self.parseASCIIUInt64(buf, $0.0, $0.1) } ?? 0
+
+                                let idleTime = idle &+ iowait
+                                let nonIdleTime = user &+ nice &+ system &+ irq &+ softirq &+ steal
+                                let totalTime = idleTime &+ nonIdleTime
+
+                                if let prev = nextCpu, totalTime > prev.total, idleTime >= prev.idle {
+                                    let totalDelta = totalTime - prev.total
+                                    let idleDelta = idleTime - prev.idle
+                                    if totalDelta > 0 && totalDelta >= idleDelta {
+                                        cpuPercent = Double(totalDelta - idleDelta) / Double(totalDelta) * 100.0
+                                    }
+                                }
+                                nextCpu = CpuTickState(idle: idleTime, total: totalTime)
+                            }
+                        } else if b3 >= 48 && b3 <= 57 {
+                            cpuCores &+= 1
+                        }
+                    } else if Self.bytesHasPrefix(buf, s, e, "MemTotal:") {
+                        memTotal = Self.parseMeminfoKbBytes(buf, s &+ 9, e)
+                    } else if Self.bytesHasPrefix(buf, s, e, "MemAvailable:") {
+                        memAvailable = Self.parseMeminfoKbBytes(buf, s &+ 13, e)
+                    } else if Self.bytesHasPrefix(buf, s, e, "MemFree:") {
+                        memFree = Self.parseMeminfoKbBytes(buf, s &+ 8, e)
+                    } else if Self.bytesHasPrefix(buf, s, e, "Buffers:") {
+                        memBuffers = Self.parseMeminfoKbBytes(buf, s &+ 8, e)
+                    } else if Self.bytesHasPrefix(buf, s, e, "Cached:") {
+                        memCached = Self.parseMeminfoKbBytes(buf, s &+ 7, e)
+                    } else if Self.bytesHasPrefix(buf, s, e, "SwapTotal:") {
+                        swapTotal = Self.parseMeminfoKbBytes(buf, s &+ 10, e)
+                    } else if Self.bytesHasPrefix(buf, s, e, "SwapFree:") {
+                        swapFree = Self.parseMeminfoKbBytes(buf, s &+ 9, e)
+                    } else {
+                        var colon = s
+                        while colon < e && buf[colon] != 0x3A { colon &+= 1 }
+                        if colon < e && Self.isTrackedLinuxNetworkInterfaceBytes(buf, s, colon) {
+                            var p = colon &+ 1
+                            if let rxTok = Self.nextNetToken(buf, pos: &p, end: e),
+                               let rx = Self.parseASCIIUInt64(buf, rxTok.0, rxTok.1) {
+                                // Skip 7 intermediate columns to reach tx_bytes (column index 9)
+                                var ok = true
+                                for _ in 0..<7 {
+                                    if Self.nextNetToken(buf, pos: &p, end: e) == nil { ok = false; break }
+                                }
+                                if ok, let txTok = Self.nextNetToken(buf, pos: &p, end: e),
+                                   let tx = Self.parseASCIIUInt64(buf, txTok.0, txTok.1) {
+                                    netRxTotal &+= rx
+                                    netTxTotal &+= tx
+                                }
+                            }
                         }
                     }
-                    prevCpu = CpuTickState(idle: idleTime, total: totalTime)
-                }
-            } else if trimmed.hasPrefix("cpu") && trimmed.first(where: { $0.isNumber }) != nil {
-                cpuCores += 1
-            } else if trimmed.hasPrefix("MemTotal:") {
-                memTotal = parseMeminfoKb(trimmed)
-            } else if trimmed.hasPrefix("MemAvailable:") {
-                memAvailable = parseMeminfoKb(trimmed)
-            } else if trimmed.hasPrefix("MemFree:") {
-                memFree = parseMeminfoKb(trimmed)
-            } else if trimmed.hasPrefix("Buffers:") {
-                memBuffers = parseMeminfoKb(trimmed)
-            } else if trimmed.hasPrefix("Cached:") {
-                memCached = parseMeminfoKb(trimmed)
-            } else if trimmed.hasPrefix("SwapTotal:") {
-                swapTotal = parseMeminfoKb(trimmed)
-            } else if trimmed.hasPrefix("SwapFree:") {
-                swapFree = parseMeminfoKb(trimmed)
-            } else if trimmed.contains(":") && Self.isTrackedLinuxNetworkInterfaceLine(trimmed) {
-                // Network interface line
-                let parts = trimmed.split(whereSeparator: { $0 == ":" || $0.isWhitespace })
-                if parts.count >= 10 {
-                    let rx = UInt64(parts[1]) ?? 0
-                    let tx = UInt64(parts[9]) ?? 0
-                    netRxTotal += rx
-                    netTxTotal += tx
                 }
             }
-        }
-        
-        let memUsed: UInt64
-        if memAvailable > 0 && memTotal >= memAvailable {
-            memUsed = memTotal - memAvailable
-        } else {
-            memUsed = memTotal > (memFree + memBuffers + memCached) ? (memTotal - memFree - memBuffers - memCached) : 0
-        }
-        let swapUsed: UInt64 = swapTotal >= swapFree ? (swapTotal - swapFree) : 0
-        
-        // Calculate network rate using remote monotonic kernel uptime delta when available to eliminate SSH RTT jitter
-        var rxRate = 0.0
-        var txRate = 0.0
-        let now = Date()
-        if let prevN = prevNet {
-            let remoteDt = (uptimeExact > 0 && prevN.remoteUptime > 0) ? (uptimeExact - prevN.remoteUptime) : 0
-            let dt = (remoteDt > 0.05 && remoteDt < 60.0) ? remoteDt : now.timeIntervalSince(prevN.timestamp)
-            if dt > 0.05 && netRxTotal >= prevN.rx && netTxTotal >= prevN.tx {
-                let rawRx = Double(netRxTotal - prevN.rx) / dt
-                let rawTx = Double(netTxTotal - prevN.tx) / dt
-                rxRate = prevN.smoothedRxRate > 0 ? (rawRx * 0.72 + prevN.smoothedRxRate * 0.28) : rawRx
-                txRate = prevN.smoothedTxRate > 0 ? (rawTx * 0.72 + prevN.smoothedTxRate * 0.28) : rawTx
+
+            if cpuCores == 0, let staticCores = staticInfo?.cpuCores, staticCores > 0 {
+                cpuCores = staticCores
             }
-        }
-        prevNet = NetTickState(
-            rx: netRxTotal,
-            tx: netTxTotal,
-            timestamp: now,
-            remoteUptime: uptimeExact,
-            smoothedRxRate: rxRate,
-            smoothedTxRate: txRate
-        )
-        
-        if cpuModel.isEmpty {
-            cpuModel = "Linux Server"
-        }
-        if diskType.isEmpty {
-            if diskDevice.contains("nvme") {
-                diskType = "NVMe SSD"
-                isSSD = true
+
+            let memUsed: UInt64
+            if memAvailable > 0 && memTotal >= memAvailable {
+                memUsed = memTotal - memAvailable
             } else {
-                diskType = "SSD"
-                isSSD = true
+                memUsed = memTotal > (memFree + memBuffers + memCached) ? (memTotal - memFree - memBuffers - memCached) : 0
             }
+            let swapUsed: UInt64 = swapTotal >= swapFree ? (swapTotal - swapFree) : 0
+
+            var rxRate = 0.0
+            var txRate = 0.0
+            let now = Date()
+            if let prevN = nextNet {
+                let remoteDt = (uptimeExact > 0 && prevN.remoteUptime > 0) ? (uptimeExact - prevN.remoteUptime) : 0
+                let dt = (remoteDt > 0.05 && remoteDt < 60.0) ? remoteDt : now.timeIntervalSince(prevN.timestamp)
+                if dt > 0.05 && netRxTotal >= prevN.rx && netTxTotal >= prevN.tx {
+                    let rawRx = Double(netRxTotal - prevN.rx) / dt
+                    let rawTx = Double(netTxTotal - prevN.tx) / dt
+                    rxRate = prevN.smoothedRxRate > 0 ? (rawRx * 0.72 + prevN.smoothedRxRate * 0.28) : rawRx
+                    txRate = prevN.smoothedTxRate > 0 ? (rawTx * 0.72 + prevN.smoothedTxRate * 0.28) : rawTx
+                }
+            }
+            nextNet = NetTickState(
+                rx: netRxTotal,
+                tx: netTxTotal,
+                timestamp: now,
+                remoteUptime: uptimeExact,
+                smoothedRxRate: rxRate,
+                smoothedTxRate: txRate
+            )
+
+            var diskIO: DiskIOMetric? = nil
+            let activeDiskCount = wholeDiskCount > 0 ? wholeDiskCount : partDiskCount
+            if activeDiskCount > 0 {
+                let curReads = wholeDiskCount > 0 ? wholeReads : partReads
+                let curSecRead = wholeDiskCount > 0 ? wholeSectorsRead : partSectorsRead
+                let curWrites = wholeDiskCount > 0 ? wholeWrites : partWrites
+                let curSecWritten = wholeDiskCount > 0 ? wholeSectorsWritten : partSectorsWritten
+
+                var readBytesRate = 0.0
+                var writeBytesRate = 0.0
+                var readIOPS = 0.0
+                var writeIOPS = 0.0
+                if let prevD = nextDiskIO {
+                    let remoteDt = (uptimeExact > 0 && prevD.remoteUptime > 0) ? (uptimeExact - prevD.remoteUptime) : 0
+                    let dt = (remoteDt > 0.05 && remoteDt < 60.0) ? remoteDt : now.timeIntervalSince(prevD.timestamp)
+                    if dt > 0.05 && curSecRead >= prevD.sectorsRead && curSecWritten >= prevD.sectorsWritten {
+                        let rawR = Double(curSecRead - prevD.sectorsRead) * 512.0 / dt
+                        let rawW = Double(curSecWritten - prevD.sectorsWritten) * 512.0 / dt
+                        readBytesRate = prevD.smoothedReadBytesPerSec > 0 ? (rawR * 0.72 + prevD.smoothedReadBytesPerSec * 0.28) : rawR
+                        writeBytesRate = prevD.smoothedWriteBytesPerSec > 0 ? (rawW * 0.72 + prevD.smoothedWriteBytesPerSec * 0.28) : rawW
+                        if curReads >= prevD.readsCompleted {
+                            readIOPS = Double(curReads - prevD.readsCompleted) / dt
+                        }
+                        if curWrites >= prevD.writesCompleted {
+                            writeIOPS = Double(curWrites - prevD.writesCompleted) / dt
+                        }
+                        diskIO = DiskIOMetric(
+                            readBytesPerSec: readBytesRate,
+                            writeBytesPerSec: writeBytesRate,
+                            readIOPS: readIOPS,
+                            writeIOPS: writeIOPS,
+                            deviceCount: activeDiskCount
+                        )
+                    }
+                }
+                nextDiskIO = DiskIOTickState(
+                    sectorsRead: curSecRead,
+                    sectorsWritten: curSecWritten,
+                    readsCompleted: curReads,
+                    writesCompleted: curWrites,
+                    timestamp: now,
+                    remoteUptime: uptimeExact,
+                    smoothedReadBytesPerSec: readBytesRate,
+                    smoothedWriteBytesPerSec: writeBytesRate,
+                    deviceCount: activeDiskCount
+                )
+            }
+
+            if cpuModel.isEmpty {
+                cpuModel = "Linux Server"
+            }
+
+            let rootGuessFS = parsedDiskRows.first(where: { $0.mountPoint == "/" })?.filesystem ?? parsedDiskRows.first?.filesystem ?? ""
+            if diskType.isEmpty {
+                if rootGuessFS.contains("nvme") {
+                    diskType = "NVMe SSD"
+                    isSSD = true
+                } else {
+                    diskType = "SSD"
+                    isSSD = true
+                }
+            }
+            let (partitions, rootRow) = Self.finalizeDiskPartitions(
+                parsedDiskRows,
+                defaultFilesystem: "/dev/sda1",
+                isSSD: isSSD,
+                diskType: diskType
+            )
+            let resolvedDevice = parsedDiskRows.isEmpty ? "" : rootRow.filesystem
+
+            return ServerMetricsSnapshot(
+                timestamp: now,
+                cpuUsagePercent: min(max(cpuPercent, 0.0), 100.0),
+                cpuCores: max(cpuCores, 1),
+                cpuModel: cpuModel,
+                memoryTotalBytes: memTotal,
+                memoryUsedBytes: memUsed,
+                memoryCachedBytes: memCached,
+                swapTotalBytes: swapTotal,
+                swapUsedBytes: swapUsed,
+                networkRxBytesPerSec: rxRate,
+                networkTxBytesPerSec: txRate,
+                diskTotalBytes: rootRow.totalBytes,
+                diskUsedBytes: rootRow.usedBytes,
+                diskDevice: resolvedDevice,
+                diskMountPoint: rootRow.mountPoint,
+                diskType: diskType,
+                isSSD: isSSD,
+                disks: partitions,
+                loadAvg1m: load1,
+                loadAvg5m: load5,
+                loadAvg15m: load15,
+                uptimeSeconds: uptime,
+                topProcesses: topProcesses,
+                osName: staticInfo?.osName.isEmpty == false ? staticInfo?.osName : nil,
+                architecture: staticInfo?.architecture.isEmpty == false ? staticInfo?.architecture : nil,
+                diskIO: diskIO,
+                gpus: gpus.isEmpty ? nil : gpus
+            )
         }
-        let rootPartition = DiskPartitionItem(
-            filesystem: diskDevice.isEmpty ? "/dev/sda1" : diskDevice,
-            mountPoint: diskMountPoint,
-            totalBytes: diskTotal,
-            usedBytes: diskUsed,
-            isSSD: isSSD,
-            diskType: diskType
-        )
-        
-        return ServerMetricsSnapshot(
-            timestamp: now,
-            cpuUsagePercent: min(max(cpuPercent, 0.0), 100.0),
-            cpuCores: max(cpuCores, 1),
-            cpuModel: cpuModel,
-            memoryTotalBytes: memTotal,
-            memoryUsedBytes: memUsed,
-            memoryCachedBytes: memCached,
-            swapTotalBytes: swapTotal,
-            swapUsedBytes: swapUsed,
-            networkRxBytesPerSec: rxRate,
-            networkTxBytesPerSec: txRate,
-            diskTotalBytes: diskTotal,
-            diskUsedBytes: diskUsed,
-            diskDevice: diskDevice,
-            diskMountPoint: diskMountPoint,
-            diskType: diskType,
-            isSSD: isSSD,
-            disks: [rootPartition],
-            loadAvg1m: load1,
-            loadAvg5m: load5,
-            loadAvg15m: load15,
-            uptimeSeconds: uptime,
-            topProcesses: topProcesses
-        )
+
+        prevCpu = nextCpu
+        prevNet = nextNet
+        prevDiskIO = nextDiskIO
+        return snapshot
     }
-    
-    private func parseMeminfoKb(_ line: String) -> UInt64 {
-        let parts = line.split(whereSeparator: { $0.isWhitespace })
-        if parts.count >= 2, let kb = UInt64(parts[1]) {
-            return kb * 1024
+
+    @inline(__always)
+    private static func parseMeminfoKbBytes(_ buf: UnsafeBufferPointer<UInt8>, _ start: Int, _ end: Int) -> UInt64 {
+        var p = start
+        if let tok = nextASCIIToken(buf, pos: &p, end: end),
+           let kb = parseASCIIUInt64(buf, tok.0, tok.1) {
+            return kb &* 1024
         }
         return 0
+    }
+
+    private static func parseDFBytes(
+        _ buf: UnsafeBufferPointer<UInt8>,
+        _ start: Int,
+        _ end: Int,
+        isMacOS: Bool
+    ) -> (filesystem: String, mountPoint: String, totalBytes: UInt64, usedBytes: UInt64)? {
+        var p = start
+        guard let t0 = nextASCIIToken(buf, pos: &p, end: end),
+              let t1 = nextASCIIToken(buf, pos: &p, end: end),
+              let t2 = nextASCIIToken(buf, pos: &p, end: end),
+              let t3 = nextASCIIToken(buf, pos: &p, end: end) else { return nil }
+        if bytesEqual(buf, t0.0, t0.1, "Filesystem") || bytesEqual(buf, t0.0, t0.1, "filesystem") || bytesEqual(buf, t0.0, t0.1, "none") || bytesEqual(buf, t0.0, t0.1, "map") {
+            return nil
+        }
+
+        let total1K: UInt64
+        let used1K: UInt64
+        let mountStart: Int
+        let hasTypeCol: Bool
+        if let t = parseASCIIUInt64(buf, t1.0, t1.1), let u = parseASCIIUInt64(buf, t2.0, t2.1) {
+            total1K = t
+            used1K = u
+            hasTypeCol = false
+            // Skip col 4 (Capacity%)
+            _ = nextASCIIToken(buf, pos: &p, end: end)
+            if isMacOS {
+                var probePos = p
+                if let tok5 = nextASCIIToken(buf, pos: &probePos, end: end),
+                   let _ = parseASCIIUInt64(buf, tok5.0, tok5.1),
+                   let tok6 = nextASCIIToken(buf, pos: &probePos, end: end),
+                   let _ = parseASCIIUInt64(buf, tok6.0, tok6.1),
+                   let tok7 = nextASCIIToken(buf, pos: &probePos, end: end),
+                   tok7.1 > tok7.0,
+                   buf[tok7.1 &- 1] == 0x25 { // '%' -> iused ifree %iused
+                    p = probePos
+                }
+            }
+            mountStart = nextASCIIToken(buf, pos: &p, end: end)?.0 ?? -1
+        } else if let t = parseASCIIUInt64(buf, t2.0, t2.1),
+                  let u = parseASCIIUInt64(buf, t3.0, t3.1),
+                  nextASCIIToken(buf, pos: &p, end: end) != nil, // Avail
+                  nextASCIIToken(buf, pos: &p, end: end) != nil, // Capacity%
+                  let mStart = nextASCIIToken(buf, pos: &p, end: end)?.0 {
+            total1K = t
+            used1K = u
+            hasTypeCol = true
+            mountStart = mStart
+        } else {
+            return nil
+        }
+
+        guard total1K > 0 else { return nil }
+        let isRootMount = mountStart >= 0 && (end - mountStart == 1) && buf[mountStart] == 0x2F
+
+        if !isRootMount {
+            if isVirtualFilesystemBytes(buf, t0.0, t0.1) { return nil }
+            if hasTypeCol && isVirtualFilesystemBytes(buf, t1.0, t1.1) { return nil }
+            if mountStart >= 0 {
+                if bytesEqual(buf, mountStart, end, "/dev") || bytesHasPrefix(buf, mountStart, end, "/dev/")
+                    || bytesEqual(buf, mountStart, end, "/proc") || bytesHasPrefix(buf, mountStart, end, "/proc/")
+                    || bytesEqual(buf, mountStart, end, "/sys") || bytesHasPrefix(buf, mountStart, end, "/sys/")
+                    || bytesHasPrefix(buf, mountStart, end, "/snap/") {
+                    return nil
+                }
+                let mp = sliceString(buf, mountStart, end)
+                if mp.contains("/docker/overlay2") { return nil }
+                if isMacOS && (
+                    mp == "/System/Volumes/VM"
+                    || mp == "/System/Volumes/Preboot"
+                    || mp == "/System/Volumes/Update"
+                    || mp == "/System/Volumes/xarts"
+                    || mp == "/System/Volumes/iSCPreboot"
+                    || mp == "/System/Volumes/Hardware"
+                ) {
+                    return nil
+                }
+                return (sliceString(buf, t0.0, t0.1), mp, total1K * 1024, used1K * 1024)
+            }
+        }
+
+        let mountPoint = mountStart >= 0 ? sliceString(buf, mountStart, end) : "/"
+        return (sliceString(buf, t0.0, t0.1), mountPoint, total1K * 1024, used1K * 1024)
+    }
+
+    private static func isIgnoredDiskStatDeviceBytes(_ buf: UnsafeBufferPointer<UInt8>, _ s: Int, _ e: Int) -> Bool {
+        bytesHasPrefix(buf, s, e, "loop")
+            || bytesHasPrefix(buf, s, e, "ram")
+            || bytesHasPrefix(buf, s, e, "zram")
+            || bytesHasPrefix(buf, s, e, "sr")
+            || bytesHasPrefix(buf, s, e, "fd")
+    }
+
+    private static func isWholeBlockDeviceBytes(_ buf: UnsafeBufferPointer<UInt8>, _ s: Int, _ e: Int) -> Bool {
+        guard s < e else { return false }
+        if bytesHasPrefix(buf, s, e, "nvme") || bytesHasPrefix(buf, s, e, "mmcblk") {
+            var idx = e &- 1
+            var sawTrailingDigit = false
+            while idx > s && buf[idx] >= 48 && buf[idx] <= 57 {
+                sawTrailingDigit = true
+                idx &-= 1
+            }
+            if sawTrailingDigit && idx > s && buf[idx] == 0x70 { // 'p'
+                let prev = buf[idx &- 1]
+                if prev >= 48 && prev <= 57 {
+                    return false
+                }
+            }
+            return true
+        }
+        if bytesHasPrefix(buf, s, e, "sd") || bytesHasPrefix(buf, s, e, "vd") || bytesHasPrefix(buf, s, e, "xvd") || bytesHasPrefix(buf, s, e, "hd") {
+            let last = buf[e &- 1]
+            return !(last >= 48 && last <= 57)
+        }
+        if bytesHasPrefix(buf, s, e, "dm-") || bytesHasPrefix(buf, s, e, "md") {
+            return false
+        }
+        let last = buf[e &- 1]
+        return !(last >= 48 && last <= 57)
+    }
+
+    private static func parseNvidiaSMIBytes(_ buf: UnsafeBufferPointer<UInt8>, _ s: Int, _ e: Int) -> GPUMetricItem? {
+        var fields: [(Int, Int)] = []
+        fields.reserveCapacity(7)
+        var start = s
+        var i = s
+        while i <= e {
+            if i == e || buf[i] == 0x2C { // ','
+                var fs = start
+                var fe = i
+                trimASCIIBytes(buf, &fs, &fe)
+                fields.append((fs, fe))
+                start = i &+ 1
+            }
+            i &+= 1
+        }
+        guard fields.count >= 5,
+              let index = parseASCIIUInt64(buf, fields[0].0, fields[0].1).map(Int.init) else {
+            return nil
+        }
+        guard fields[1].0 < fields[1].1 else { return nil }
+        let name = sliceString(buf, fields[1].0, fields[1].1)
+        let util = Double(sliceString(buf, fields[2].0, fields[2].1)) ?? 0.0
+        let memUsed = Double(sliceString(buf, fields[3].0, fields[3].1)) ?? 0.0
+        let memTotal = Double(sliceString(buf, fields[4].0, fields[4].1)) ?? 0.0
+        let temp = fields.count > 5 ? Double(sliceString(buf, fields[5].0, fields[5].1)) : nil
+        let power = fields.count > 6 ? Double(sliceString(buf, fields[6].0, fields[6].1)) : nil
+        return GPUMetricItem(
+            index: index,
+            name: name,
+            utilizationPercent: util,
+            memoryUsedMB: memUsed,
+            memoryTotalMB: memTotal,
+            temperatureCelsius: temp,
+            powerDrawWatts: power
+        )
+    }
+
+    @inline(__always)
+    private static func isTrackedLinuxNetworkInterfaceBytes(_ buf: UnsafeBufferPointer<UInt8>, _ rawStart: Int, _ colon: Int) -> Bool {
+        var s = rawStart
+        var e = colon
+        trimASCIIBytes(buf, &s, &e)
+        guard s < e else { return false }
+        let len = e &- s
+        if len >= 3 && buf[s] == 0x65 && buf[s &+ 1] == 0x6E { // "en*"
+            let b2 = buf[s &+ 2]
+            if b2 == 0x73 || b2 == 0x70 || b2 == 0x6F || b2 == 0x78 || (b2 >= 48 && b2 <= 57) {
+                return true
+            }
+        }
+        return bytesHasPrefix(buf, s, e, "eth")
+            || bytesHasPrefix(buf, s, e, "em")
+            || bytesHasPrefix(buf, s, e, "bond")
+            || bytesHasPrefix(buf, s, e, "wlan")
+            || bytesHasPrefix(buf, s, e, "wlp")
+            || bytesHasPrefix(buf, s, e, "venet")
+            || bytesHasPrefix(buf, s, e, "vmbr")
+            || bytesHasPrefix(buf, s, e, "ib")
+            || bytesHasPrefix(buf, s, e, "br")
+            || bytesHasPrefix(buf, s, e, "wg")
+            || bytesHasPrefix(buf, s, e, "tun")
+            || bytesHasPrefix(buf, s, e, "tap")
+            || bytesHasPrefix(buf, s, e, "tailscale")
+            || bytesHasPrefix(buf, s, e, "ppp")
+    }
+
+    private static func parseDFLine(
+        _ rawLine: String,
+        isMacOS: Bool
+    ) -> (filesystem: String, mountPoint: String, totalBytes: UInt64, usedBytes: UInt64)? {
+        var line = rawLine
+        let parsed: (filesystem: String, mountPoint: String, totalBytes: UInt64, usedBytes: UInt64)? = line.withUTF8 { buf in
+            guard let base = buf.baseAddress else { return nil }
+            let ptr = UnsafeBufferPointer(start: base, count: buf.count)
+            var s = 0
+            var e = buf.count
+            trimASCIIBytes(ptr, &s, &e)
+            guard s < e else { return nil }
+            return parseDFBytes(ptr, s, e, isMacOS: isMacOS)
+        }
+        return parsed
+    }
+
+    private static func finalizeDiskPartitions(
+        _ rows: [(filesystem: String, mountPoint: String, totalBytes: UInt64, usedBytes: UInt64)],
+        defaultFilesystem: String,
+        isSSD: Bool,
+        diskType: String
+    ) -> (
+        partitions: [DiskPartitionItem],
+        primary: (filesystem: String, mountPoint: String, totalBytes: UInt64, usedBytes: UInt64)
+    ) {
+        var seenMounts = Set<String>()
+        seenMounts.reserveCapacity(rows.count)
+        var deduped: [(filesystem: String, mountPoint: String, totalBytes: UInt64, usedBytes: UInt64)] = []
+        deduped.reserveCapacity(rows.count)
+        for row in rows {
+            if seenMounts.insert(row.mountPoint).inserted {
+                deduped.append(row)
+            }
+        }
+        guard !deduped.isEmpty else {
+            return ([], (defaultFilesystem, "/", 0, 0))
+        }
+        let primary = deduped.first(where: { $0.mountPoint == "/" })
+            ?? deduped.first(where: { $0.mountPoint == "/System/Volumes/Data" })
+            ?? deduped[0]
+        let items = deduped.map { row in
+            DiskPartitionItem(
+                filesystem: row.filesystem,
+                mountPoint: row.mountPoint,
+                totalBytes: row.totalBytes,
+                usedBytes: row.usedBytes,
+                isSSD: isSSD,
+                diskType: diskType
+            )
+        }
+        return (items, primary)
     }
 
     private func parseSwapKeyword(_ text: String, keyword: String) -> UInt64 {
@@ -1079,31 +1791,5 @@ public final class AgentlessMonitor: Sendable {
         case "K": return UInt64(val * 1024)
         default: return UInt64(val)
         }
-    }
-
-    private static func isTrackedLinuxNetworkInterfaceLine(_ trimmed: String) -> Bool {
-        guard let colon = trimmed.firstIndex(of: ":") else { return false }
-        let iface = trimmed[..<colon].trimmingCharacters(in: .whitespaces)
-        guard !iface.isEmpty else { return false }
-        let isIndexedEn = iface.hasPrefix("en") && iface.dropFirst(2).first?.isASCII == true && iface.dropFirst(2).first?.isNumber == true
-        return iface.hasPrefix("eth")
-            || iface.hasPrefix("ens")
-            || iface.hasPrefix("enp")
-            || iface.hasPrefix("eno")
-            || iface.hasPrefix("enx")
-            || isIndexedEn
-            || iface.hasPrefix("em")
-            || iface.hasPrefix("bond")
-            || iface.hasPrefix("wlan")
-            || iface.hasPrefix("wlp")
-            || iface.hasPrefix("venet")
-            || iface.hasPrefix("vmbr")
-            || iface.hasPrefix("ib")
-            || iface.hasPrefix("br")
-            || iface.hasPrefix("wg")
-            || iface.hasPrefix("tun")
-            || iface.hasPrefix("tap")
-            || iface.hasPrefix("tailscale")
-            || iface.hasPrefix("ppp")
     }
 }

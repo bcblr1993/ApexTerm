@@ -71,6 +71,12 @@ public struct ServerMetricsSnapshot: Sendable, Codable, Equatable, Identifiable 
     
     // Top resource consuming processes
     public var topProcesses: [ProcessMetricItem]
+
+    // Optional static hardware metadata & extended IO / GPU telemetry (v1.32.0, backward-compatible)
+    public var osName: String?
+    public var architecture: String?
+    public var diskIO: DiskIOMetric?
+    public var gpus: [GPUMetricItem]?
     
     public init(
         id: UUID = UUID(),
@@ -96,7 +102,11 @@ public struct ServerMetricsSnapshot: Sendable, Codable, Equatable, Identifiable 
         loadAvg5m: Double = 0.0,
         loadAvg15m: Double = 0.0,
         uptimeSeconds: UInt64 = 0,
-        topProcesses: [ProcessMetricItem] = []
+        topProcesses: [ProcessMetricItem] = [],
+        osName: String? = nil,
+        architecture: String? = nil,
+        diskIO: DiskIOMetric? = nil,
+        gpus: [GPUMetricItem]? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -122,6 +132,97 @@ public struct ServerMetricsSnapshot: Sendable, Codable, Equatable, Identifiable 
         self.loadAvg15m = loadAvg15m
         self.uptimeSeconds = uptimeSeconds
         self.topProcesses = topProcesses
+        self.osName = osName
+        self.architecture = architecture
+        self.diskIO = diskIO
+        self.gpus = gpus
+    }
+}
+
+/// Real-time aggregate block-device I/O throughput parsed from `/proc/diskstats`.
+public struct DiskIOMetric: Sendable, Codable, Equatable {
+    public let readBytesPerSec: Double
+    public let writeBytesPerSec: Double
+    public let readIOPS: Double
+    public let writeIOPS: Double
+    public let deviceCount: Int
+
+    public init(
+        readBytesPerSec: Double,
+        writeBytesPerSec: Double,
+        readIOPS: Double = 0.0,
+        writeIOPS: Double = 0.0,
+        deviceCount: Int = 1
+    ) {
+        self.readBytesPerSec = readBytesPerSec
+        self.writeBytesPerSec = writeBytesPerSec
+        self.readIOPS = readIOPS
+        self.writeIOPS = writeIOPS
+        self.deviceCount = deviceCount
+    }
+}
+
+/// Optional NVIDIA GPU telemetry parsed from `nvidia-smi`.
+public struct GPUMetricItem: Sendable, Codable, Equatable, Identifiable {
+    public var id: Int { index }
+    public let index: Int
+    public let name: String
+    public let utilizationPercent: Double
+    public let memoryUsedMB: Double
+    public let memoryTotalMB: Double
+    public let temperatureCelsius: Double?
+    public let powerDrawWatts: Double?
+
+    public var memoryUsagePercent: Double {
+        guard memoryTotalMB > 0 else { return 0.0 }
+        return min(max(memoryUsedMB / memoryTotalMB * 100.0, 0.0), 100.0)
+    }
+
+    public init(
+        index: Int,
+        name: String,
+        utilizationPercent: Double,
+        memoryUsedMB: Double,
+        memoryTotalMB: Double,
+        temperatureCelsius: Double? = nil,
+        powerDrawWatts: Double? = nil
+    ) {
+        self.index = index
+        self.name = name
+        self.utilizationPercent = utilizationPercent
+        self.memoryUsedMB = memoryUsedMB
+        self.memoryTotalMB = memoryTotalMB
+        self.temperatureCelsius = temperatureCelsius
+        self.powerDrawWatts = powerDrawWatts
+    }
+}
+
+/// One-time static hardware metadata probed once upon session establishment.
+public struct StaticHostInfo: Sendable, Codable, Equatable {
+    public var osName: String
+    public var architecture: String
+    public var cpuCores: Int
+    public var cpuModel: String
+    public var diskType: String
+    public var isSSD: Bool
+    public var gpuModel: String?
+
+    public init(
+        osName: String = "",
+        architecture: String = "",
+        cpuCores: Int = 0,
+        cpuModel: String = "",
+        diskType: String = "",
+        isSSD: Bool = true,
+        gpuModel: String? = nil
+    ) {
+        self.osName = osName
+        self.architecture = architecture
+        self.cpuCores = cpuCores
+        self.cpuModel = cpuModel
+        self.diskType = diskType
+        self.isSSD = isSSD
+        self.gpuModel = gpuModel
     }
 }
 

@@ -459,6 +459,21 @@ public struct MetricDetailView: View {
                 }
                 .padding(.vertical, 2)
 
+                // Additional Mounted Disk Partitions (hidden when only root `/` is present)
+                if let extraDisks = latest?.disks.filter({ $0.mountPoint != (latest?.diskMountPoint ?? "/") }), !extraDisks.isEmpty {
+                    additionalDiskPartitionsSection(extraDisks)
+                }
+
+                // Real-Time Disk I/O Throughput (hidden when unavailable)
+                if let diskIO = latest?.diskIO {
+                    diskIOSection(diskIO)
+                }
+
+                // Optional NVIDIA GPU Telemetry (hidden when unavailable)
+                if let gpus = latest?.gpus, !gpus.isEmpty {
+                    gpuMetricsSection(gpus)
+                }
+
                 // Real-Time Network Throughput Card & Smooth Curve
                 VStack(alignment: .leading, spacing: 6) {
                     ViewThatFits(in: .horizontal) {
@@ -1164,5 +1179,169 @@ public struct MetricDetailView: View {
         let mins = (s % 3600) / 60
         if days > 0 { return "运行 \(days)天 \(hours)时" }
         return "运行 \(hours)时 \(mins)分"
+    }
+
+    @ViewBuilder
+    private func additionalDiskPartitionsSection(_ extraDisks: [DiskPartitionItem]) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 4) {
+                Image(systemName: "externaldrive.connected.to.line.below")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(ApexStyle.accent)
+                Text("其他挂载分区 (\(extraDisks.count))")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(ApexStyle.secondary)
+                    .monospacedDigit()
+                Spacer()
+            }
+
+            ForEach(extraDisks.prefix(4)) { disk in
+                let tint = disk.usagePercent > 85 ? ApexStyle.error : (disk.usagePercent > 70 ? ApexStyle.warning : ApexStyle.accent)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(disk.mountPoint)
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(ApexStyle.primary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        Text(String(format: "%.0f/%.0fG (%.0f%%)",
+                                    Double(disk.usedBytes) / 1_073_741_824.0,
+                                    Double(disk.totalBytes) / 1_073_741_824.0,
+                                    disk.usagePercent))
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundColor(ApexStyle.secondary)
+                            .lineLimit(1)
+                    }
+                    ApexMetricProgressBar(percentage: disk.usagePercent, tint: tint)
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(ApexStyle.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(ApexStyle.border.opacity(0.4), lineWidth: 0.75)
+        )
+        .accessibilityIdentifier("metrics.extraDisks")
+    }
+
+    @ViewBuilder
+    private func diskIOSection(_ diskIO: DiskIOMetric) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                diskIOLabel(deviceCount: diskIO.deviceCount)
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 6)
+                HStack(spacing: 8) {
+                    networkRatePill(arrow: "读", rate: diskIO.readBytesPerSec, color: ApexStyle.success, compact: false)
+                    networkRatePill(arrow: "写", rate: diskIO.writeBytesPerSec, color: ApexStyle.warning, compact: false)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                diskIOLabel(deviceCount: diskIO.deviceCount)
+                HStack(spacing: 6) {
+                    networkRatePill(arrow: "读", rate: diskIO.readBytesPerSec, color: ApexStyle.success, compact: true)
+                    networkRatePill(arrow: "写", rate: diskIO.writeBytesPerSec, color: ApexStyle.warning, compact: true)
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(ApexStyle.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(ApexStyle.border.opacity(0.45), lineWidth: 0.75)
+        )
+        .help(String(format: "IOPS: 读 %.0f/s · 写 %.0f/s", diskIO.readIOPS, diskIO.writeIOPS))
+        .accessibilityIdentifier("metrics.diskIO")
+    }
+
+    private func diskIOLabel(deviceCount: Int) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: "internaldrive")
+                .font(.system(size: 10.5, weight: .bold))
+                .foregroundColor(ApexStyle.warning)
+            Text("磁盘 I/O (\(deviceCount))")
+                .font(.system(size: 11, weight: .semibold))
+                .monospacedDigit()
+                .foregroundColor(ApexStyle.primary)
+                .lineLimit(1)
+        }
+    }
+
+    @ViewBuilder
+    private func gpuMetricsSection(_ gpus: [GPUMetricItem]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 4) {
+                Image(systemName: "cpu.fill")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundColor(ApexStyle.accent)
+                Text("GPU 加速卡 (\(gpus.count))")
+                    .font(.system(size: 11, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundColor(ApexStyle.primary)
+                Spacer()
+            }
+
+            ForEach(gpus.prefix(4)) { gpu in
+                let tint = gpu.utilizationPercent > 85 ? ApexStyle.error : (gpu.utilizationPercent > 60 ? ApexStyle.warning : ApexStyle.success)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text("#\(gpu.index) \(gpu.name)")
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(ApexStyle.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 4)
+                        if let temp = gpu.temperatureCelsius {
+                            Text(String(format: "%.0f°C", temp))
+                                .font(.system(size: 10, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundColor(temp > 82 ? ApexStyle.error : ApexStyle.secondary)
+                        }
+                        if let power = gpu.powerDrawWatts {
+                            Text(String(format: "%.0fW", power))
+                                .font(.system(size: 10, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundColor(ApexStyle.secondary)
+                        }
+                        Text(String(format: "%.0f%%", gpu.utilizationPercent))
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundColor(tint)
+                    }
+                    ApexMetricProgressBar(percentage: gpu.utilizationPercent, tint: tint)
+                    HStack {
+                        Text("显存")
+                            .font(.system(size: 10))
+                            .foregroundColor(ApexStyle.secondary)
+                        Spacer()
+                        Text(formatVRAM(usedMB: gpu.memoryUsedMB, totalMB: gpu.memoryTotalMB))
+                            .font(.system(size: 10, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundColor(ApexStyle.secondary)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(ApexStyle.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(ApexStyle.border.opacity(0.45), lineWidth: 0.75)
+        )
+        .accessibilityIdentifier("metrics.gpu")
+    }
+
+    private func formatVRAM(usedMB: Double, totalMB: Double) -> String {
+        if totalMB >= 1024 {
+            return String(format: "%.1f/%.1f GB", usedMB / 1024.0, totalMB / 1024.0)
+        }
+        return String(format: "%.0f/%.0f MB", usedMB, totalMB)
     }
 }

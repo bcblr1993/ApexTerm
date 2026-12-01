@@ -142,7 +142,7 @@ final class VTParserStressTests: XCTestCase {
         let oversizedOSC = "\u{1B}]52;c;" + String(repeating: "A", count: 170_000)
         buffer.appendStream(oversizedOSC)
         buffer.appendStream("clean-after-osc\r\n")
-        XCTAssertEqual(buffer.allLines().last, "clean-after-osc")
+        XCTAssertEqual(Array(buffer.allLines().suffix(2)), ["clean-afte", "r-osc"])
 
         // 3-byte charset / DECALN sequences must not leak trailing character
         buffer.appendStream("\u{1B}%G\u{1B}#8ok\r\n")

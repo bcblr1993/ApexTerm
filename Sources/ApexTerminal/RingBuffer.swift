@@ -127,6 +127,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
     private var streamDecoder = UTF8StreamDecoder()
     
     private var activeLine: String = ""
+    private var activeLineCols: Int = 0
     private var isEditingActiveLine: Bool = false
     private var activeCells: [TerminalCell] = []
     private var belowActiveRows: [[TerminalCell]] = []
@@ -387,7 +388,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         if isEditingActiveLine {
             return cursorCol
         } else {
-            return activeLine.reduce(0) { $0 + TerminalCharacterWidth.columns($1) }
+            return activeLineCols
         }
     }
     
@@ -407,7 +408,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         if screen != nil {
             return (screenRow, screenColumn)
         } else {
-            return (0, isEditingActiveLine ? cursorCol : activeLine.reduce(0) { $0 + TerminalCharacterWidth.columns($1) })
+            return (0, isEditingActiveLine ? cursorCol : activeLineCols)
         }
     }
 
@@ -536,9 +537,25 @@ public final class TerminalRingBuffer: @unchecked Sendable {
            currentStyle == SGRStyle(foreground: nil, index: nil, bold: false),
            text.utf8.allSatisfy({ $0 == 10 || ($0 >= 32 && $0 < 127) }) {
             if !text.isEmpty { _normalContentRevision += 1 }
+            let cols = max(1, screenColumns)
             let segments = text.utf8.split(separator: 10, omittingEmptySubsequences: false)
             for (offset, segment) in segments.enumerated() {
-                activeLine.append(String(decoding: segment, as: UTF8.self))
+                if activeLineCols + segment.count <= cols {
+                    activeLine.append(String(decoding: segment, as: UTF8.self))
+                    activeLineCols += segment.count
+                } else {
+                    var cursor = segment.startIndex
+                    while cursor < segment.endIndex {
+                        if activeLineCols >= cols {
+                            commitActiveLine()
+                        }
+                        let available = max(1, cols - activeLineCols)
+                        let end = segment.index(cursor, offsetBy: available, limitedBy: segment.endIndex) ?? segment.endIndex
+                        activeLine.append(String(decoding: segment[cursor..<end], as: UTF8.self))
+                        activeLineCols += segment.distance(from: cursor, to: end)
+                        cursor = end
+                    }
+                }
                 if offset < segments.count - 1 { commitActiveLine() }
             }
             return
@@ -574,7 +591,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
             } else if ch == "\t" { // Tab - advance to multiple of 8
                 if screen != nil { screenColumn = min(screenColumns - 1, (screenColumn / 8 + 1) * 8); i = fullText.index(after: i); continue }
                 ensureEditingMode()
-                let nextTab = (cursorCol / 8 + 1) * 8
+                let nextTab = min(max(1, screenColumns), (cursorCol / 8 + 1) * 8)
                 while cursorCol < nextTab {
                     putCell(styledCell(" "))
                 }
@@ -801,7 +818,18 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                     ensureEditingMode()
                     putCell(styledCell(ch))
                 } else {
-                    activeLine.append(ch)
+                    let width = TerminalCharacterWidth.columns(ch)
+                    if width == 0 {
+                        ensureEditingMode()
+                        putCell(styledCell(ch))
+                    } else {
+                        let cols = max(1, screenColumns)
+                        if width <= cols && activeLineCols + width > cols {
+                            commitActiveLine()
+                        }
+                        activeLine.append(ch)
+                        activeLineCols += width
+                    }
                 }
                 _normalContentRevision += 1
                 i = fullText.index(after: i)
@@ -840,6 +868,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         isEditingActiveLine = true
         activeCells = parseLineToCells(activeLine)
         activeLine = ""
+        activeLineCols = 0
         cursorCol = activeCells.count
     }
 
@@ -957,7 +986,31 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         return width
     }
 
+    private func wrapActiveEditingLine() {
+        let cols = max(1, screenColumns)
+        let line = renderCellsToString(activeCells, trimAfterColumn: min(cursorCol, cols))
+        commitFastLine(line)
+        if !belowActiveRows.isEmpty {
+            activeCells = belowActiveRows.removeFirst()
+        } else {
+            activeCells.removeAll(keepingCapacity: true)
+        }
+        cursorCol = 0
+    }
+
     private func putCell(_ cell: TerminalCell) {
+        let cols = max(1, screenColumns)
+        var cell = cell
+        let merged = appendedGrapheme(cell.char, in: activeCells, column: cursorCol)
+        let width = merged.map { $0.newWidth - $0.oldWidth } ?? TerminalCharacterWidth.columns(cell.char)
+        if width > 0 && cursorCol + width > cols && TerminalCharacterWidth.columns(cell.char) <= cols {
+            if let merged {
+                cell = activeCells[merged.index]
+                cell.char = merged.character
+                clearGlyph(in: &activeCells, at: merged.index)
+            }
+            wrapActiveEditingLine()
+        }
         cursorCol += writeCell(cell, into: &activeCells, column: cursorCol)
     }
 
@@ -1267,6 +1320,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                 _normalClearEpoch += 1
                 _minRewoundCommittedCount = nil
                 activeLine = ""
+                activeLineCols = 0
                 activeCells.removeAll(keepingCapacity: true)
                 belowActiveRows.removeAll(keepingCapacity: true)
                 isEditingActiveLine = false
@@ -1306,7 +1360,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
             }
         case "C": // Cursor Forward (Right)
             let n = max(1, Int(param) ?? 1)
-            cursorCol += n
+            cursorCol = min(max(0, screenColumns - 1), cursorCol + n)
         case "D": // Cursor Backward (Left)
             let n = max(1, Int(param) ?? 1)
             cursorCol = max(0, cursorCol - n)
@@ -1322,12 +1376,12 @@ public final class TerminalRingBuffer: @unchecked Sendable {
             cursorCol = 0
         case "G": // Cursor Horizontal Absolute
             let col = max(1, Int(param) ?? 1)
-            cursorCol = max(0, col - 1)
+            cursorCol = min(max(0, screenColumns - 1), max(0, col - 1))
         case "H", "f": // Cursor Position
             if param.contains(";") {
                 let parts = param.split(separator: ";")
                 if parts.count >= 2, let col = Int(parts[1]) {
-                    cursorCol = max(0, col - 1)
+                    cursorCol = min(max(0, screenColumns - 1), max(0, col - 1))
                 }
             } else {
                 cursorCol = 0
@@ -1385,6 +1439,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         } else {
             commitFastLine(activeLine)
             activeLine = ""
+            activeLineCols = 0
         }
     }
     
@@ -1578,7 +1633,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
     private func resetTerminalState() {
         head = 0; count = 0; _totalCommittedCount = 0; _minRewoundCommittedCount = nil
         buffer = [String](repeating: "", count: historyLimit)
-        activeLine = ""; activeCells.removeAll(keepingCapacity: false)
+        activeLine = ""; activeLineCols = 0; activeCells.removeAll(keepingCapacity: false)
         belowActiveRows.removeAll(keepingCapacity: false)
         isEditingActiveLine = false; cursorCol = 0
         currentStyle = SGRStyle(foreground: nil, index: nil, bold: false)
@@ -1611,6 +1666,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         _minRewoundCommittedCount = nil
         buffer = [String](repeating: "", count: historyLimit)
         activeLine = ""
+        activeLineCols = 0
         activeCells.removeAll(keepingCapacity: false)
         belowActiveRows.removeAll(keepingCapacity: false)
         isEditingActiveLine = false

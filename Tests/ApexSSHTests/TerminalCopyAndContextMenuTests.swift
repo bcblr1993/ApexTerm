@@ -480,4 +480,70 @@ final class TerminalCopyAndContextMenuTests: XCTestCase {
         view.refresh()
         XCTAssertEqual(view.textStorage?.string, "A\nZ\n")
     }
+
+    @MainActor
+    func testNarrowWindowWrappedPasteDoesNotOverwriteShellPrompt() {
+        // Reproduces narrow-window Bash & Zsh readline/ZLE wrapped paste (cols = 84)
+        // where the shell relies on VT100 auto-margin + delayed wrap before `\r`.
+        let buffer = TerminalRingBuffer(maxLines: 200)
+        buffer.setDimensions(columns: 84, rows: 24)
+        let view = NativeTerminalView()
+        view.ringBuffer = buffer
+
+        // 1. Bash readline wrap sequence: prompt (16 cols) + 68 cols = 84, then " \r" + "conf.disabled"
+        buffer.appendStream("root@sprixin:~# mv /etc/ld.so.conf.d/kingbase-v7.conf /etc/ld.so.conf.d/kingbase-v7. \rconf.disabled")
+        view.refresh()
+
+        XCTAssertEqual(
+            view.textStorage?.string,
+            "root@sprixin:~# mv /etc/ld.so.conf.d/kingbase-v7.conf /etc/ld.so.conf.d/kingbase-v7.\nconf.disabled"
+        )
+        XCTAssertEqual(buffer.committedLineCount, 1)
+        XCTAssertEqual(buffer.activeCursorUTF16Offset, 13)
+
+        // Ctrl-A moves cursor back onto Row 1 col 16; Ctrl-E returns to Row 2 col 13.
+        buffer.appendStream("\u{1B}[A\u{1B}[3C")
+        view.refresh()
+        XCTAssertEqual(buffer.committedLineCount, 0)
+        XCTAssertEqual(buffer.activeCursorUTF16Offset, 16)
+
+        buffer.appendStream("\r\n\r" + String(repeating: "\u{1B}[C", count: 13))
+        view.refresh()
+        XCTAssertEqual(buffer.committedLineCount, 1)
+        XCTAssertEqual(buffer.activeCursorUTF16Offset, 13)
+        XCTAssertEqual(
+            view.textStorage?.string,
+            "root@sprixin:~# mv /etc/ld.so.conf.d/kingbase-v7.conf /etc/ld.so.conf.d/kingbase-v7.\nconf.disabled"
+        )
+
+        // 2. Zsh ZLE wrap sequence on a fresh buffer
+        let zshBuffer = TerminalRingBuffer(maxLines: 200)
+        zshBuffer.setDimensions(columns: 84, rows: 24)
+        let zshView = NativeTerminalView()
+        zshView.ringBuffer = zshBuffer
+
+        zshBuffer.appendStream("root@sprixin:~# m\u{08}mv /etc/ld.so.conf.d/kingbase-v7.conf /etc/ld.so.conf.d/kingbase-v7. \r\u{1B}[Kc\rconf.disabled")
+        zshView.refresh()
+        XCTAssertEqual(
+            zshView.textStorage?.string,
+            "root@sprixin:~# mv /etc/ld.so.conf.d/kingbase-v7.conf /etc/ld.so.conf.d/kingbase-v7.\nconf.disabled"
+        )
+        XCTAssertEqual(zshBuffer.committedLineCount, 1)
+        XCTAssertEqual(zshBuffer.activeCursorUTF16Offset, 13)
+
+        // 3. Exact screenColumns line followed by CRLF commits exactly 1 line (xn delayed wrap)
+        let exactBuffer = TerminalRingBuffer(maxLines: 200)
+        exactBuffer.setDimensions(columns: 84, rows: 24)
+        exactBuffer.appendStream(String(repeating: "x", count: 84) + "\r\n")
+        XCTAssertEqual(exactBuffer.committedLineCount, 1)
+        XCTAssertEqual(exactBuffer.currentActiveLine, "")
+
+        // 4. Wide CJK character at col 83 of 84 wraps cleanly to row 2 without splitting
+        let cjkBuffer = TerminalRingBuffer(maxLines: 200)
+        cjkBuffer.setDimensions(columns: 84, rows: 24)
+        cjkBuffer.appendStream(String(repeating: "a", count: 83) + "中")
+        XCTAssertEqual(cjkBuffer.committedLineCount, 1)
+        XCTAssertEqual(cjkBuffer.currentActiveLine, "中")
+        XCTAssertEqual(cjkBuffer.cursorColumn, 2)
+    }
 }

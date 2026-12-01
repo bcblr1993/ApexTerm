@@ -738,6 +738,9 @@ public final class TerminalTabItem: Identifiable, ObservableObject {
         }
         for pane in panes {
             pane.session = updated
+            pane.sshClient.setTerminalType(updated.terminalType)
+            pane.sshClient.setShellIntegrationEnabled(updated.shellIntegrationEnabled)
+            (pane.sshClient as? NativeSSHSession)?.setTmuxSessionName(updated.tmuxSessionName)
             if pane.title == oldName {
                 pane.title = updated.name
             } else if pane.title == "\(oldName) (分屏)" {
@@ -3208,7 +3211,10 @@ private struct PaneContainerView: View {
                             return
                         }
                         pane.sshClient.sendInputSync(data)
-                    }
+                    },
+                    multilinePasteGuardEnabled: themeSettings.multilinePasteGuardEnabled,
+                    prodPasteGuardEnabled: themeSettings.prodPasteGuardEnabled,
+                    isProductionEnvironment: pane.session.environmentTier == .prod
                 ) { inputData in
                     WorkspaceView.dispatchInputPayload(
                         inputData,

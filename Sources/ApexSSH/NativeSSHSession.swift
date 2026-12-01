@@ -178,6 +178,9 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     private var remoteHomeDirectory: String?
     private var storedTerminalType: TerminalType
     private var storedTmuxSessionName: String?
+    private var autoShellIntegrationOverride: Bool?
+    private var sessionShellIntegrationEnabled: Bool?
+    private var didInjectShellIntegrationForAttempt = false
     private let networkWakeMonitor: NetworkWakeMonitor
     private let reconnectSlot: Int
     private let autoSelfHealEnabled: Bool
@@ -207,6 +210,32 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
 
     public func setTmuxSessionName(_ name: String?) {
         stateLock.withLock { storedTmuxSessionName = name }
+    }
+
+    public var isShellIntegrationEnabled: Bool {
+        stateLock.withLock {
+            autoShellIntegrationOverride
+                ?? sessionShellIntegrationEnabled
+                ?? AppSettings.isAutoShellIntegrationEnabledSync
+        }
+    }
+
+    public func setShellIntegrationEnabled(_ enabled: Bool?) {
+        stateLock.withLock {
+            sessionShellIntegrationEnabled = enabled
+        }
+    }
+
+    public func remoteShellIntegrationCommand(
+        forRemoteShell shell: String?,
+        isRestrictedOrNonPOSIX: Bool = false
+    ) -> String? {
+        SessionStartupHelper.buildRemoteShellIntegrationCommand(
+            shell: shell,
+            enabled: isShellIntegrationEnabled,
+            isInteractive: true,
+            isRestrictedOrNonPOSIX: isRestrictedOrNonPOSIX
+        )
     }
 
     public var reconnectAttemptsUsed: Int {
@@ -409,10 +438,13 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                 tmuxSessionName: String? = nil,
                 jumpSessionsProvider: (@Sendable () async throws -> [Session])? = nil,
                 jumpResolutionTimeout: Duration = .seconds(5),
-                reconnectDelayCalculator: (@Sendable (_ slot: Int, _ attempt: Int) -> TimeInterval)? = nil) {
+                reconnectDelayCalculator: (@Sendable (_ slot: Int, _ attempt: Int) -> TimeInterval)? = nil,
+                autoShellIntegration: Bool? = nil) {
         self.session = session
         self.storedTerminalType = session.terminalType
-        self.storedTmuxSessionName = tmuxSessionName
+        self.storedTmuxSessionName = tmuxSessionName ?? session.tmuxSessionName
+        self.autoShellIntegrationOverride = autoShellIntegration
+        self.sessionShellIntegrationEnabled = session.shellIntegrationEnabled
         self.distributionChannel = distributionChannel
         self.fileAccessStore = fileAccessStore
         self.disableControlPersist = disableControlPersist
@@ -852,6 +884,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             recentPromptBuffer = ""
             lastReportedDirectory = ""
             hasPendingCommandExecution = false
+            didInjectShellIntegrationForAttempt = false
             guard storedConnectionState != initialStep else { return nil }
             storedConnectionState = initialStep
             return stateChangeHandler
@@ -1301,16 +1334,41 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
 
         startChannelKeepAliveLoop()
         
-        // Probe user's real home directory after connection
+        // Probe user's real home directory and shell after connection, then inject in-memory shell integration if enabled
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             guard let self, self.connectionState == .connected else { return }
-            if let home = await self.probeRemoteHome(), !home.isEmpty, self.connectionState == .connected {
+            let env: RemoteShellEnvironment
+            if self.isShellIntegrationEnabled {
+                env = await self.probeRemoteShellEnvironment()
+            } else {
+                env = RemoteShellEnvironment(homeDirectory: await self.probeRemoteHome(), shellPath: nil)
+            }
+            guard self.connectionState == .connected else { return }
+            if let home = env.homeDirectory, !home.isEmpty {
                 let dirHandler: (@Sendable (String) -> Void)? = self.stateLock.withLock {
                     self.remoteHomeDirectory = home
                     return self.directoryChangeHandler
                 }
                 dirHandler?(home)
+            }
+            if self.isShellIntegrationEnabled,
+               let command = self.remoteShellIntegrationCommand(forRemoteShell: env.shellPath),
+               !command.isEmpty,
+               self.connectionState == .connected {
+                let shouldInject: Bool = self.stateLock.withLock {
+                    guard self.activeAttemptId == attemptId,
+                          self.isActiveAttemptEstablished,
+                          !self.didInjectShellIntegrationForAttempt,
+                          self.recentInputLineBuffer.isEmpty else {
+                        return false
+                    }
+                    self.didInjectShellIntegrationForAttempt = true
+                    return true
+                }
+                if shouldInject, let payload = (" " + command + "\n").data(using: .utf8) {
+                    self.sendInputSync(payload)
+                }
             }
         }
         
@@ -2209,7 +2267,33 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         }
     }
 
-    public func probeRemoteHome() async -> String? {
+    public struct RemoteShellEnvironment: Sendable, Equatable {
+        public let homeDirectory: String?
+        public let shellPath: String?
+
+        public init(homeDirectory: String?, shellPath: String?) {
+            self.homeDirectory = homeDirectory
+            self.shellPath = shellPath
+        }
+    }
+
+    /// Parses `"$HOME\t$SHELL"` output from a one-shot remote probe while filtering MOTD noise.
+    public static func parseRemoteShellEnvironment(_ output: String) -> RemoteShellEnvironment {
+        let normalized = output.replacingOccurrences(of: "\r\n", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else {
+            return RemoteShellEnvironment(homeDirectory: nil, shellPath: nil)
+        }
+        let lastLine = normalized.components(separatedBy: "\n").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let parts = lastLine.components(separatedBy: "\t")
+        let rawHome = parts.first?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let home = (rawHome?.hasPrefix("/") == true) ? rawHome : nil
+        let rawShell = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        let shell = (rawShell?.isEmpty == false) ? rawShell : nil
+        return RemoteShellEnvironment(homeDirectory: home, shellPath: shell)
+    }
+
+    private func runOneShotProbeOutput(_ cmd: String) async -> String? {
         guard (try? await resolvePasswordIfNeeded()) != nil else { return nil }
         _ = ensurePoolLeaseIfNeeded()
         return await withControlSocketGate {
@@ -2222,7 +2306,6 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             catch { return nil }
             defer { certAccess?.close() }
             let process = Process()
-            let cmd = "printf '%s\\n' \"$HOME\""
             let ctrlArgs = controlMasterArguments
             let authArgs = sshAuthArgs(privateKeyURL: keyAccess?.url, certificateURL: certAccess?.url)
             let jumpArgs = advancedConnectionArgs(channel: .nonInteractiveSSH)
@@ -2256,14 +2339,30 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                 defer { grants?.close() }
                 let data = try await Self.runProbeProcess(process)
                 guard process.terminationStatus == 0 else { return nil }
-                if let output = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), output.hasPrefix("/") {
-                    return output
-                }
+                return String(data: data, encoding: .utf8)
             } catch {
                 return nil
             }
+        }
+    }
+
+    public func probeRemoteHome() async -> String? {
+        guard let output = await runOneShotProbeOutput("printf '%s\\n' \"$HOME\"")?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              output.hasPrefix("/") else {
             return nil
         }
+        return output
+    }
+
+    public func probeRemoteShellEnvironment() async -> RemoteShellEnvironment {
+        if let output = await runOneShotProbeOutput("printf '%s\\t%s\\n' \"$HOME\" \"$SHELL\"") {
+            let parsed = Self.parseRemoteShellEnvironment(output)
+            if parsed.homeDirectory != nil || parsed.shellPath != nil {
+                return parsed
+            }
+        }
+        return RemoteShellEnvironment(homeDirectory: await probeRemoteHome(), shellPath: nil)
     }
     
     private func resolveAndDispatchDirectory(_ raw: String) {

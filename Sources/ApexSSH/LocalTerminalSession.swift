@@ -32,7 +32,22 @@ public struct LocalShellIntegrationPlan: Sendable {
 /// High-performance local terminal session for macOS using Darwin POSIX PTY and user's default login shell
 public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable {
     public let session: Session
-    public var autoShellIntegration: Bool
+    private var autoShellIntegrationOverride: Bool?
+    private var sessionShellIntegrationEnabled: Bool?
+    public var autoShellIntegration: Bool {
+        get {
+            stateLock.withLock {
+                autoShellIntegrationOverride
+                    ?? sessionShellIntegrationEnabled
+                    ?? AppSettings.isAutoShellIntegrationEnabledSync
+            }
+        }
+        set {
+            stateLock.withLock {
+                autoShellIntegrationOverride = newValue
+            }
+        }
+    }
     
     private let stateLock = NSLock()
     private var storedConnectionState: SSHConnectionState = .disconnected
@@ -69,9 +84,16 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
     private var directoryStream = DirectoryChangeStreamParser()
     private var prevNet: AgentlessMonitor.NetTickState?
     
-    public init(session: Session = .local(), autoShellIntegration: Bool = true) {
+    public init(session: Session = .local(), autoShellIntegration: Bool? = nil) {
         self.session = session
-        self.autoShellIntegration = autoShellIntegration
+        self.autoShellIntegrationOverride = autoShellIntegration
+        self.sessionShellIntegrationEnabled = session.shellIntegrationEnabled
+    }
+
+    public func setShellIntegrationEnabled(_ enabled: Bool?) {
+        stateLock.withLock {
+            sessionShellIntegrationEnabled = enabled
+        }
     }
     
     public var wasUserInitiatedDisconnect: Bool { true }

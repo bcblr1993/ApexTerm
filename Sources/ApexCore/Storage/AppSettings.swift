@@ -131,6 +131,14 @@ public final class AppSettings: ObservableObject {
     public nonisolated static var isTriggerAutoResponseEnabledSync: Bool {
         triggerAutoResponseSyncLock.withLock { $0 }
     }
+    private nonisolated static let autoShellIntegrationSyncLock = OSAllocatedUnfairLock(
+        initialState: UserDefaults.standard.object(forKey: Keys.autoShellIntegrationEnabled) != nil
+            ? UserDefaults.standard.bool(forKey: Keys.autoShellIntegrationEnabled)
+            : true
+    )
+    public nonisolated static var isAutoShellIntegrationEnabledSync: Bool {
+        autoShellIntegrationSyncLock.withLock { $0 }
+    }
     
     // MARK: - Notification
     public static let didChangeNotification = Notification.Name("ApexSettingsDidChange")
@@ -285,7 +293,9 @@ public final class AppSettings: ObservableObject {
     }
     @Published public var autoShellIntegrationEnabled: Bool {
         didSet {
-            defaults.set(autoShellIntegrationEnabled, forKey: Keys.autoShellIntegrationEnabled)
+            let value = autoShellIntegrationEnabled
+            Self.autoShellIntegrationSyncLock.withLock { $0 = value }
+            defaults.set(value, forKey: Keys.autoShellIntegrationEnabled)
             NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
         }
     }
@@ -423,9 +433,11 @@ public final class AppSettings: ObservableObject {
         self.triggerAutoResponseEnabled = persistedTriggerAutoResponse
         Self.triggerAutoResponseSyncLock.withLock { $0 = persistedTriggerAutoResponse }
 
-        self.autoShellIntegrationEnabled = defaults.object(forKey: Keys.autoShellIntegrationEnabled) != nil
+        let persistedAutoShellIntegration = defaults.object(forKey: Keys.autoShellIntegrationEnabled) != nil
             ? defaults.bool(forKey: Keys.autoShellIntegrationEnabled)
             : true
+        self.autoShellIntegrationEnabled = persistedAutoShellIntegration
+        Self.autoShellIntegrationSyncLock.withLock { $0 = persistedAutoShellIntegration }
 
         self.multilinePasteGuardEnabled = defaults.object(forKey: Keys.multilinePasteGuardEnabled) != nil
             ? defaults.bool(forKey: Keys.multilinePasteGuardEnabled)

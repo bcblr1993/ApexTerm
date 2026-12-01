@@ -67,6 +67,9 @@ public protocol SSHSessionProtocol: AnyObject, Sendable {
     /// Overrides the TERM used by subsequent connects without rebuilding the client
     func setTerminalType(_ type: TerminalType)
     
+    /// Overrides per-session shell integration preference (`nil` inherits global AppSettings)
+    func setShellIntegrationEnabled(_ enabled: Bool?)
+    
     /// Whether the most recent disconnect was intentionally initiated by the user (e.g. typing `exit`/`logout`/`Ctrl+D` or closing the tab)
     var wasUserInitiatedDisconnect: Bool { get }
     
@@ -100,6 +103,7 @@ public extension SSHSessionProtocol {
     func setStateChangeHandler(_ handler: @Sendable @escaping (SSHConnectionState) -> Void) {}
     var terminalType: TerminalType { session.terminalType }
     func setTerminalType(_ type: TerminalType) {}
+    func setShellIntegrationEnabled(_ enabled: Bool?) {}
     var wasUserInitiatedDisconnect: Bool { false }
     func sendInputSync(_ data: Data) {
         Task { try? await sendInput(data) }

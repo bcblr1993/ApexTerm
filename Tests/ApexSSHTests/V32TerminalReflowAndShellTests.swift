@@ -1,9 +1,11 @@
 import XCTest
 import AppKit
+import SwiftUI
 import Darwin
 @testable import ApexCore
 @testable import ApexSSH
 @testable import ApexTerminal
+@testable import ApexUI
 
 final class V32TerminalReflowAndShellTests: XCTestCase {
 
@@ -506,5 +508,93 @@ final class V32TerminalReflowAndShellTests: XCTestCase {
             XCTAssertTrue(view.pasteFromClipboard())
             XCTAssertEqual(sent, ["rm -rf /tmp/release-cache"])
         }
+    }
+
+    // MARK: - Wave 1 Cross-Module Settings & Session Glue
+
+    @MainActor
+    func testTC_V32_Wave1_CrossModuleSettingsAndSessionGlue() throws {
+        let settings = AppSettings.shared
+        let prevShell = settings.autoShellIntegrationEnabled
+        let prevMulti = settings.multilinePasteGuardEnabled
+        let prevProd = settings.prodPasteGuardEnabled
+        defer {
+            settings.autoShellIntegrationEnabled = prevShell
+            settings.multilinePasteGuardEnabled = prevMulti
+            settings.prodPasteGuardEnabled = prevProd
+        }
+
+        // 1. Global AppSettings.autoShellIntegrationEnabled + Session.shellIntegrationEnabled precedence
+        settings.autoShellIntegrationEnabled = false
+        XCTAssertFalse(AppSettings.isAutoShellIntegrationEnabledSync)
+
+        let inheritLocal = SSHClientFactory.makeClient(for: Session.local()) as? LocalTerminalSession
+        XCTAssertEqual(inheritLocal?.autoShellIntegration, false)
+
+        let inheritRemote = SSHClientFactory.makeClient(
+            for: Session(name: "ssh-inherit", host: "198.51.100.30", username: "ops", tmuxSessionName: "ops_main")
+        ) as? NativeSSHSession
+        XCTAssertEqual(inheritRemote?.isShellIntegrationEnabled, false)
+        XCTAssertEqual(inheritRemote?.tmuxSessionName, "ops_main")
+        XCTAssertNil(inheritRemote?.remoteShellIntegrationCommand(forRemoteShell: "/bin/zsh"))
+
+        // Per-session true overrides global false
+        let forceEnableSession = Session(
+            name: "ssh-force-on",
+            host: "198.51.100.31",
+            username: "ops",
+            shellIntegrationEnabled: true
+        )
+        let forceOnRemote = NativeSSHSession(session: forceEnableSession)
+        XCTAssertTrue(forceOnRemote.isShellIntegrationEnabled)
+        XCTAssertNotNil(forceOnRemote.remoteShellIntegrationCommand(forRemoteShell: "/bin/bash"))
+        XCTAssertNil(forceOnRemote.remoteShellIntegrationCommand(forRemoteShell: "/bin/csh"))
+
+        // Global true + per-session false disables integration
+        settings.autoShellIntegrationEnabled = true
+        XCTAssertTrue(AppSettings.isAutoShellIntegrationEnabledSync)
+        XCTAssertEqual(inheritLocal?.autoShellIntegration, true)
+        XCTAssertEqual(inheritRemote?.isShellIntegrationEnabled, true)
+        XCTAssertNotNil(inheritRemote?.remoteShellIntegrationCommand(forRemoteShell: "/bin/zsh"))
+
+        var forceOffLocal = Session.local()
+        forceOffLocal.shellIntegrationEnabled = false
+        let localForceOff = LocalTerminalSession(session: forceOffLocal)
+        XCTAssertFalse(localForceOff.autoShellIntegration)
+
+        // 2. Remote shell environment parser filters MOTD banners and preserves home + shell
+        let parsed = NativeSSHSession.parseRemoteShellEnvironment("Welcome to Ubuntu\n/home/deploy\t/usr/bin/fish\n")
+        XCTAssertEqual(parsed, NativeSSHSession.RemoteShellEnvironment(homeDirectory: "/home/deploy", shellPath: "/usr/bin/fish"))
+        XCTAssertEqual(
+            NativeSSHSession.parseRemoteShellEnvironment("% Invalid input detected\n"),
+            NativeSSHSession.RemoteShellEnvironment(homeDirectory: nil, shellPath: nil)
+        )
+
+        // 3. TerminalTabItem.applySessionUpdate propagates shellIntegrationEnabled & tmuxSessionName
+        let baseSession = Session(name: "NodeA", host: "198.51.100.40", username: "ops", environmentTier: .dev)
+        let nativeClient = NativeSSHSession(session: baseSession)
+        let tab = TerminalTabItem(session: baseSession, sshClient: nativeClient)
+        var updatedSession = baseSession
+        updatedSession.environmentTier = .prod
+        updatedSession.shellIntegrationEnabled = false
+        updatedSession.tmuxSessionName = "prod_attach"
+        tab.applySessionUpdate(updatedSession)
+        XCTAssertEqual(tab.panes.first?.session.environmentTier, .prod)
+        XCTAssertFalse(nativeClient.isShellIntegrationEnabled)
+        XCTAssertEqual(nativeClient.tmuxSessionName, "prod_attach")
+        tab.tearDown()
+
+        // 4. WorkspaceView binds paste guardrails and [PROD] tier to TerminalRepresentable
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let workspaceSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/ApexUI/Workspace/WorkspaceView.swift"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(workspaceSource.contains("multilinePasteGuardEnabled: themeSettings.multilinePasteGuardEnabled"))
+        XCTAssertTrue(workspaceSource.contains("prodPasteGuardEnabled: themeSettings.prodPasteGuardEnabled"))
+        XCTAssertTrue(workspaceSource.contains("isProductionEnvironment: pane.session.environmentTier == .prod"))
     }
 }

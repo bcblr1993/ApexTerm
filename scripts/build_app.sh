@@ -210,7 +210,7 @@ spctl --assess --type execute --verbose=2 "${APP_DIR}"
 # Retain that internal path for upgrade compatibility; the DMG uses AetherTerm.app.
 LEGACY_ARCHIVE_DIR=$(mktemp -d /tmp/aetherterm_update.XXXXXX)
 cp -R "${APP_DIR}" "${LEGACY_ARCHIVE_DIR}/ApexTerm.app"
-tar --uid 0 --gid 0 --uname root --gname wheel -czf "${DIST_ARCHIVE}" -C "${LEGACY_ARCHIVE_DIR}" "ApexTerm.app"
+COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname root --gname wheel -czf "${DIST_ARCHIVE}" -C "${LEGACY_ARCHIVE_DIR}" "ApexTerm.app"
 rm -rf "${LEGACY_ARCHIVE_DIR}"
 
 # Create Distribution DMG

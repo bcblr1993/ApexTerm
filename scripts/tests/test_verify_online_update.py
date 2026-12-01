@@ -54,15 +54,24 @@ class OnlineUpdateVerificationTests(unittest.TestCase):
                 mock_cm.__enter__.return_value = mock_cm
                 return mock_cm
 
-            def fake_urlretrieve(url, filename, *args, **kwargs):
+            def fake_download(url, filename):
                 with open(archive, "rb") as src, open(filename, "wb") as dst:
                     dst.write(src.read())
 
+            real_run = subprocess.run
+            codesign_calls = []
+
+            def selective_run(cmd, *args, **kwargs):
+                if cmd and cmd[0] == "codesign":
+                    codesign_calls.append(cmd)
+                    return codesign_result
+                return real_run(cmd, *args, **kwargs)
+
             with patch("urllib.request.urlopen", side_effect=fake_urlopen), \
-                 patch("urllib.request.urlretrieve", side_effect=fake_urlretrieve), \
-                 patch("subprocess.run", return_value=codesign_result) as mock_run:
+                 patch.object(mod, "download_file", side_effect=fake_download), \
+                 patch("subprocess.run", side_effect=selective_run):
                 mod.verify_release(version_arg, local_build_dir="/nonexistent")
-                return mock_run
+                return codesign_calls
 
     def test_script_requires_version_argument(self):
         script = Path(__file__).parents[1] / 'verify_online_update.py'
@@ -74,9 +83,9 @@ class OnlineUpdateVerificationTests(unittest.TestCase):
         mod = self._load_module()
         fake_codesign = MagicMock(returncode=0, stdout="", stderr="")
         for version_arg in ("1.7.0", "v1.7.0"):
-            mock_run = self._run_mock_release(mod, version_arg, fake_codesign)
-            self.assertEqual(mock_run.call_count, 1)
-            cmd = mock_run.call_args.args[0]
+            codesign_calls = self._run_mock_release(mod, version_arg, fake_codesign)
+            self.assertEqual(len(codesign_calls), 1)
+            cmd = codesign_calls[0]
             self.assertEqual(cmd[:6], ["codesign", "--verify", "--deep", "--strict", "--verbose=2", "-R"])
             self.assertTrue(cmd[6].startswith("="))
             self.assertEqual(cmd[6], mod.EXPECTED_CODE_REQUIREMENT)

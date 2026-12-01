@@ -20,7 +20,6 @@ import json
 import urllib.request
 import urllib.error
 import tempfile
-import tarfile
 import plistlib
 import subprocess
 import argparse
@@ -36,6 +35,25 @@ def log(msg):
 def fail(msg):
     print(f"\033[31m[ERROR] {msg}\033[0m", file=sys.stderr)
     sys.exit(1)
+
+def download_file(url: str, dest: str):
+    res = subprocess.run(
+        [
+            "/usr/bin/curl",
+            "-fsSL",
+            "--retry", "2",
+            "--connect-timeout", "15",
+            "--max-time", "120",
+            "-A", "AetherTerm-Release-Verifier",
+            "-o", dest,
+            url,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip()
+        fail(f"下载更新包失败 ({url}): {detail}")
 
 def verify_release(target_version: str, local_build_dir: str = ".build"):
     clean_target = target_version.lstrip("vV")
@@ -95,15 +113,18 @@ def verify_release(target_version: str, local_build_dir: str = ".build"):
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_archive = os.path.join(tmpdir, expected_tar)
         log(f"   正在下载 {expected_tar} 至临时目录用于解压验真...")
-        urllib.request.urlretrieve(tar_url, tmp_archive)
+        download_file(tar_url, tmp_archive)
         
         extract_dir = os.path.join(tmpdir, "extracted")
         os.makedirs(extract_dir, exist_ok=True)
-        with tarfile.open(tmp_archive, "r:gz") as tar:
-            if hasattr(tarfile, 'data_filter'):
-                tar.extractall(extract_dir, filter='data')
-            else:
-                tar.extractall(extract_dir)
+        tar_res = subprocess.run(
+            ["/usr/bin/tar", "-xzf", tmp_archive, "-C", extract_dir],
+            capture_output=True,
+            text=True,
+        )
+        if tar_res.returncode != 0:
+            detail = (tar_res.stderr or tar_res.stdout).strip()
+            fail(f"解压更新包失败 (tar 退出码: {tar_res.returncode}): {detail}")
             
         found_app = None
         for candidate in ["AetherTerm.app", "ApexTerm.app"]:

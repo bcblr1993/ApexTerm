@@ -36,6 +36,8 @@ public enum CommandPaletteAppAction: String, CaseIterable, Codable, Sendable {
     case toggleQuickCommandBar = "toggle_quick_command_bar"
     case toggleSFTP = "toggle_sftp"
     case openBatchOperations = "open_batch_operations"
+    case manageTriggers = "manage_triggers"
+    case quickConnect = "quick_connect"
     case clearScrollback = "clear_scrollback"
     case lockApp = "lock_app"
     case openSettings = "open_settings"
@@ -62,6 +64,8 @@ public enum CommandPaletteAppAction: String, CaseIterable, Codable, Sendable {
         case .toggleQuickCommandBar: return "显示 / 隐藏底部快捷命令栏"
         case .toggleSFTP: return "显示 / 隐藏 SFTP 文件管理面板"
         case .openBatchOperations: return CommandPaletteItem.batchOperationsTitle
+        case .manageTriggers: return "管理终端触发器 (Manage Triggers)"
+        case .quickConnect: return "快速直连 SSH (Quick Connect)"
         case .clearScrollback: return "清除当前终端屏幕与回滚缓冲区"
         case .lockApp: return "立即锁定应用"
         case .openSettings: return "打开偏好设置"
@@ -90,6 +94,8 @@ public enum CommandPaletteAppAction: String, CaseIterable, Codable, Sendable {
         case .toggleQuickCommandBar: return "terminal"
         case .toggleSFTP: return "folder"
         case .openBatchOperations: return CommandPaletteItem.batchOperationsIconName
+        case .manageTriggers: return "wand.and.stars"
+        case .quickConnect: return "bolt.horizontal.circle"
         case .clearScrollback: return "trash"
         case .lockApp: return "lock.fill"
         case .openSettings: return "gearshape"
@@ -118,6 +124,8 @@ public enum CommandPaletteAppAction: String, CaseIterable, Codable, Sendable {
         case .toggleQuickCommandBar: return ApexShortcutRegistry.shortcutHint(for: .toggleQuickCommandBar)
         case .toggleSFTP: return ApexShortcutRegistry.shortcutHint(for: .toggleSFTP)
         case .openBatchOperations: return CommandPaletteItem.batchOperationsShortcutHint
+        case .manageTriggers: return nil
+        case .quickConnect: return nil
         case .clearScrollback: return ApexShortcutRegistry.shortcutHint(for: .clearScrollback)
         case .lockApp: return ApexShortcutRegistry.shortcutHint(for: .lockApp)
         case .openSettings: return ApexShortcutRegistry.shortcutHint(for: .openSettings)

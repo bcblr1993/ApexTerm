@@ -3,6 +3,29 @@ import AppKit
 import UniformTypeIdentifiers
 import ApexCore
 
+/// Smart filter presets for the session sidebar.
+public enum SidebarSmartFilter: String, CaseIterable, Identifiable, Sendable {
+    case all = "全部"
+    case pinned = "置顶"
+    case recent = "最近"
+    case online = "在线"
+    case prod = "PROD"
+    case staging = "STAGING"
+    case dev = "DEV"
+
+    public var id: String { rawValue }
+
+    var iconName: String? {
+        switch self {
+        case .all: return nil
+        case .pinned: return "pin.fill"
+        case .recent: return "clock.arrow.circlepath"
+        case .online: return "circle.fill"
+        case .prod, .staging, .dev: return nil
+        }
+    }
+}
+
 private struct GroupShareExportRequest: Identifiable {
     let id = UUID()
     let folder: String?
@@ -25,6 +48,11 @@ public struct SidebarView: View {
     let onRunSnippet: ((Snippet) -> Void)?
     
     @State private var searchFilter = ""
+    @State private var smartFilter: SidebarSmartFilter = .all
+    @State private var quickConnectInput = ""
+    @State private var quickConnectError: String?
+    @FocusState private var isQuickConnectFocused: Bool
+    @State private var liveConnectedSessionIDs: Set<UUID>
     @State private var showingAddSheet = false
     @State private var showingImportSheet = false
     @State private var exportRequest: GroupShareExportRequest?
@@ -40,17 +68,21 @@ public struct SidebarView: View {
 
     /// Stable identity for the virtual local-terminal row in `List(selection:)`.
     public static let sidebarLocalRowID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+    public static let focusQuickConnectNotification = Notification.Name("ApexTermFocusQuickConnect")
+    public static let connectedSessionsChangedNotification = Notification.Name("ApexTermConnectedSessionsChanged")
     
     public init(
         store: SessionStore,
         selectedSession: Binding<Session?>,
         onConnect: @escaping (Session) -> Void,
-        onRunSnippet: ((Snippet) -> Void)? = nil
+        onRunSnippet: ((Snippet) -> Void)? = nil,
+        initialConnectedSessionIDs: Set<UUID> = []
     ) {
         self.store = store
         self._selectedSession = selectedSession
         self.onConnect = onConnect
         self.onRunSnippet = onRunSnippet
+        self._liveConnectedSessionIDs = State(initialValue: initialConnectedSessionIDs)
     }
     
     public var body: some View {
@@ -144,13 +176,20 @@ public struct SidebarView: View {
                 }
             }
             .padding(.horizontal, ApexStyle.s4)
-            .padding(.bottom, ApexStyle.s3)
+            .padding(.bottom, ApexStyle.s2)
+
+            quickConnectBar
+                .padding(.horizontal, ApexStyle.s4)
+                .padding(.bottom, ApexStyle.s2)
+
+            smartFilterBar
+                .padding(.bottom, ApexStyle.s2)
             
             Divider()
                 .padding(.horizontal, ApexStyle.s4)
                 .padding(.bottom, ApexStyle.s1)
             
-            if store.sessions.isEmpty && searchFilter.isEmpty {
+            if store.sessions.isEmpty && searchFilter.isEmpty && smartFilter == .all {
                 VStack(spacing: 16) {
                     Spacer()
                     Image(systemName: "server.rack")
@@ -184,7 +223,8 @@ public struct SidebarView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 // Session tree
-                let matchesLocalRow = searchFilter.isEmpty || "本地终端".localizedCaseInsensitiveContains(searchFilter) || "local".localizedCaseInsensitiveContains(searchFilter)
+                let matchesLocalRow = smartFilter == .all && (searchFilter.isEmpty || "本地终端".localizedCaseInsensitiveContains(searchFilter) || "local".localizedCaseInsensitiveContains(searchFilter))
+                let hasAnyMatchingRemote = !groupedFolders.isEmpty
                 List(selection: selectedSessionID) {
                     if matchesLocalRow {
                         Section(header: Label("本地环境", systemImage: "laptopcomputer").font(.caption).fontWeight(.semibold)) {
@@ -208,7 +248,7 @@ public struct SidebarView: View {
                         ForEach(groupedFolders, id: \.self) { folder in
                             DisclosureGroup(
                                 isExpanded: Binding(
-                                    get: { !collapsedFolders.contains(folder) || !searchFilter.isEmpty },
+                                    get: { !collapsedFolders.contains(folder) || !searchFilter.isEmpty || smartFilter != .all },
                                     set: { expanded in
                                         if expanded { collapsedFolders.remove(folder) }
                                         else { collapsedFolders.insert(folder) }
@@ -220,6 +260,7 @@ public struct SidebarView: View {
                                         SessionRow(
                                             session: session,
                                             isSelected: rowSelected,
+                                            isOnline: liveConnectedSessionIDs.contains(session.id),
                                             onConnect: { onConnect(session) }
                                         )
                                         .fontWeight(rowSelected ? .semibold : .regular)
@@ -233,6 +274,9 @@ public struct SidebarView: View {
                                         .contextMenu {
                                             Button(L10n.connectAction) {
                                                 onConnect(session)
+                                            }
+                                            Button(session.isPinned ? "取消置顶" : "置顶会话") {
+                                                store.togglePin(sessionID: session.id)
                                             }
                                             Button(L10n.editSessionAction) {
                                                 editingSession = session
@@ -300,9 +344,9 @@ public struct SidebarView: View {
                         }
                     }
 
-                    if !searchFilter.isEmpty && !matchesLocalRow && !store.sessions.contains(where: { Self.matchesSearch($0, filter: searchFilter) }) {
+                    if (!searchFilter.isEmpty || smartFilter != .all) && !matchesLocalRow && !hasAnyMatchingRemote {
                         ContentUnavailableView("未找到匹配会话", systemImage: "magnifyingglass",
-                                               description: Text("检查会话名称、标签或主机地址，或清空搜索重试。"))
+                                               description: Text("尝试切换筛选标签、检查主机名称或清空搜索重试。"))
                     }
                 }
                 .listStyle(.sidebar)
@@ -437,6 +481,15 @@ public struct SidebarView: View {
             guard !lockManager.isLocked else { return }
             exportRequest = GroupShareExportRequest(folder: nil, sessionIDs: nil)
         }
+        .onReceive(NotificationCenter.default.publisher(for: Self.focusQuickConnectNotification)) { _ in
+            guard !lockManager.isLocked else { return }
+            isQuickConnectFocused = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Self.connectedSessionsChangedNotification)) { notif in
+            if let ids = notif.userInfo?["sessionIDs"] as? Set<UUID> {
+                liveConnectedSessionIDs = ids
+            }
+        }
     }
 
     // MARK: - Group Share Helpers
@@ -539,11 +592,141 @@ public struct SidebarView: View {
     }
     
     private var groupedFolders: [String] {
-        Self.folderNames(sessions: store.sessions, extraFolders: store.folders, searchFilter: searchFilter)
+        Self.folderNames(
+            sessions: store.sessions,
+            extraFolders: store.folders,
+            searchFilter: searchFilter,
+            smartFilter: smartFilter,
+            connectedSessionIDs: liveConnectedSessionIDs
+        )
     }
     
     private func sessionsInFolder(_ folder: String) -> [Session] {
-        Self.sessions(in: folder, from: store.sessions, searchFilter: searchFilter)
+        Self.sessions(
+            in: folder,
+            from: store.sessions,
+            searchFilter: searchFilter,
+            smartFilter: smartFilter,
+            connectedSessionIDs: liveConnectedSessionIDs
+        )
+    }
+
+    // MARK: - Quick Connect & Smart Filters
+
+    @ViewBuilder
+    private var quickConnectBar: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
+                Image(systemName: "bolt.horizontal.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(ApexStyle.accent)
+                    .accessibilityHidden(true)
+
+                TextField("快速直连 user@host[:port]", text: $quickConnectInput)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11, design: .monospaced))
+                    .focused($isQuickConnectFocused)
+                    .accessibilityLabel("快速直连 SSH 输入框")
+                    .onChange(of: quickConnectInput) { _, _ in
+                        quickConnectError = nil
+                    }
+                    .onSubmit {
+                        triggerQuickConnect()
+                    }
+
+                if !quickConnectInput.isEmpty {
+                    ApexIconButton(
+                        icon: "xmark.circle.fill",
+                        label: "清空快速直连输入",
+                        size: 16,
+                        iconSize: 10
+                    ) {
+                        quickConnectInput = ""
+                        quickConnectError = nil
+                    }
+                }
+
+                ApexIconButton(
+                    icon: "arrow.right.circle.fill",
+                    label: "快速直连",
+                    size: 20,
+                    iconSize: 12,
+                    tint: ApexStyle.accent
+                ) {
+                    triggerQuickConnect()
+                }
+                .disabled(quickConnectInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding(.horizontal, 7)
+            .frame(height: 24)
+            .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
+            .overlay(
+                RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
+                    .stroke(
+                        quickConnectError != nil
+                            ? ApexStyle.error.opacity(0.75)
+                            : (isQuickConnectFocused ? ApexStyle.accent.opacity(0.6) : ApexStyle.border.opacity(0.7)),
+                        lineWidth: 0.75
+                    )
+            )
+
+            if let err = quickConnectError {
+                Text(err)
+                    .font(.system(size: 10))
+                    .foregroundColor(ApexStyle.error)
+                    .lineLimit(2)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var smartFilterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 5) {
+                ForEach(SidebarSmartFilter.allCases) { filter in
+                    ApexPillButton(
+                        title: filter.rawValue,
+                        icon: filter.iconName,
+                        isSelected: smartFilter == filter,
+                        count: countForSmartFilter(filter)
+                    ) {
+                        smartFilter = filter
+                    }
+                    .accessibilityLabel("筛选会话：\(filter.rawValue)")
+                }
+            }
+            .padding(.horizontal, ApexStyle.s4)
+            .padding(.vertical, 1)
+        }
+    }
+
+    private func countForSmartFilter(_ filter: SidebarSmartFilter) -> Int? {
+        switch filter {
+        case .all:
+            return nil
+        case .pinned, .recent, .online, .prod, .staging, .dev:
+            let count = store.sessions.filter {
+                Self.matchesSmartFilter($0, filter: filter, connectedSessionIDs: liveConnectedSessionIDs)
+            }.count
+            return count > 0 ? count : nil
+        }
+    }
+
+    private func triggerQuickConnect() {
+        let trimmed = quickConnectInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard let session = Self.buildQuickConnectSession(from: trimmed) else {
+            quickConnectError = "格式无效，请使用 user@host[:port] 或 ssh [-p port] [-i key] user@host"
+            return
+        }
+        quickConnectInput = ""
+        quickConnectError = nil
+        onConnect(session)
+        showToast("正在直连 \(session.username)@\(session.host):\(session.port)", isSuccess: true)
+    }
+
+    public static func buildQuickConnectSession(from rawInput: String) -> Session? {
+        SessionStore.parseQuickConnect(rawInput)?.toSession()
     }
 
     /// Blank or padded folder names group under the same trimmed key the tree renders.
@@ -561,10 +744,72 @@ public struct SidebarView: View {
             (session.environmentTier?.badgeText.localizedCaseInsensitiveContains(query) == true)
     }
 
+    public static func matchesSmartFilter(
+        _ session: Session,
+        filter: SidebarSmartFilter,
+        connectedSessionIDs: Set<UUID> = []
+    ) -> Bool {
+        switch filter {
+        case .all:
+            return true
+        case .pinned:
+            return session.isPinned
+        case .recent:
+            return session.lastConnectedAt != nil
+        case .online:
+            return connectedSessionIDs.contains(session.id)
+        case .prod:
+            return session.environmentTier == .prod
+        case .staging:
+            return session.environmentTier == .staging
+        case .dev:
+            return session.environmentTier == .dev
+        }
+    }
+
+    public static func sortedSessions(
+        _ sessions: [Session],
+        filter: SidebarSmartFilter = .all,
+        connectedSessionIDs: Set<UUID> = []
+    ) -> [Session] {
+        sessions.enumerated().sorted { lhs, rhs in
+            if lhs.element.isPinned != rhs.element.isPinned {
+                return lhs.element.isPinned && !rhs.element.isPinned
+            }
+            if filter == .recent {
+                let lDate = lhs.element.lastConnectedAt ?? .distantPast
+                let rDate = rhs.element.lastConnectedAt ?? .distantPast
+                if lDate != rDate {
+                    return lDate > rDate
+                }
+            }
+            let lOnline = connectedSessionIDs.contains(lhs.element.id)
+            let rOnline = connectedSessionIDs.contains(rhs.element.id)
+            if lOnline != rOnline {
+                return lOnline && !rOnline
+            }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
     /// While searching, folders without a matching session are hidden instead of rendering empty groups.
     public static func folderNames(sessions: [Session], extraFolders: [String], searchFilter: String) -> [String] {
-        var set = Set(sessions.filter { matchesSearch($0, filter: searchFilter) }.map(normalizedFolder(of:)))
-        if searchFilter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        folderNames(sessions: sessions, extraFolders: extraFolders, searchFilter: searchFilter, smartFilter: .all, connectedSessionIDs: [])
+    }
+
+    public static func folderNames(
+        sessions: [Session],
+        extraFolders: [String],
+        searchFilter: String,
+        smartFilter: SidebarSmartFilter,
+        connectedSessionIDs: Set<UUID> = []
+    ) -> [String] {
+        let matching = sessions.filter {
+            matchesSearch($0, filter: searchFilter) &&
+                matchesSmartFilter($0, filter: smartFilter, connectedSessionIDs: connectedSessionIDs)
+        }
+        var set = Set(matching.map(normalizedFolder(of:)))
+        if searchFilter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && smartFilter == .all {
             for f in extraFolders {
                 let trimmed = f.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty { set.insert(trimmed) }
@@ -574,7 +819,22 @@ public struct SidebarView: View {
     }
 
     public static func sessions(in folder: String, from sessions: [Session], searchFilter: String) -> [Session] {
-        sessions.filter { normalizedFolder(of: $0) == folder && matchesSearch($0, filter: searchFilter) }
+        self.sessions(in: folder, from: sessions, searchFilter: searchFilter, smartFilter: .all, connectedSessionIDs: [])
+    }
+
+    public static func sessions(
+        in folder: String,
+        from sessions: [Session],
+        searchFilter: String,
+        smartFilter: SidebarSmartFilter,
+        connectedSessionIDs: Set<UUID> = []
+    ) -> [Session] {
+        let filtered = sessions.filter {
+            normalizedFolder(of: $0) == folder &&
+                matchesSearch($0, filter: searchFilter) &&
+                matchesSmartFilter($0, filter: smartFilter, connectedSessionIDs: connectedSessionIDs)
+        }
+        return sortedSessions(filtered, filter: smartFilter, connectedSessionIDs: connectedSessionIDs)
     }
     
     @ViewBuilder
@@ -613,12 +873,16 @@ struct SessionRow: View {
     @ObservedObject private var themeSettings = AppSettings.shared
     let session: Session
     let isSelected: Bool
+    var isOnline: Bool = false
     let onConnect: () -> Void
     
     @State private var isHovered = false
     
     private var dotColor: Color {
-        Color(hex: session.colorHex ?? (session.isLocal ? "#34C759" : "#0A84FF")) ?? .blue
+        if isOnline {
+            return ApexStyle.success
+        }
+        return Color(hex: session.colorHex ?? (session.isLocal ? "#34C759" : "#0A84FF")) ?? .blue
     }
     
     var body: some View {
@@ -630,11 +894,18 @@ struct SessionRow: View {
                     Circle()
                         .stroke(Color.primary.opacity(isSelected ? 0.5 : 0), lineWidth: 1)
                 )
-                .shadow(color: dotColor.opacity(isHovered ? 0.6 : 0.35), radius: isHovered ? 3.5 : 2)
+                .shadow(color: dotColor.opacity(isOnline || isHovered ? 0.65 : 0.35), radius: isOnline || isHovered ? 3.5 : 2)
                 .scaleEffect(isHovered ? 1.15 : 1.0)
             
             VStack(alignment: .leading, spacing: ApexStyle.sMicro) {
                 HStack(spacing: 5) {
+                    if session.isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundColor(isSelected ? .primary : ApexStyle.accent)
+                            .accessibilityLabel("已置顶")
+                    }
+
                     Text(session.name)
                         .font(.subheadline)
                         .foregroundColor(isSelected ? .primary : ApexStyle.primary)

@@ -16,10 +16,24 @@ public struct BatchOperationsSheet: View {
     public let initialFolder: String?
     public let activeConnectionStates: [UUID: SSHConnectionState]
 
+    public static let minSheetWidth: CGFloat = 540
+    public static let idealSheetWidth: CGFloat = 860
+    public static let maxSheetWidth: CGFloat = 1120
+    public static let minSheetHeight: CGFloat = 380
+    public static let idealSheetHeight: CGFloat = 640
+    public static let maxSheetHeight: CGFloat = 840
+
     private enum ResultFilter: String, CaseIterable, Identifiable {
         case all = "全部"
         case failed = "失败"
         case succeeded = "成功"
+
+        var id: String { rawValue }
+    }
+
+    private enum ResultViewMode: String, CaseIterable, Identifiable {
+        case hostList = "主机列表"
+        case clustering = "输出聚类 / Diff"
 
         var id: String { rawValue }
     }
@@ -43,6 +57,10 @@ public struct BatchOperationsSheet: View {
     @State private var showProdConfirmation: Bool = false
     @State private var expandedResultIDs: Set<UUID> = []
     @State private var resultFilter: ResultFilter = .all
+    @State private var resultViewMode: ResultViewMode = .hostList
+    @State private var normalizationOptions: BatchOutputNormalizationOptions = .default
+    @State private var expandedClusterIDs: Set<String> = []
+    @State private var selectedDiffHostIDByCluster: [String: UUID] = [:]
     @State private var toastMessage: String?
     @State private var toastIsError: Bool = false
     @State private var showCloseConfirmation: Bool = false
@@ -149,6 +167,9 @@ public struct BatchOperationsSheet: View {
     }
 
     public static func isProductionSession(_ session: Session) -> Bool {
+        if session.environmentTier == .prod {
+            return true
+        }
         if let hex = session.colorHex?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
            hex == "#FF453A" {
             return true
@@ -172,6 +193,23 @@ public struct BatchOperationsSheet: View {
 
     private var resolvedCommandPreview: String {
         BatchCommandTemplate.interpolate(commandText, context: templateVariables)
+    }
+
+    private var clusteringReport: BatchOutputClusteringReport {
+        let samples = manager.results
+            .filter { $0.status.isTerminal }
+            .map {
+                BatchOutputHostSample(
+                    id: $0.sessionID,
+                    hostName: $0.hostName,
+                    hostAddress: $0.hostAddress,
+                    stdout: $0.stdout,
+                    stderr: $0.stderr,
+                    exitCode: $0.exitCode,
+                    isSucceeded: $0.status == .succeeded
+                )
+            }
+        return BatchOutputClusterer.cluster(samples: samples, options: normalizationOptions)
     }
 
     private var filteredResults: [BatchHostResult] {
@@ -206,17 +244,24 @@ public struct BatchOperationsSheet: View {
 
             HSplitView {
                 hostSelectionPane
-                    .frame(minWidth: 250, idealWidth: 280, maxWidth: 340)
+                    .frame(minWidth: 190, idealWidth: 260, maxWidth: 340)
 
                 executionAndResultsPane
-                    .frame(minWidth: 460, maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(minWidth: 320, idealWidth: 560, maxWidth: .infinity, maxHeight: .infinity)
             }
             .background(ApexStyle.surface)
 
             Divider()
             footerBar
         }
-        .frame(width: 860, height: 640)
+        .frame(
+            minWidth: Self.minSheetWidth,
+            idealWidth: Self.idealSheetWidth,
+            maxWidth: Self.maxSheetWidth,
+            minHeight: Self.minSheetHeight,
+            idealHeight: Self.idealSheetHeight,
+            maxHeight: Self.maxSheetHeight
+        )
         .background(ApexStyle.surface)
         .apexTheme()
         .confirmationDialog(
@@ -289,7 +334,7 @@ public struct BatchOperationsSheet: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 240)
+            .frame(minWidth: 170, idealWidth: 210, maxWidth: 240)
             .disabled(manager.isRunning)
 
             ApexIconButton(icon: "xmark", label: "关闭 (Esc)", size: 26, iconSize: 11) {
@@ -754,32 +799,18 @@ public struct BatchOperationsSheet: View {
 
     private var resultsSection: some View {
         VStack(alignment: .leading, spacing: ApexStyle.s2) {
-            HStack(spacing: ApexStyle.s2) {
-                Text("执行结果")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundColor(ApexStyle.primary)
-
-                if manager.totalCount > 0 {
-                    Text("成功 \(manager.succeededCount) · 失败 \(manager.failedCount) · 取消 \(manager.cancelledCount) / 共 \(manager.totalCount)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundColor(ApexStyle.secondary)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: ApexStyle.s2) {
+                    resultsHeaderTitleGroup
+                    Spacer(minLength: 4)
+                    resultsHeaderControls
                 }
-
-                Spacer()
-
-                if !manager.results.isEmpty {
-                    Picker("筛选", selection: $resultFilter) {
-                        ForEach(ResultFilter.allCases) { item in
-                            Text(item.rawValue).tag(item)
-                        }
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: ApexStyle.s2) {
+                        resultsHeaderTitleGroup
+                        Spacer(minLength: 4)
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(width: 170)
-
-                    ProgressView(value: manager.overallProgress)
-                        .progressViewStyle(.linear)
-                        .frame(width: 100)
+                    resultsHeaderControls
                 }
             }
 
@@ -789,6 +820,7 @@ public struct BatchOperationsSheet: View {
                     Image(systemName: "terminal")
                         .font(.system(size: 30))
                         .foregroundColor(ApexStyle.secondary.opacity(0.5))
+                        .accessibilityHidden(true)
                     Text("在左侧勾选目标主机并点击执行后，各主机的实时状态与输出将显示在此处")
                         .font(.caption)
                         .foregroundColor(ApexStyle.secondary)
@@ -797,6 +829,8 @@ public struct BatchOperationsSheet: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .apexPanel()
+            } else if mode == .command && resultViewMode == .clustering {
+                clusteringResultsView
             } else if filteredResults.isEmpty {
                 VStack(spacing: ApexStyle.s2) {
                     Spacer()
@@ -820,6 +854,329 @@ public struct BatchOperationsSheet: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private var resultsHeaderTitleGroup: some View {
+        Text("执行结果")
+            .font(.subheadline.weight(.semibold))
+            .foregroundColor(ApexStyle.primary)
+            .fixedSize()
+
+        if manager.totalCount > 0 {
+            Text("成功 \(manager.succeededCount) · 失败 \(manager.failedCount) · 取消 \(manager.cancelledCount) / 共 \(manager.totalCount)")
+                .font(.caption.monospacedDigit())
+                .foregroundColor(ApexStyle.secondary)
+                .lineLimit(1)
+        }
+    }
+
+    @ViewBuilder
+    private var resultsHeaderControls: some View {
+        if !manager.results.isEmpty {
+            HStack(spacing: ApexStyle.s2) {
+                if mode == .command {
+                    Picker("视图模式", selection: $resultViewMode) {
+                        ForEach(ResultViewMode.allCases) { viewMode in
+                            Text(viewMode.rawValue).tag(viewMode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 175)
+                    .accessibilityLabel("切换执行结果视图模式")
+                }
+
+                if mode != .command || resultViewMode == .hostList {
+                    Picker("筛选", selection: $resultFilter) {
+                        ForEach(ResultFilter.allCases) { item in
+                            Text(item.rawValue).tag(item)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 150)
+                    .accessibilityLabel("筛选主机执行状态")
+                }
+
+                ProgressView(value: manager.overallProgress)
+                    .progressViewStyle(.linear)
+                    .frame(width: 72)
+                    .accessibilityLabel("批量任务总进度")
+            }
+        }
+    }
+
+    private var clusteringResultsView: some View {
+        let report = clusteringReport
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                HStack(spacing: 4) {
+                    Image(systemName: report.driftHostCount == 0 && report.totalHostCount > 0 ? "checkmark.seal.fill" : "chart.bar.doc.horizontal")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(report.driftHostCount == 0 && report.totalHostCount > 0 ? ApexStyle.success : ApexStyle.warning)
+                        .accessibilityHidden(true)
+                    Text(report.summaryText)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundColor(ApexStyle.primary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    (report.driftHostCount == 0 && report.totalHostCount > 0 ? ApexStyle.success : ApexStyle.warning).opacity(0.12),
+                    in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
+                )
+
+                Spacer(minLength: 4)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    Text("标准化:")
+                        .font(.caption2)
+                        .foregroundColor(ApexStyle.secondary)
+                    normalizationOptionPill("忽略主机名", option: .ignoreHostnames)
+                    normalizationOptionPill("忽略时间戳", option: .ignoreTimestamps)
+                    normalizationOptionPill("忽略 UUID", option: .ignoreUUIDs)
+                    normalizationOptionPill("忽略数字", option: .ignoreNumbers)
+                }
+            }
+
+            if report.totalHostCount == 0 {
+                VStack(spacing: ApexStyle.s2) {
+                    Spacer()
+                    Text("等待主机执行完成后自动生成输出聚类与基准 Diff")
+                        .font(.caption)
+                        .foregroundColor(ApexStyle.secondary)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(report.clusters) { cluster in
+                            clusterCard(cluster, report: report)
+                        }
+                    }
+                    .padding(8)
+                }
+                .apexPanel()
+            }
+        }
+    }
+
+    private func normalizationOptionPill(
+        _ title: String,
+        option: BatchOutputNormalizationOptions
+    ) -> some View {
+        let isSelected = normalizationOptions.contains(option)
+        return ApexPillButton(title: title, isSelected: isSelected) {
+            if isSelected {
+                normalizationOptions.remove(option)
+            } else {
+                normalizationOptions.insert(option)
+            }
+        }
+        .accessibilityLabel("\(title)：\(isSelected ? "已启用" : "已关闭")")
+    }
+
+    private func clusterCard(_ cluster: BatchOutputCluster, report: BatchOutputClusteringReport) -> some View {
+        let isExpanded = expandedClusterIDs.contains(cluster.id) || (!cluster.isBaseline && report.driftClusters.count == 1 && selectedDiffHostIDByCluster[cluster.id] != nil)
+        let selectedHost = cluster.hosts.first(where: { $0.id == selectedDiffHostIDByCluster[cluster.id] }) ?? cluster.representativeHost
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: ApexStyle.s2) {
+                HStack(spacing: 4) {
+                    Image(systemName: cluster.isBaseline ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .accessibilityHidden(true)
+                    Text(cluster.isBaseline ? "基准组" : "漂移差异组")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .foregroundColor(cluster.isBaseline ? ApexStyle.success : ApexStyle.warning)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background((cluster.isBaseline ? ApexStyle.success : ApexStyle.warning).opacity(0.14), in: RoundedRectangle(cornerRadius: ApexStyle.badgeRadius))
+                .fixedSize()
+
+                Text("\(cluster.hostCount) 台主机")
+                    .font(.system(size: 12, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundColor(ApexStyle.primary)
+
+                if cluster.isBaseline {
+                    Text("一致率 \(report.consistencyPercentText)")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundColor(ApexStyle.success)
+                } else {
+                    Text("+\(cluster.addedLineCount) / -\(cluster.removedLineCount) 行")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundColor(ApexStyle.warning)
+                }
+
+                Spacer(minLength: 4)
+
+                if !cluster.isBaseline {
+                    ApexIconButton(
+                        icon: "doc.on.doc",
+                        label: "复制基准对比 Diff",
+                        size: 22,
+                        iconSize: 10
+                    ) {
+                        copyClusterDiff(cluster, baselineHostName: report.baselineCluster?.representativeHost.hostName ?? "基准机")
+                    }
+                }
+
+                ApexIconButton(
+                    icon: isExpanded ? "chevron.up" : "chevron.down",
+                    label: isExpanded ? "收起聚类详情" : "展开聚类详情",
+                    size: 22,
+                    iconSize: 10
+                ) {
+                    if isExpanded {
+                        expandedClusterIDs.remove(cluster.id)
+                    } else {
+                        expandedClusterIDs.insert(cluster.id)
+                    }
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(cluster.hosts) { host in
+                        let isHostSelected = selectedDiffHostIDByCluster[cluster.id] == host.id
+                        Button {
+                            selectedDiffHostIDByCluster[cluster.id] = host.id
+                            expandedClusterIDs.insert(cluster.id)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(host.isSucceeded ? ApexStyle.success : ApexStyle.error)
+                                    .frame(width: 6, height: 6)
+                                Text(host.hostName)
+                                    .font(.system(size: 10.5, weight: isHostSelected ? .semibold : .medium))
+                                    .foregroundColor(isHostSelected ? ApexStyle.accent : ApexStyle.primary)
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(
+                                RoundedRectangle(cornerRadius: ApexStyle.badgeRadius)
+                                    .fill(isHostSelected ? ApexStyle.accent.opacity(0.14) : ApexStyle.subtleSurface)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: ApexStyle.badgeRadius)
+                                    .stroke(isHostSelected ? ApexStyle.accent.opacity(0.5) : ApexStyle.border.opacity(0.5), lineWidth: 0.75)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(cluster.isBaseline ? "查看基准主机 \(host.hostName) 输出" : "查看漂移主机 \(host.hostName) 的基准对比 Diff")
+                    }
+                }
+            }
+
+            if isExpanded {
+                if cluster.isBaseline {
+                    outputBlock(
+                        title: "基准标准输出 (代表主机: \(selectedHost.hostName))",
+                        text: cluster.normalizedOutput.isEmpty ? "(空输出)" : cluster.normalizedOutput,
+                        tint: ApexStyle.primary
+                    )
+                } else {
+                    clusterDiffDetailView(
+                        cluster: cluster,
+                        baselineHostName: report.baselineCluster?.representativeHost.hostName ?? "基准机",
+                        selectedHost: selectedHost
+                    )
+                }
+            }
+        }
+        .padding(10)
+        .background(ApexStyle.surface, in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
+        .overlay(
+            RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
+                .stroke((cluster.isBaseline ? ApexStyle.border : ApexStyle.warning).opacity(0.6), lineWidth: 0.75)
+        )
+    }
+
+    private func clusterDiffDetailView(
+        cluster: BatchOutputCluster,
+        baselineHostName: String,
+        selectedHost: BatchOutputHostSample
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("相对基准机 (\(baselineHostName)) → 漂移主机 (\(selectedHost.hostName)) 行级 Diff")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(ApexStyle.secondary)
+
+            if cluster.diffFromBaseline.isEmpty {
+                Text("(基准与当前主机 stdout 均为空)")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(ApexStyle.secondary)
+                    .padding(6)
+            } else {
+                ScrollView(.horizontal, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        ForEach(cluster.diffFromBaseline) { line in
+                            let prefix: String = {
+                                switch line.kind {
+                                case .unchanged: return "  "
+                                case .removed: return "- "
+                                case .added: return "+ "
+                                }
+                            }()
+                            let lineTint: Color = {
+                                switch line.kind {
+                                case .unchanged: return ApexStyle.secondary
+                                case .removed: return ApexStyle.error
+                                case .added: return ApexStyle.success
+                                }
+                            }()
+                            let rowBg: Color = {
+                                switch line.kind {
+                                case .unchanged: return .clear
+                                case .removed: return ApexStyle.error.opacity(0.10)
+                                case .added: return ApexStyle.success.opacity(0.10)
+                                }
+                            }()
+                            Text("\(prefix)\(line.text)")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(lineTint)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(rowBg)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(4)
+                .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: ApexStyle.badgeRadius))
+            }
+
+            if !selectedHost.stderr.isEmpty {
+                outputBlock(title: "\(selectedHost.hostName) STDERR", text: selectedHost.stderr, tint: ApexStyle.error)
+            }
+        }
+        .padding(.top, 2)
+    }
+
+    private func copyClusterDiff(_ cluster: BatchOutputCluster, baselineHostName: String) {
+        let header = "--- 基准: \(baselineHostName)\n+++ 漂移组 (\(cluster.hosts.map(\.hostName).joined(separator: ", ")))"
+        let body = cluster.diffFromBaseline.map { line -> String in
+            switch line.kind {
+            case .unchanged: return "  \(line.text)"
+            case .removed: return "- \(line.text)"
+            case .added: return "+ \(line.text)"
+            }
+        }.joined(separator: "\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("\(header)\n\(body)", forType: .string)
+        showToast("已复制基准对比 Diff")
     }
 
     private func resultRowCard(_ item: BatchHostResult) -> some View {
@@ -964,28 +1321,33 @@ public struct BatchOperationsSheet: View {
 
     private var footerBar: some View {
         HStack(spacing: ApexStyle.s2) {
-            ApexActionButton("导出 CSV", icon: "tablecells", tint: ApexStyle.secondary, size: .small) {
-                exportReport(content: manager.exportResultsCSV(), defaultName: "batch-results.csv", contentType: .commaSeparatedText)
-            }
-            .disabled(manager.results.isEmpty)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: ApexStyle.s2) {
+                    ApexActionButton("导出 CSV", icon: "tablecells", tint: ApexStyle.secondary, size: .small) {
+                        exportReport(content: manager.exportResultsCSV(), defaultName: "batch-results.csv", contentType: .commaSeparatedText)
+                    }
+                    .disabled(manager.results.isEmpty)
 
-            ApexActionButton("导出 Markdown", icon: "doc.richtext", tint: ApexStyle.secondary, size: .small) {
-                exportReport(content: manager.exportResultsMarkdown(), defaultName: "batch-results.md", contentType: .plainText)
-            }
-            .disabled(manager.results.isEmpty)
+                    ApexActionButton("导出 Markdown", icon: "doc.richtext", tint: ApexStyle.secondary, size: .small) {
+                        exportReport(content: manager.exportResultsMarkdown(), defaultName: "batch-results.md", contentType: .plainText)
+                    }
+                    .disabled(manager.results.isEmpty)
 
-            ApexActionButton("复制 Markdown", icon: "doc.on.doc", tint: ApexStyle.secondary, size: .small) {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(manager.exportResultsMarkdown(), forType: .string)
-                showToast("已复制 Markdown 报告")
+                    ApexActionButton("复制 Markdown", icon: "doc.on.doc", tint: ApexStyle.secondary, size: .small) {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(manager.exportResultsMarkdown(), forType: .string)
+                        showToast("已复制 Markdown 报告")
+                    }
+                    .disabled(manager.results.isEmpty)
+                }
             }
-            .disabled(manager.results.isEmpty)
 
-            Spacer()
+            Spacer(minLength: 4)
 
             ApexActionButton("关闭", tint: ApexStyle.secondary, size: .regular) {
                 requestClose()
             }
+            .fixedSize()
         }
         .padding(.horizontal, ApexStyle.s4)
         .padding(.vertical, ApexStyle.s3)

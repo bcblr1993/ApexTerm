@@ -24,15 +24,34 @@ public struct CommandPaletteModalView: View {
     }
     
     private var allItems: [CommandPaletteItem] {
+        Self.buildItems(store: store, snapshots: snapshotStore.snapshots)
+    }
+
+    public static func buildItems(
+        store: SessionStore,
+        snapshots: [WorkspaceSnapshot] = WorkspaceSnapshotStore.shared.snapshots
+    ) -> [CommandPaletteItem] {
         var items: [CommandPaletteItem] = []
         
         // 1. App Actions
         for action in CommandPaletteAppAction.allCases {
+            let subtitle: String = {
+                switch action {
+                case .openBatchOperations:
+                    return CommandPaletteItem.batchOperationsSubtitle
+                case .manageTriggers:
+                    return "配置实时正则高亮、告警通知与自动响应规则"
+                case .quickConnect:
+                    return "聚焦侧边栏快速直连输入框 (user@host[:port])"
+                default:
+                    return "功能操作"
+                }
+            }()
             items.append(
                 CommandPaletteItem(
                     id: CommandPaletteItem.stableID(for: "action.\(action.rawValue)"),
                     title: action.title,
-                    subtitle: action == .openBatchOperations ? CommandPaletteItem.batchOperationsSubtitle : "功能操作",
+                    subtitle: subtitle,
                     category: .action,
                     iconName: action.iconName,
                     shortcutHint: action.shortcutHint,
@@ -88,7 +107,7 @@ public struct CommandPaletteModalView: View {
         }
 
         // 5. Workspace Snapshots
-        for snap in snapshotStore.snapshots {
+        for snap in snapshots {
             items.append(
                 CommandPaletteItem(
                     id: CommandPaletteItem.stableID(for: "snapshot.\(snap.id.uuidString)"),

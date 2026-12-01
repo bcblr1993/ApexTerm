@@ -798,10 +798,13 @@ public struct WorkspaceView: View {
     @State private var isCommandPalettePresented: Bool = false
     @State private var isTunnelModalPresented: Bool = false
     @State private var isProcessInspectorPresented: Bool = false
+    @State private var isTriggerManagerPresented: Bool = false
     @State private var isNewSessionSheetPresented: Bool = false
     @State private var isSSHConfigImportPresented: Bool = false
     @State private var isConfirmingBroadcastEnable: Bool = false
     @State private var batchOperationsRequest: BatchOperationsRequest?
+    @State private var dismissedQuickConnectBannerTabIDs: Set<UUID> = []
+    @State private var markedConnectedTabIDs: Set<UUID> = []
     /// Owned here, not by the toolbar-hosted capsule, so the popover survives toolbar rebuilds.
     /// Held without observation: toggling it must not re-evaluate the toolbar, which would tear
     /// down the popover's anchor and re-present it as a non-key window that ignores Escape.
@@ -1009,6 +1012,44 @@ public struct WorkspaceView: View {
         return store.sessions.first(where: { $0.id == tab.session.id }) ?? tab.session
     }
 
+    public static func isUnsavedQuickConnectSession(_ session: Session, savedSessions: [Session]) -> Bool {
+        guard !session.isLocal else { return false }
+        return !savedSessions.contains(where: { $0.id == session.id })
+    }
+
+    @discardableResult
+    public static func saveTemporarySession(_ session: Session, to store: SessionStore) -> Session {
+        if let existing = store.sessions.first(where: { $0.id == session.id }) {
+            return existing
+        }
+        var toSave = session
+        toSave.updatedAt = Date()
+        store.addSession(toSave)
+        return toSave
+    }
+
+    private func syncConnectedSessionsState() {
+        var connectedIDs: Set<UUID> = []
+        var activeConnectedTabIDs: Set<UUID> = []
+        for tab in activeTabs where !tab.session.isLocal {
+            let isTabConnected = tab.panes.contains(where: { $0.connectionState == .connected })
+            if isTabConnected {
+                connectedIDs.insert(tab.session.id)
+                activeConnectedTabIDs.insert(tab.id)
+                if !markedConnectedTabIDs.contains(tab.id) {
+                    markedConnectedTabIDs.insert(tab.id)
+                    store.markConnected(sessionID: tab.session.id)
+                }
+            }
+        }
+        markedConnectedTabIDs = markedConnectedTabIDs.intersection(activeConnectedTabIDs)
+        NotificationCenter.default.post(
+            name: SidebarView.connectedSessionsChangedNotification,
+            object: nil,
+            userInfo: ["sessionIDs": connectedIDs]
+        )
+    }
+
     private var broadcastTargetItems: [BroadcastTargetItem] {
         activeTabs.compactMap { tab in
             guard Self.broadcastTargetPane(for: tab) != nil else { return nil }
@@ -1139,6 +1180,14 @@ public struct WorkspaceView: View {
     }
     
     public var body: some View {
+        applyWorkspaceSheetsAndOverlays(
+            applyWorkspaceNotificationsAndAlerts(
+                workspaceBaseView
+            )
+        )
+    }
+
+    private var workspaceBaseView: some View {
         VStack(spacing: 0) {
 
             if !activeTabs.isEmpty {
@@ -1322,6 +1371,11 @@ public struct WorkspaceView: View {
             
             // Workspace Split: Terminal on Top, SFTP on Bottom (electerm layout), optional right-docked Metrics panel
             if let tab = currentTab {
+                if Self.isUnsavedQuickConnectSession(tab.session, savedSessions: store.sessions),
+                   !dismissedQuickConnectBannerTabIDs.contains(tab.id) {
+                    quickConnectSaveBanner(for: tab)
+                }
+
                 WorkspaceMainAreaWithMetricsDock(
                     store: store,
                     tab: tab,
@@ -1376,11 +1430,15 @@ public struct WorkspaceView: View {
                                         .multilineTextAlignment(.center)
                                 }
                                 
-                                Button(action: { openLocalTerminal() }) {
-                                    Label(L10n.openLocalTerminal, systemImage: "laptopcomputer")
+                                ApexActionButton(
+                                    L10n.openLocalTerminal,
+                                    icon: "laptopcomputer",
+                                    tint: ApexStyle.accent,
+                                    size: .regular,
+                                    isProminent: true
+                                ) {
+                                    openLocalTerminal()
                                 }
-                                .apexProminentButton()
-                                .controlSize(.regular)
                                 .padding(.top, 4)
                             }
                             .padding(.horizontal, emptyGeo.size.width < 380 ? ApexStyle.s4 : 36)
@@ -1414,16 +1472,24 @@ public struct WorkspaceView: View {
             // Bottom Status Bar
             if let tab = currentTab {
                 WorkspaceBottomStatusBar(
+                    store: store,
                     tab: tab,
                     showsDirectoryControls: !isSFTPVisible,
-                    transferPresentation: transferDrawer
+                    transferPresentation: transferDrawer,
+                    onOpenTunnelModal: { isTunnelModalPresented = true }
                 )
             } else {
-                HStack {
+                HStack(spacing: 10) {
                     Text(L10n.readyStatus)
                         .font(.system(size: 11))
                         .foregroundColor(ApexStyle.secondary)
                         .lineLimit(1)
+                    StatusBarTunnelCapsule(
+                        store: store,
+                        activeSessionID: nil,
+                        isCompact: false,
+                        onOpenFullManager: { isTunnelModalPresented = true }
+                    )
                     Spacer()
                 }
                 .padding(.horizontal, ApexStyle.s4)
@@ -1442,9 +1508,13 @@ public struct WorkspaceView: View {
         .onAppear {
             Self.syncActiveTabs(activeTabs, with: store.sessions)
             DesktopNotificationManager.shared.trackedActiveTabID = currentTab?.id
+            syncConnectedSessionsState()
         }
         .onChange(of: store.sessions) { _, updatedSessions in
             Self.syncActiveTabs(activeTabs, with: updatedSessions)
+        }
+        .onChange(of: activeTabs.map { "\($0.id.uuidString):\($0.panes.contains(where: { $0.connectionState == .connected }) ? 1 : 0)" }) { _, _ in
+            syncConnectedSessionsState()
         }
         .toolbar { workspaceToolbar }
         .overlay(alignment: .topTrailing) {
@@ -1477,7 +1547,12 @@ public struct WorkspaceView: View {
             if count < 2 { isBroadcastActive = false }
             if count == 0 { isProcessInspectorPresented = false }
         }
-        .alert("重命名标签页", isPresented: $isShowingTabRenameAlert) {
+    }
+
+    @ViewBuilder
+    private func applyWorkspaceNotificationsAndAlerts<Content: View>(_ content: Content) -> some View {
+        content
+            .alert("重命名标签页", isPresented: $isShowingTabRenameAlert) {
             TextField("标签页名称", text: $tabRenameText)
             Button("确定") {
                 if let tab = tabToRename {
@@ -1556,6 +1631,15 @@ public struct WorkspaceView: View {
             guard !AppLockManager.shared.isLocked else { return }
             handleOpenDetectedFilePathNotification(notif)
         }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("ApexTermOpenTriggerManager"))) { _ in
+            guard !AppLockManager.shared.isLocked else { return }
+            isTriggerManagerPresented = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: IncomingURLRouter.rejectedURLNotification)) { notif in
+            guard !AppLockManager.shared.isLocked else { return }
+            let reason = (notif.userInfo?["reason"] as? String) ?? (notif.object as? String) ?? "无效的 URL 请求"
+            showHUDToast("URL 连接被安全拦截：\(reason)", isWarning: true)
+        }
         .alert("保存当前工作区快照", isPresented: $isShowingSaveSnapshotAlert) {
             TextField("快照名称", text: $snapshotNameText)
             Button("保存") {
@@ -1565,6 +1649,11 @@ public struct WorkspaceView: View {
         } message: {
             Text("将保存当前打开的标签页、分屏布局、自定义标题与 SFTP 目录路径（不包含任何密码或私钥凭据）。")
         }
+    }
+
+    @ViewBuilder
+    private func applyWorkspaceSheetsAndOverlays<Content: View>(_ content: Content) -> some View {
+        content
         .sheet(item: $pendingSnippetForVariables) { snippet in
             VariableInputSheet(
                 snippet: snippet,
@@ -1643,6 +1732,9 @@ public struct WorkspaceView: View {
         }
         .sheet(isPresented: $isTunnelModalPresented) {
             SSHTunnelModalView(store: store).apexTheme()
+        }
+        .sheet(isPresented: $isTriggerManagerPresented) {
+            TriggerManagerSheet(store: store, settings: themeSettings).apexTheme()
         }
         .sheet(item: $batchOperationsRequest) { req in
             BatchOperationsSheet(
@@ -1727,6 +1819,47 @@ public struct WorkspaceView: View {
         }
     }
     
+    @ViewBuilder
+    private func quickConnectSaveBanner(for tab: TerminalTabItem) -> some View {
+        HStack(spacing: ApexStyle.s2) {
+            Image(systemName: "bolt.horizontal.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(ApexStyle.accent)
+                .accessibilityHidden(true)
+
+            Text("临时直连会话（\(tab.session.username)@\(tab.session.host):\(tab.session.port)）· 尚未保存至会话库")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(ApexStyle.primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            Spacer(minLength: 4)
+
+            ApexActionButton(
+                "保存为会话",
+                icon: "square.and.arrow.down",
+                tint: ApexStyle.accent,
+                size: .small,
+                isProminent: true
+            ) {
+                let saved = Self.saveTemporarySession(tab.session, to: store)
+                tab.applySessionUpdate(saved)
+                showHUDToast("已保存会话「\(saved.name)」")
+            }
+            .fixedSize()
+
+            ApexIconButton(icon: "xmark", label: "关闭保存提示", size: 20, iconSize: 9) {
+                dismissedQuickConnectBannerTabIDs.insert(tab.id)
+            }
+        }
+        .padding(.horizontal, ApexStyle.s4)
+        .padding(.vertical, 6)
+        .background(ApexStyle.accent.opacity(0.08))
+        .overlay(alignment: .bottom) {
+            Divider()
+        }
+    }
+
     @ToolbarContentBuilder
     private var workspaceToolbar: some ToolbarContent {
         if let tab = currentTab {
@@ -1776,6 +1909,7 @@ public struct WorkspaceView: View {
     private func dismissModalsOnLock() {
         isCommandPalettePresented = false
         isTunnelModalPresented = false
+        isTriggerManagerPresented = false
         batchOperationsRequest = nil
         isProcessInspectorPresented = false
         isNewSessionSheetPresented = false
@@ -2053,6 +2187,10 @@ public struct WorkspaceView: View {
                 isSFTPVisible.toggle()
             case .openBatchOperations:
                 batchOperationsRequest = BatchOperationsRequest(sessionIDs: [], folderName: nil)
+            case .manageTriggers:
+                isTriggerManagerPresented = true
+            case .quickConnect:
+                NotificationCenter.default.post(name: SidebarView.focusQuickConnectNotification, object: nil)
             case .clearScrollback:
                 clearActiveTerminalScrollback()
             case .lockApp:
@@ -3697,11 +3835,125 @@ private struct StatusBarLinkageChip: View {
     }
 }
 
+/// Formatted summary and safe local URL / proxy command helpers for workspace SSH tunnel status.
+public struct WorkspaceTunnelStatusSummary: Equatable, Sendable {
+    public enum Severity: Equatable, Sendable {
+        case none
+        case idle
+        case active
+        case reconnecting
+        case failed
+    }
+
+    public let totalCount: Int
+    public let activeCount: Int
+    public let startingCount: Int
+    public let failedCount: Int
+    public let reconnectingCount: Int
+    public let severity: Severity
+    public let badgeText: String
+
+    public static func make(
+        tunnels: [SSHTunnel],
+        states: [UUID: SSHTunnelState],
+        reconnectAttempts: [UUID: Int] = [:]
+    ) -> WorkspaceTunnelStatusSummary {
+        var active = 0
+        var starting = 0
+        var failed = 0
+        var reconnecting = 0
+
+        for tunnel in tunnels {
+            let state = states[tunnel.id] ?? .stopped
+            let attempts = reconnectAttempts[tunnel.id] ?? 0
+            switch state {
+            case .active:
+                active += 1
+            case .starting:
+                starting += 1
+                if attempts > 0 { reconnecting += 1 }
+            case .failed:
+                failed += 1
+                if attempts > 0 { reconnecting += 1 }
+            case .stopped:
+                if attempts > 0 { reconnecting += 1 }
+            }
+        }
+
+        let severity: Severity
+        let badgeText: String
+        if tunnels.isEmpty {
+            severity = .none
+            badgeText = "隧道"
+        } else if failed > 0 {
+            severity = .failed
+            badgeText = active > 0 ? "隧道 \(active) 活跃 · \(failed) 异常" : "隧道 \(failed) 异常"
+        } else if reconnecting > 0 || starting > 0 {
+            severity = .reconnecting
+            badgeText = active > 0 ? "隧道 \(active) 活跃 · 重连中" : "隧道连接中"
+        } else if active > 0 {
+            severity = .active
+            badgeText = "隧道 \(active) 活跃"
+        } else {
+            severity = .idle
+            badgeText = "隧道 \(tunnels.count)"
+        }
+
+        return WorkspaceTunnelStatusSummary(
+            totalCount: tunnels.count,
+            activeCount: active,
+            startingCount: starting,
+            failedCount: failed,
+            reconnectingCount: reconnecting,
+            severity: severity,
+            badgeText: badgeText
+        )
+    }
+
+    /// Builds a safe `http` or `https` local URL for `.local` (-L) tunnels only.
+    public static func localHTTPURL(for tunnel: SSHTunnel, useHTTPS: Bool = false) -> URL? {
+        guard tunnel.type == .local, tunnel.isValid else { return nil }
+        let scheme = useHTTPS ? "https" : "http"
+        let host = normalizedLocalHost(tunnel.bindHost)
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = host
+        components.port = tunnel.bindPort
+        guard let url = components.url,
+              let resolvedScheme = url.scheme?.lowercased(),
+              resolvedScheme == "http" || resolvedScheme == "https" else {
+            return nil
+        }
+        return url
+    }
+
+    /// Formats `export ALL_PROXY=socks5://...` for `.dynamic` (-D) SOCKS5 proxy tunnels only.
+    public static func proxyExportCommand(for tunnel: SSHTunnel) -> String? {
+        guard tunnel.type == .dynamic, tunnel.isValid else { return nil }
+        let host = normalizedLocalHost(tunnel.bindHost)
+        let formattedHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+        return "export ALL_PROXY=socks5://\(formattedHost):\(tunnel.bindPort)"
+    }
+
+    private static func normalizedLocalHost(_ rawBindHost: String) -> String {
+        let trimmed = rawBindHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "0.0.0.0" || trimmed == "::" || trimmed == "[::]" || trimmed == "*" {
+            return "127.0.0.1"
+        }
+        if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") && trimmed.count > 2 {
+            return String(trimmed.dropFirst().dropLast())
+        }
+        return trimmed
+    }
+}
+
 private struct WorkspaceBottomStatusBar: View {
     @ObservedObject private var themeSettings = AppSettings.shared
+    @ObservedObject var store: SessionStore
     @ObservedObject var tab: TerminalTabItem
     let showsDirectoryControls: Bool
     let transferPresentation: TransferDrawerPresentation
+    let onOpenTunnelModal: () -> Void
     @State private var barWidth: CGFloat = 800
     
     var body: some View {
@@ -3709,6 +3961,7 @@ private struct WorkspaceBottomStatusBar: View {
         let showsInlineTransfer = barWidth >= 740
         let isCompactTransfer = barWidth < 460
         let showsDirectoryPath = barWidth >= 480
+        let isCompactTunnels = barWidth < 560
         let rowSpacing: CGFloat = barWidth < 460 ? 6 : (barWidth < 620 ? 8 : 12)
 
         HStack(spacing: rowSpacing) {
@@ -3808,6 +4061,14 @@ private struct WorkspaceBottomStatusBar: View {
                     isCompact: isCompactTransfer
                 )
             }
+
+            Divider().frame(height: 12)
+            StatusBarTunnelCapsule(
+                store: store,
+                activeSessionID: tab.session.isLocal ? nil : tab.session.id,
+                isCompact: isCompactTunnels,
+                onOpenFullManager: onOpenTunnelModal
+            )
             
             Spacer(minLength: 4)
             
@@ -3835,6 +4096,322 @@ private struct WorkspaceBottomStatusBar: View {
         .frame(height: 34)
         .background(ApexStyle.surface)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { barWidth = $0 }
+    }
+}
+
+private struct StatusBarTunnelCapsule: View {
+    @ObservedObject private var tunnelManager = SSHTunnelManager.shared
+    @ObservedObject var store: SessionStore
+    let activeSessionID: UUID?
+    let isCompact: Bool
+    let onOpenFullManager: () -> Void
+
+    @State private var isPopoverPresented: Bool = false
+    @State private var isHovered: Bool = false
+
+    private var summary: WorkspaceTunnelStatusSummary {
+        WorkspaceTunnelStatusSummary.make(
+            tunnels: tunnelManager.tunnels,
+            states: tunnelManager.activeStates,
+            reconnectAttempts: tunnelManager.reconnectAttempts
+        )
+    }
+
+    private var tint: Color {
+        switch summary.severity {
+        case .failed: return ApexStyle.error
+        case .reconnecting: return ApexStyle.warning
+        case .active: return ApexStyle.success
+        case .idle, .none: return ApexStyle.secondary
+        }
+    }
+
+    private var iconName: String {
+        switch summary.severity {
+        case .failed: return "exclamationmark.triangle.fill"
+        case .reconnecting: return "arrow.triangle.2.circlepath"
+        case .active, .idle, .none: return "arrow.triangle.swap"
+        }
+    }
+
+    var body: some View {
+        Button {
+            isPopoverPresented.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: iconName)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(tint)
+                if isCompact {
+                    if summary.activeCount > 0 || summary.failedCount > 0 {
+                        Text(summary.failedCount > 0 ? "!\(summary.failedCount)" : "\(summary.activeCount)")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundColor(tint)
+                    }
+                } else {
+                    Text(summary.badgeText)
+                        .font(.system(size: 11, weight: summary.severity == .idle || summary.severity == .none ? .medium : .semibold))
+                        .monospacedDigit()
+                        .foregroundColor(summary.severity == .idle || summary.severity == .none ? ApexStyle.secondary : tint)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+            .padding(.horizontal, isCompact ? 6 : 8)
+            .frame(height: 22)
+            .background(
+                RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
+                    .fill(
+                        summary.severity == .none || summary.severity == .idle
+                            ? (isHovered ? ApexStyle.primary.opacity(0.06) : ApexStyle.subtleSurface)
+                            : tint.opacity(isHovered ? 0.20 : 0.14)
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
+                    .stroke(
+                        summary.severity == .none || summary.severity == .idle
+                            ? ApexStyle.border.opacity(isHovered ? 0.9 : 0.65)
+                            : tint.opacity(isHovered ? 0.55 : 0.38),
+                        lineWidth: 0.75
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(ApexStyle.hoverTransition) {
+                isHovered = hovering
+            }
+        }
+        .help("SSH 隧道实时状态与快捷控制 (⌘⌥T)")
+        .accessibilityLabel("SSH 隧道状态：\(summary.badgeText)")
+        .popover(isPresented: $isPopoverPresented, arrowEdge: .top) {
+            WorkspaceTunnelPopoverContent(
+                tunnelManager: tunnelManager,
+                store: store,
+                activeSessionID: activeSessionID,
+                onOpenFullManager: {
+                    isPopoverPresented = false
+                    onOpenFullManager()
+                }
+            )
+            .apexTheme()
+        }
+    }
+}
+
+private struct WorkspaceTunnelPopoverContent: View {
+    @ObservedObject var tunnelManager: SSHTunnelManager
+    @ObservedObject var store: SessionStore
+    let activeSessionID: UUID?
+    let onOpenFullManager: () -> Void
+
+    @State private var actionError: String?
+
+    private var orderedTunnels: [SSHTunnel] {
+        tunnelManager.tunnels.sorted { lhs, rhs in
+            let lCurrent = lhs.sessionId == activeSessionID
+            let rCurrent = rhs.sessionId == activeSessionID
+            if lCurrent != rCurrent { return lCurrent && !rCurrent }
+            let lRunning = tunnelManager.state(for: lhs.id).canStop
+            let rRunning = tunnelManager.state(for: rhs.id).canStop
+            if lRunning != rRunning { return lRunning && !rRunning }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: ApexStyle.s2) {
+            HStack(spacing: ApexStyle.s2) {
+                Image(systemName: "arrow.triangle.swap")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(ApexStyle.accent)
+                    .accessibilityHidden(true)
+                Text("SSH 隧道快捷控制")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(ApexStyle.primary)
+                Spacer()
+                ApexActionButton("管理全部...", icon: "slider.horizontal.3", tint: ApexStyle.accent, size: .small) {
+                    onOpenFullManager()
+                }
+            }
+
+            if let err = actionError {
+                Text(err)
+                    .font(.caption)
+                    .foregroundColor(ApexStyle.error)
+                    .lineLimit(2)
+            }
+
+            Divider()
+
+            if orderedTunnels.isEmpty {
+                VStack(spacing: ApexStyle.s2) {
+                    Text("暂无配置的 SSH 端口转发隧道")
+                        .font(.caption)
+                        .foregroundColor(ApexStyle.secondary)
+                    ApexActionButton("新建 SSH 隧道", icon: "plus", tint: ApexStyle.accent, size: .small, isProminent: true) {
+                        onOpenFullManager()
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, ApexStyle.s3)
+            } else {
+                ScrollView {
+                    VStack(spacing: 6) {
+                        ForEach(orderedTunnels) { tunnel in
+                            popoverTunnelRow(tunnel)
+                        }
+                    }
+                }
+                .frame(maxHeight: 260)
+            }
+        }
+        .padding(ApexStyle.s3)
+        .frame(width: 360)
+        .background(ApexStyle.surface)
+    }
+
+    private func popoverTunnelRow(_ tunnel: SSHTunnel) -> some View {
+        let state = tunnelManager.state(for: tunnel.id)
+        let isRunning = state.canStop
+        let dotColor: Color = {
+            switch state {
+            case .active: return ApexStyle.success
+            case .starting: return ApexStyle.warning
+            case .failed: return ApexStyle.error
+            case .stopped: return ApexStyle.secondary.opacity(0.6)
+            }
+        }()
+
+        return HStack(spacing: 8) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 7, height: 7)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(tunnel.name)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(ApexStyle.primary)
+                        .lineLimit(1)
+                    Text(tunnel.type.shortLabel)
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundColor(ApexStyle.accent)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(ApexStyle.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 3))
+                        .fixedSize()
+                }
+                Text(tunnel.openSSHSpecifier)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundColor(ApexStyle.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if case .failed(let msg) = state, !msg.isEmpty {
+                    Text(msg)
+                        .font(.system(size: 10))
+                        .foregroundColor(ApexStyle.error)
+                        .lineLimit(1)
+                } else if let note = tunnelManager.reconnectStatusNotes[tunnel.id], !note.isEmpty {
+                    Text(note)
+                        .font(.system(size: 10))
+                        .foregroundColor(ApexStyle.warning)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if tunnel.type == .local, let httpURL = WorkspaceTunnelStatusSummary.localHTTPURL(for: tunnel) {
+                Menu {
+                    Button("用 HTTP 打开 (\(httpURL.absoluteString))") {
+                        NSWorkspace.shared.open(httpURL)
+                    }
+                    if let httpsURL = WorkspaceTunnelStatusSummary.localHTTPURL(for: tunnel, useHTTPS: true) {
+                        Button("用 HTTPS 打开 (\(httpsURL.absoluteString))") {
+                            NSWorkspace.shared.open(httpsURL)
+                        }
+                    }
+                } label: {
+                    ApexMenuTrigger(icon: "safari", label: "在浏览器中打开本地映射 URL", size: 22, iconSize: 11)
+                } primaryAction: {
+                    NSWorkspace.shared.open(httpURL)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("打开 \(httpURL.absoluteString)")
+                .accessibilityLabel("在浏览器打开 \(httpURL.absoluteString)")
+            }
+
+            if tunnel.type == .dynamic, let proxyCmd = WorkspaceTunnelStatusSummary.proxyExportCommand(for: tunnel) {
+                ApexIconButton(
+                    icon: "terminal",
+                    label: "复制代理环境变量 \(proxyCmd)",
+                    size: 22,
+                    iconSize: 10.5,
+                    tint: ApexStyle.accent
+                ) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(proxyCmd, forType: .string)
+                    NotificationCenter.default.post(
+                        name: NSNotification.Name("ShowStatusToast"),
+                        object: "已复制代理环境变量：\(proxyCmd)"
+                    )
+                }
+                .help("复制 \(proxyCmd)")
+            }
+
+            ApexIconButton(
+                icon: isRunning ? "stop.fill" : "play.fill",
+                label: isRunning ? "停止隧道 \(tunnel.name)" : "启动隧道 \(tunnel.name)",
+                size: 22,
+                iconSize: 10,
+                isSelected: isRunning,
+                tint: isRunning ? ApexStyle.error : ApexStyle.success
+            ) {
+                toggleTunnel(tunnel)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
+        .overlay(
+            RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
+                .stroke(ApexStyle.border.opacity(0.55), lineWidth: 0.75)
+        )
+    }
+
+    private func toggleTunnel(_ tunnel: SSHTunnel) {
+        if tunnelManager.state(for: tunnel.id).canStop {
+            tunnelManager.stopTunnel(id: tunnel.id)
+            actionError = nil
+            return
+        }
+        guard let session = store.sessions.first(where: { $0.id == tunnel.sessionId }) else {
+            actionError = "未找到隧道关联的主机会话"
+            return
+        }
+        Task { @MainActor in
+            let pw = await SSHTunnelManager.resolveSecret(for: session)
+            let sshpassPath = (SSHClientFactory.makeClient(for: session) as? NativeSSHSession)?.sshpassExecutablePath
+            let jumpChain = SSHArgumentBuilder.resolveJumpChain(for: session, availableSessions: store.sessions).hops
+            do {
+                try tunnelManager.startTunnel(
+                    id: tunnel.id,
+                    session: session,
+                    password: pw,
+                    privateKeyPath: session.privateKeyPath,
+                    sshpassPath: sshpassPath,
+                    jumpChain: jumpChain
+                )
+                actionError = nil
+            } catch {
+                actionError = error.localizedDescription
+            }
+        }
     }
 }
 

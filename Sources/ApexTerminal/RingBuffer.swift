@@ -120,6 +120,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
     private var historyLimit: Int
     public var maxLines: Int { lock.withLock { historyLimit } }
     private var buffer: [String]
+    private var softWrappedFlags: [Bool]
     private var head: Int = 0
     private var count: Int = 0
     private let lock = NSLock()
@@ -128,9 +129,11 @@ public final class TerminalRingBuffer: @unchecked Sendable {
     
     private var activeLine: String = ""
     private var activeLineCols: Int = 0
+    private var activeLineSoftWrapped: Bool = false
     private var isEditingActiveLine: Bool = false
     private var activeCells: [TerminalCell] = []
     private var belowActiveRows: [[TerminalCell]] = []
+    private var belowActiveSoftWrapped: [Bool] = []
     private var cursorCol: Int = 0
     private var currentStyle = SGRStyle(foreground: nil, index: nil, bold: false)
     private var savedNormalStyle: SGRStyle? = nil
@@ -207,6 +210,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
 
     public func setDimensions(columns: Int, rows: Int) {
         lock.lock()
+        let oldCols = screenColumns
         let newCols = max(1, columns)
         let newRows = max(1, rows)
         if screenColumns == newCols && screenRows == newRows {
@@ -230,6 +234,10 @@ public final class TerminalRingBuffer: @unchecked Sendable {
             screenColumn = min(screenColumn, screenColumns - 1)
             _screenRevision += 1
             needsUpdate = true
+        } else if oldCols != newCols {
+            if reflowNormalBufferLocked(from: oldCols, to: newCols) {
+                needsUpdate = true
+            }
         }
         let updateHandler = onUpdate
         lock.unlock()
@@ -268,8 +276,14 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         let retained = min(count, limit)
         let start = count - retained
         var resized = [String](repeating: "", count: limit)
-        for offset in 0..<retained { resized[offset] = buffer[(head + start + offset) % historyLimit] }
+        var resizedFlags = [Bool](repeating: false, count: limit)
+        for offset in 0..<retained {
+            let srcIndex = (head + start + offset) % historyLimit
+            resized[offset] = buffer[srcIndex]
+            resizedFlags[offset] = softWrappedFlags[srcIndex]
+        }
         buffer = resized
+        softWrappedFlags = resizedFlags
         historyLimit = limit
         count = retained
         head = 0
@@ -284,6 +298,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
     public init(maxLines: Int = 10_000) {
         self.historyLimit = max(1, maxLines)
         self.buffer = [String](repeating: "", count: self.historyLimit)
+        self.softWrappedFlags = [Bool](repeating: false, count: self.historyLimit)
     }
     
     private var _totalCommittedCount: Int64 = 0
@@ -547,7 +562,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                     var cursor = segment.startIndex
                     while cursor < segment.endIndex {
                         if activeLineCols >= cols {
-                            commitActiveLine()
+                            commitActiveLine(softWrapped: true)
                         }
                         let available = max(1, cols - activeLineCols)
                         let end = segment.index(cursor, offsetBy: available, limitedBy: segment.endIndex) ?? segment.endIndex
@@ -556,7 +571,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                         cursor = end
                     }
                 }
-                if offset < segments.count - 1 { commitActiveLine() }
+                if offset < segments.count - 1 { commitActiveLine(softWrapped: false) }
             }
             return
         }
@@ -573,7 +588,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                 if screen != nil {
                     if ch == "\r\n" { screenColumn = 0 }
                     screenNewline()
-                } else { commitActiveLine() }
+                } else { commitActiveLine(softWrapped: false) }
                 i = fullText.index(after: i)
                 continue
             } else if ch == "\r" {
@@ -825,7 +840,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                     } else {
                         let cols = max(1, screenColumns)
                         if width <= cols && activeLineCols + width > cols {
-                            commitActiveLine()
+                            commitActiveLine(softWrapped: true)
                         }
                         activeLine.append(ch)
                         activeLineCols += width
@@ -879,13 +894,17 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         _normalClearEpoch += 1
         for _ in 0..<steps {
             belowActiveRows.insert(activeCells, at: 0)
+            belowActiveSoftWrapped.insert(activeLineSoftWrapped, at: 0)
             let lastIndex = (head + count - 1) % historyLimit
             let popped = buffer[lastIndex]
+            let poppedSoft = softWrappedFlags[lastIndex]
             buffer[lastIndex] = ""
+            softWrappedFlags[lastIndex] = false
             count -= 1
             _totalCommittedCount -= 1
             _minRewoundCommittedCount = min(_minRewoundCommittedCount ?? _totalCommittedCount, _totalCommittedCount)
             activeCells = parseLineToCells(popped)
+            activeLineSoftWrapped = poppedSoft
         }
     }
 
@@ -895,8 +914,9 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         _normalContentRevision += 1
         _normalClearEpoch += 1
         for _ in 0..<steps {
-            commitFastLine(renderCellsToString(activeCells, trimAfterColumn: 0))
+            commitFastLine(renderCellsToString(activeCells, trimAfterColumn: 0), softWrapped: activeLineSoftWrapped)
             activeCells = belowActiveRows.removeFirst()
+            activeLineSoftWrapped = belowActiveSoftWrapped.isEmpty ? false : belowActiveSoftWrapped.removeFirst()
         }
     }
 
@@ -989,11 +1009,13 @@ public final class TerminalRingBuffer: @unchecked Sendable {
     private func wrapActiveEditingLine() {
         let cols = max(1, screenColumns)
         let line = renderCellsToString(activeCells, trimAfterColumn: min(cursorCol, cols))
-        commitFastLine(line)
+        commitFastLine(line, softWrapped: true)
         if !belowActiveRows.isEmpty {
             activeCells = belowActiveRows.removeFirst()
+            activeLineSoftWrapped = belowActiveSoftWrapped.isEmpty ? false : belowActiveSoftWrapped.removeFirst()
         } else {
             activeCells.removeAll(keepingCapacity: true)
+            activeLineSoftWrapped = false
         }
         cursorCol = 0
     }
@@ -1304,6 +1326,8 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                         activeCells.removeSubrange(cursorCol..<activeCells.count)
                     }
                     belowActiveRows.removeAll(keepingCapacity: true)
+                    belowActiveSoftWrapped.removeAll(keepingCapacity: true)
+                    activeLineSoftWrapped = false
                 }
             } else if mode == 1 {
                 ensureEditingMode()
@@ -1319,10 +1343,13 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                 _totalCommittedCount = 0
                 _normalClearEpoch += 1
                 _minRewoundCommittedCount = nil
+                softWrappedFlags = [Bool](repeating: false, count: historyLimit)
                 activeLine = ""
                 activeLineCols = 0
+                activeLineSoftWrapped = false
                 activeCells.removeAll(keepingCapacity: true)
                 belowActiveRows.removeAll(keepingCapacity: true)
+                belowActiveSoftWrapped.removeAll(keepingCapacity: true)
                 isEditingActiveLine = false
                 cursorCol = 0
                 shellIntegration.reset()
@@ -1424,32 +1451,38 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         }
     }
     
-    private func commitActiveLine() {
+    private func commitActiveLine(softWrapped: Bool = false) {
         if isEditingActiveLine {
             let line = renderCellsToString(activeCells, trimAfterColumn: cursorCol)
-            commitFastLine(line)
+            let resolvedSoft = (!softWrapped && !belowActiveRows.isEmpty) ? activeLineSoftWrapped : softWrapped
+            commitFastLine(line, softWrapped: resolvedSoft)
             if !belowActiveRows.isEmpty {
                 activeCells = belowActiveRows.removeFirst()
+                activeLineSoftWrapped = belowActiveSoftWrapped.isEmpty ? false : belowActiveSoftWrapped.removeFirst()
                 cursorCol = 0
             } else {
                 activeCells.removeAll(keepingCapacity: true)
+                activeLineSoftWrapped = false
                 isEditingActiveLine = false
                 cursorCol = 0
             }
         } else {
-            commitFastLine(activeLine)
+            commitFastLine(activeLine, softWrapped: softWrapped)
             activeLine = ""
             activeLineCols = 0
+            activeLineSoftWrapped = false
         }
     }
     
-    private func commitFastLine(_ line: String) {
+    private func commitFastLine(_ line: String, softWrapped: Bool = false) {
         let index = (head + count) % historyLimit
         if count < historyLimit {
             buffer[index] = line
+            softWrappedFlags[index] = softWrapped
             count += 1
         } else {
             buffer[head] = line
+            softWrappedFlags[head] = softWrapped
             head = (head + 1) % historyLimit
         }
         _totalCommittedCount += 1
@@ -1555,9 +1588,11 @@ public final class TerminalRingBuffer: @unchecked Sendable {
             let index = (head + count) % historyLimit
             if count < historyLimit {
                 buffer[index] = line
+                softWrappedFlags[index] = false
                 count += 1
             } else {
                 buffer[head] = line
+                softWrappedFlags[head] = false
                 head = (head + 1) % historyLimit
             }
             if hasActionTriggers {
@@ -1633,8 +1668,11 @@ public final class TerminalRingBuffer: @unchecked Sendable {
     private func resetTerminalState() {
         head = 0; count = 0; _totalCommittedCount = 0; _minRewoundCommittedCount = nil
         buffer = [String](repeating: "", count: historyLimit)
-        activeLine = ""; activeLineCols = 0; activeCells.removeAll(keepingCapacity: false)
+        softWrappedFlags = [Bool](repeating: false, count: historyLimit)
+        activeLine = ""; activeLineCols = 0; activeLineSoftWrapped = false
+        activeCells.removeAll(keepingCapacity: false)
         belowActiveRows.removeAll(keepingCapacity: false)
+        belowActiveSoftWrapped.removeAll(keepingCapacity: false)
         isEditingActiveLine = false; cursorCol = 0
         currentStyle = SGRStyle(foreground: nil, index: nil, bold: false)
         savedNormalStyle = nil
@@ -1665,10 +1703,13 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         _normalClearEpoch += 1
         _minRewoundCommittedCount = nil
         buffer = [String](repeating: "", count: historyLimit)
+        softWrappedFlags = [Bool](repeating: false, count: historyLimit)
         activeLine = ""
         activeLineCols = 0
+        activeLineSoftWrapped = false
         activeCells.removeAll(keepingCapacity: false)
         belowActiveRows.removeAll(keepingCapacity: false)
+        belowActiveSoftWrapped.removeAll(keepingCapacity: false)
         isEditingActiveLine = false
         cursorCol = 0
         pendingSequence = ""
@@ -1687,6 +1728,513 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         updateHandler?()
     }
 
+    /// Returns whether the line at 0-based buffer index `index` wrapped softly due to reaching terminal width.
+    public func isLineSoftWrapped(at index: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard index >= 0 && index < count else { return false }
+        return softWrappedFlags[(head + index) % historyLimit]
+    }
+
+    /// Returns whether the line at monotonic lifetime index `lifetimeIndex` wrapped softly.
+    public func isLifetimeLineSoftWrapped(at lifetimeIndex: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let total = Int(_totalCommittedCount)
+        let oldest = total - count
+        guard lifetimeIndex >= oldest && lifetimeIndex < total else { return false }
+        return softWrappedFlags[(head + (lifetimeIndex - oldest)) % historyLimit]
+    }
+
+    /// Extracts plain-text selection across logical lines, stripping pseudo-newlines on soft-wrapped boundaries.
+    public func extractSelectionText(startLine: Int, startColumn: Int, endLine: Int, endColumn: Int) -> String {
+        lock.lock()
+        let trailing = activeRenderedLines()
+        var linesSnapshot: [String] = []
+        var softFlags: [Bool] = []
+        linesSnapshot.reserveCapacity(count + trailing.count)
+        softFlags.reserveCapacity(count + trailing.count)
+        for i in 0..<count {
+            let idx = (head + i) % historyLimit
+            linesSnapshot.append(buffer[idx])
+            softFlags.append(softWrappedFlags[idx])
+        }
+        for (idx, line) in trailing.enumerated() {
+            linesSnapshot.append(line)
+            if idx == 0 && trailing.count > 1 {
+                softFlags.append(activeLineSoftWrapped)
+            } else if idx > 0 && idx - 1 < belowActiveSoftWrapped.count {
+                softFlags.append(belowActiveSoftWrapped[idx - 1])
+            } else {
+                softFlags.append(false)
+            }
+        }
+        lock.unlock()
+
+        guard !linesSnapshot.isEmpty else { return "" }
+        var sLine = max(0, min(linesSnapshot.count - 1, startLine))
+        var eLine = max(0, min(linesSnapshot.count - 1, endLine))
+        var sCol = max(0, startColumn)
+        var eCol = max(0, endColumn)
+        if sLine > eLine || (sLine == eLine && sCol > eCol) {
+            swap(&sLine, &eLine)
+            swap(&sCol, &eCol)
+        }
+
+        func plainText(for raw: String) -> String {
+            raw.contains("\u{1B}") ? vtParser.parseANSI(raw).map(\.text).joined() : raw
+        }
+
+        if sLine == eLine {
+            let plain = plainText(for: linesSnapshot[sLine])
+            let clampedStart = min(sCol, plain.count)
+            let clampedEnd = max(clampedStart, min(eCol, plain.count))
+            let startIdx = plain.index(plain.startIndex, offsetBy: clampedStart)
+            let endIdx = plain.index(plain.startIndex, offsetBy: clampedEnd)
+            return String(plain[startIdx..<endIdx])
+        }
+
+        var result = ""
+        for idx in sLine...eLine {
+            let plain = plainText(for: linesSnapshot[idx])
+            if idx == sLine {
+                let startOffset = min(sCol, plain.count)
+                let startIndex = plain.index(plain.startIndex, offsetBy: startOffset)
+                result.append(contentsOf: plain[startIndex...])
+            } else if idx == eLine {
+                let endOffset = min(eCol, plain.count)
+                let endIndex = plain.index(plain.startIndex, offsetBy: endOffset)
+                result.append(contentsOf: plain[..<endIndex])
+            } else {
+                result.append(contentsOf: plain)
+            }
+            if idx < eLine && !softFlags[idx] {
+                result.append("\n")
+            }
+        }
+        return result
+    }
+
+    /// Extracts text from rendered `NSTextStorage` backing string, stripping soft-wrap pseudo-newlines.
+    public func extractLosslessSelection(
+        fromRenderedText text: NSString,
+        selectedRange: NSRange,
+        renderedCommittedLineLengths: ArraySlice<Int>,
+        oldestRenderedLifetimeIndex: Int
+    ) -> String {
+        guard selectedRange.location != NSNotFound,
+              selectedRange.length > 0,
+              NSMaxRange(selectedRange) <= text.length else {
+            return ""
+        }
+        lock.lock()
+        let totalCommitted = Int(_totalCommittedCount)
+        let retainedCount = count
+        let oldestBuffered = totalCommitted - retainedCount
+        let selStart = selectedRange.location
+        let selEnd = NSMaxRange(selectedRange)
+
+        var result = ""
+        var cursor = selStart
+        var lineStart = 0
+
+        for (offset, lineLen) in renderedCommittedLineLengths.enumerated() {
+            let lineEnd = lineStart + lineLen
+            if lineEnd <= selStart {
+                lineStart = lineEnd
+                continue
+            }
+            if lineStart >= selEnd {
+                break
+            }
+            let lifetimeIndex = oldestRenderedLifetimeIndex + offset
+            let isSoft: Bool
+            if lifetimeIndex >= oldestBuffered && lifetimeIndex < totalCommitted {
+                isSoft = softWrappedFlags[(head + (lifetimeIndex - oldestBuffered)) % historyLimit]
+            } else {
+                isSoft = false
+            }
+            if isSoft, lineLen > 0, lineEnd <= text.length, text.character(at: lineEnd - 1) == 0x0A {
+                let newlinePos = lineEnd - 1
+                if newlinePos >= cursor && newlinePos < selEnd {
+                    if newlinePos > cursor {
+                        result.append(text.substring(with: NSRange(location: cursor, length: newlinePos - cursor)))
+                    }
+                    cursor = newlinePos + 1
+                }
+            }
+            lineStart = lineEnd
+        }
+        lock.unlock()
+
+        if cursor < selEnd {
+            result.append(text.substring(with: NSRange(location: cursor, length: selEnd - cursor)))
+        }
+        return result
+    }
+
+    // MARK: - Logical Line Reflow
+
+    private func reflowNormalBufferLocked(from oldCols: Int, to newCols: Int) -> Bool {
+        let hasActiveTrailing = isEditingActiveLine || !activeLine.isEmpty
+        guard count > 0 || hasActiveTrailing else { return false }
+
+        let oldCount = count
+        let oldestLifetime = Int(_totalCommittedCount) - oldCount
+        var newLines: [String] = []
+        var newFlags: [Bool] = []
+        newLines.reserveCapacity(oldCount)
+        newFlags.reserveCapacity(oldCount)
+        var oldToNewStart = [Int](repeating: 0, count: oldCount + 1)
+
+        var k = 0
+        var joinedCommittedRange: ClosedRange<Int>? = nil
+
+        while k < oldCount {
+            let runStart = k
+            while k < oldCount - 1 && softWrappedFlags[(head + k) % historyLimit] {
+                k += 1
+            }
+            let runEnd = k
+            let lastIsSoft = softWrappedFlags[(head + runEnd) % historyLimit]
+            if runEnd == oldCount - 1 && lastIsSoft && hasActiveTrailing {
+                joinedCommittedRange = runStart...runEnd
+                break
+            }
+            let (wrapped, chunkOffsets) = reflowPhysicalLinesLocked(startOffset: runStart, endOffset: runEnd, newCols: newCols)
+            let baseNew = newLines.count
+            for idx in runStart...runEnd {
+                let localIdx = idx - runStart
+                let sub = localIdx < chunkOffsets.count ? chunkOffsets[localIdx] : 0
+                oldToNewStart[idx] = oldestLifetime + baseNew + sub
+            }
+            for item in wrapped {
+                newLines.append(item.text)
+                newFlags.append(item.softWrapped)
+            }
+            k = runEnd + 1
+        }
+
+        let baseNewBeforeActive = newLines.count
+        if let joinedRange = joinedCommittedRange {
+            reflowTrailingActiveLocked(
+                joinedCommittedRange: joinedRange,
+                oldestLifetime: oldestLifetime,
+                newCols: newCols,
+                newLines: &newLines,
+                newFlags: &newFlags,
+                oldToNewStart: &oldToNewStart
+            )
+            oldToNewStart[oldCount] = oldestLifetime + newLines.count
+        } else if hasActiveTrailing {
+            reflowTrailingActiveLocked(
+                joinedCommittedRange: nil,
+                oldestLifetime: oldestLifetime,
+                newCols: newCols,
+                newLines: &newLines,
+                newFlags: &newFlags,
+                oldToNewStart: &oldToNewStart
+            )
+            oldToNewStart[oldCount] = oldestLifetime + baseNewBeforeActive
+        } else {
+            oldToNewStart[oldCount] = oldestLifetime + newLines.count
+        }
+
+        let retainedCount = min(newLines.count, historyLimit)
+        let dropCount = newLines.count - retainedCount
+        buffer = [String](repeating: "", count: historyLimit)
+        softWrappedFlags = [Bool](repeating: false, count: historyLimit)
+        for i in 0..<retainedCount {
+            buffer[i] = newLines[dropCount + i]
+            softWrappedFlags[i] = newFlags[dropCount + i]
+        }
+        head = 0
+        count = retainedCount
+        _totalCommittedCount = Int64(oldestLifetime + newLines.count)
+        _normalContentRevision += 1
+        _normalClearEpoch += 1
+        _minRewoundCommittedCount = nil
+        _isClearPending = true
+
+        let oldTotal = oldestLifetime + oldCount
+        let newTotal = Int(_totalCommittedCount)
+        shellIntegration.remapLines { oldLine in
+            if oldLine < oldestLifetime {
+                return oldLine
+            }
+            if oldLine > oldTotal {
+                return newTotal + (oldLine - oldTotal)
+            }
+            return oldToNewStart[oldLine - oldestLifetime]
+        }
+        return true
+    }
+
+    private func isPlainASCII(_ string: String) -> Bool {
+        string.utf8.allSatisfy { $0 >= 32 && $0 < 127 }
+    }
+
+    private func wrapCellsLocked(_ cells: [TerminalCell], newCols: Int) -> (chunks: [[TerminalCell]], chunkStartCellOffsets: [Int]) {
+        guard !cells.isEmpty else {
+            return ([[]], [0])
+        }
+        var chunks: [[TerminalCell]] = []
+        var chunkStarts: [Int] = [0]
+        var current: [TerminalCell] = []
+        var currentWidth = 0
+        var idx = 0
+        while idx < cells.count {
+            let cell = cells[idx]
+            if cell.isContinuation {
+                idx += 1
+                continue
+            }
+            let hasCont = (idx + 1 < cells.count && cells[idx + 1].isContinuation)
+            let width = hasCont ? 2 : max(1, TerminalCharacterWidth.columns(cell.char))
+            if currentWidth > 0 && currentWidth + width > newCols {
+                chunks.append(current)
+                current.removeAll(keepingCapacity: true)
+                currentWidth = 0
+                chunkStarts.append(idx)
+            }
+            current.append(cell)
+            if hasCont {
+                current.append(cells[idx + 1])
+                idx += 2
+            } else {
+                idx += 1
+            }
+            currentWidth += width
+        }
+        chunks.append(current)
+        return (chunks, chunkStarts)
+    }
+
+    private func reflowPhysicalLinesLocked(startOffset: Int, endOffset: Int, newCols: Int) -> (lines: [(text: String, softWrapped: Bool)], oldSubOffsets: [Int]) {
+        var allASCII = true
+        for offset in startOffset...endOffset {
+            let line = buffer[(head + offset) % historyLimit]
+            if !isPlainASCII(line) {
+                allASCII = false
+                break
+            }
+        }
+
+        if allASCII {
+            if startOffset == endOffset {
+                let single = buffer[(head + startOffset) % historyLimit]
+                if single.utf8.count <= newCols {
+                    return ([(single, false)], [0])
+                }
+            }
+            var combined = ""
+            var startBytes: [Int] = []
+            startBytes.reserveCapacity(endOffset - startOffset + 1)
+            for offset in startOffset...endOffset {
+                startBytes.append(combined.utf8.count)
+                combined.append(buffer[(head + offset) % historyLimit])
+            }
+            if combined.isEmpty {
+                return ([("", false)], startBytes.map { _ in 0 })
+            }
+            let utf8 = combined.utf8
+            var result: [(String, Bool)] = []
+            var cursor = utf8.startIndex
+            while cursor < utf8.endIndex {
+                let end = utf8.index(cursor, offsetBy: newCols, limitedBy: utf8.endIndex) ?? utf8.endIndex
+                let slice = String(decoding: utf8[cursor..<end], as: UTF8.self)
+                result.append((slice, end < utf8.endIndex))
+                cursor = end
+            }
+            let subOffsets = startBytes.map { bytePos -> Int in
+                min(max(0, result.count - 1), bytePos / newCols)
+            }
+            return (result, subOffsets)
+        }
+
+        var combinedCells: [TerminalCell] = []
+        var oldCellStarts: [Int] = []
+        oldCellStarts.reserveCapacity(endOffset - startOffset + 1)
+        for offset in startOffset...endOffset {
+            oldCellStarts.append(combinedCells.count)
+            let line = buffer[(head + offset) % historyLimit]
+            combinedCells.append(contentsOf: parseLineToCells(line))
+        }
+        let (chunks, chunkStarts) = wrapCellsLocked(combinedCells, newCols: newCols)
+        var result: [(String, Bool)] = []
+        result.reserveCapacity(chunks.count)
+        for (idx, chunk) in chunks.enumerated() {
+            let rendered = renderCellsToString(chunk, trimAfterColumn: chunk.count)
+            result.append((rendered, idx < chunks.count - 1))
+        }
+        let subOffsets = oldCellStarts.map { cellPos -> Int in
+            var best = 0
+            for (cIdx, cStart) in chunkStarts.enumerated() where cStart <= cellPos {
+                best = cIdx
+            }
+            return best
+        }
+        return (result, subOffsets)
+    }
+
+    private func reflowTrailingActiveLocked(
+        joinedCommittedRange: ClosedRange<Int>?,
+        oldestLifetime: Int,
+        newCols: Int,
+        newLines: inout [String],
+        newFlags: inout [Bool],
+        oldToNewStart: inout [Int]
+    ) {
+        let baseNew = newLines.count
+        if !isEditingActiveLine {
+            var allASCII = isPlainASCII(activeLine)
+            if allASCII, let range = joinedCommittedRange {
+                for offset in range {
+                    if !isPlainASCII(buffer[(head + offset) % historyLimit]) {
+                        allASCII = false
+                        break
+                    }
+                }
+            }
+            if allASCII {
+                var combined = ""
+                var startBytes: [Int] = []
+                if let range = joinedCommittedRange {
+                    for offset in range {
+                        startBytes.append(combined.utf8.count)
+                        combined.append(buffer[(head + offset) % historyLimit])
+                    }
+                }
+                combined.append(activeLine)
+                let utf8 = combined.utf8
+                var slices: [String] = []
+                if utf8.isEmpty {
+                    slices = [""]
+                } else {
+                    var cursor = utf8.startIndex
+                    while cursor < utf8.endIndex {
+                        let end = utf8.index(cursor, offsetBy: newCols, limitedBy: utf8.endIndex) ?? utf8.endIndex
+                        slices.append(String(decoding: utf8[cursor..<end], as: UTF8.self))
+                        cursor = end
+                    }
+                }
+                if let range = joinedCommittedRange {
+                    for (localIdx, offset) in range.enumerated() {
+                        let chunkIdx = min(slices.count - 1, startBytes[localIdx] / newCols)
+                        oldToNewStart[offset] = oldestLifetime + baseNew + chunkIdx
+                    }
+                }
+                for i in 0..<(slices.count - 1) {
+                    newLines.append(slices[i])
+                    newFlags.append(true)
+                }
+                activeLine = slices.last ?? ""
+                activeLineCols = activeLine.utf8.count
+                activeLineSoftWrapped = false
+                return
+            }
+        }
+
+        // General cell-based path for styled/Unicode or editing active lines
+        var combinedCells: [TerminalCell] = []
+        var oldCellStarts: [Int] = []
+        if let range = joinedCommittedRange {
+            for offset in range {
+                oldCellStarts.append(combinedCells.count)
+                combinedCells.append(contentsOf: parseLineToCells(buffer[(head + offset) % historyLimit]))
+            }
+        }
+        let prefixCount = combinedCells.count
+        let cursorLogicalCell: Int
+        if isEditingActiveLine {
+            var activeRowCells = activeCells
+            if cursorCol > activeRowCells.count {
+                activeRowCells.append(contentsOf: repeatElement(TerminalCell(char: " "), count: cursorCol - activeRowCells.count))
+            }
+            cursorLogicalCell = prefixCount + cursorCol
+            combinedCells.append(contentsOf: activeRowCells)
+            // If belowActiveRows exist and activeLineSoftWrapped was true, append soft-joined rows
+            var belowIdx = 0
+            if activeLineSoftWrapped {
+                while belowIdx < belowActiveRows.count {
+                    combinedCells.append(contentsOf: belowActiveRows[belowIdx])
+                    let contSoft = belowIdx < belowActiveSoftWrapped.count ? belowActiveSoftWrapped[belowIdx] : false
+                    belowIdx += 1
+                    if !contSoft { break }
+                }
+            }
+            let remainingBelow = Array(belowActiveRows.dropFirst(belowIdx))
+            let remainingSoft = Array(belowActiveSoftWrapped.dropFirst(belowIdx))
+
+            let (chunks, chunkStarts) = wrapCellsLocked(combinedCells, newCols: newCols)
+            var cursorChunkIdx = chunks.count - 1
+            for (cIdx, cStart) in chunkStarts.enumerated() where cStart <= cursorLogicalCell {
+                cursorChunkIdx = cIdx
+            }
+            if let range = joinedCommittedRange {
+                for (localIdx, offset) in range.enumerated() {
+                    let cellPos = oldCellStarts[localIdx]
+                    var best = 0
+                    for (cIdx, cStart) in chunkStarts.enumerated() where cStart <= cellPos {
+                        best = cIdx
+                    }
+                    oldToNewStart[offset] = oldestLifetime + baseNew + min(best, cursorChunkIdx)
+                }
+            }
+            for i in 0..<cursorChunkIdx {
+                newLines.append(renderCellsToString(chunks[i], trimAfterColumn: chunks[i].count))
+                newFlags.append(true)
+            }
+            activeCells = chunks[cursorChunkIdx]
+            cursorCol = max(0, min(activeCells.count, cursorLogicalCell - chunkStarts[cursorChunkIdx]))
+            activeLineSoftWrapped = (cursorChunkIdx < chunks.count - 1)
+
+            var rebuiltBelow: [[TerminalCell]] = []
+            var rebuiltBelowSoft: [Bool] = []
+            if cursorChunkIdx + 1 < chunks.count {
+                for i in (cursorChunkIdx + 1)..<chunks.count {
+                    rebuiltBelow.append(chunks[i])
+                    rebuiltBelowSoft.append(i < chunks.count - 1)
+                }
+            }
+            for (idx, row) in remainingBelow.enumerated() {
+                let (subChunks, _) = wrapCellsLocked(row, newCols: newCols)
+                let wasSoft = idx < remainingSoft.count ? remainingSoft[idx] : false
+                for (sIdx, sub) in subChunks.enumerated() {
+                    rebuiltBelow.append(sub)
+                    rebuiltBelowSoft.append(sIdx < subChunks.count - 1 ? true : wasSoft)
+                }
+            }
+            belowActiveRows = rebuiltBelow
+            belowActiveSoftWrapped = rebuiltBelowSoft
+        } else {
+            let activeParsed = parseLineToCells(activeLine)
+            combinedCells.append(contentsOf: activeParsed)
+            let (chunks, chunkStarts) = wrapCellsLocked(combinedCells, newCols: newCols)
+            if let range = joinedCommittedRange {
+                for (localIdx, offset) in range.enumerated() {
+                    let cellPos = oldCellStarts[localIdx]
+                    var best = 0
+                    for (cIdx, cStart) in chunkStarts.enumerated() where cStart <= cellPos {
+                        best = cIdx
+                    }
+                    oldToNewStart[offset] = oldestLifetime + baseNew + best
+                }
+            }
+            for i in 0..<(chunks.count - 1) {
+                newLines.append(renderCellsToString(chunks[i], trimAfterColumn: chunks[i].count))
+                newFlags.append(true)
+            }
+            let lastChunk = chunks.last ?? []
+            activeCells = lastChunk
+            cursorCol = lastChunk.count
+            isEditingActiveLine = true
+            activeLine = ""
+            activeLineCols = 0
+            activeLineSoftWrapped = false
+        }
+    }
+
     /// Extracts plain-text output for a specific OSC 133 `CommandExecutionRecord` from the current buffer window.
     public func extractOSC133CommandOutput(for record: CommandExecutionRecord) -> String? {
         lock.lock()
@@ -1701,16 +2249,25 @@ public final class TerminalRingBuffer: @unchecked Sendable {
             return nil
         }
         var rawLines: [String] = []
+        var softFlags: [Bool] = []
         rawLines.reserveCapacity(endIdx - startIdx)
+        softFlags.reserveCapacity(endIdx - startIdx)
         for offset in startIdx..<endIdx {
             let bufIndex = (head + offset) % historyLimit
             rawLines.append(buffer[bufIndex])
+            softFlags.append(softWrappedFlags[bufIndex])
         }
         lock.unlock()
 
-        let cleaned = rawLines.map { line in
-            vtParser.parseANSI(line).map(\.text).joined()
-        }.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        var combined = ""
+        for (idx, line) in rawLines.enumerated() {
+            let plain = line.contains("\u{1B}") ? vtParser.parseANSI(line).map(\.text).joined() : line
+            combined.append(plain)
+            if idx < rawLines.count - 1 && !softFlags[idx] {
+                combined.append("\n")
+            }
+        }
+        let cleaned = combined.trimmingCharacters(in: .whitespacesAndNewlines)
         return cleaned.isEmpty ? nil : cleaned
     }
 

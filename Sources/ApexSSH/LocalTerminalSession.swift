@@ -6,9 +6,33 @@ import os
 import Darwin
 #endif
 
+/// Supported local interactive shell flavors for zero-config shell integration.
+public enum LocalShellKind: String, Sendable, Equatable {
+    case bash
+    case zsh
+    case fish
+    case other
+}
+
+/// Prepared launch arguments, environment overrides, and temporary directory for local shell integration.
+public struct LocalShellIntegrationPlan: Sendable {
+    public let shellKind: LocalShellKind
+    public let argv: [String]
+    public let environment: [String: String]
+    public let tempDirectory: URL?
+
+    public init(shellKind: LocalShellKind, argv: [String], environment: [String: String], tempDirectory: URL?) {
+        self.shellKind = shellKind
+        self.argv = argv
+        self.environment = environment
+        self.tempDirectory = tempDirectory
+    }
+}
+
 /// High-performance local terminal session for macOS using Darwin POSIX PTY and user's default login shell
 public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable {
     public let session: Session
+    public var autoShellIntegration: Bool
     
     private let stateLock = NSLock()
     private var storedConnectionState: SSHConnectionState = .disconnected
@@ -35,6 +59,7 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
     
     private var ptyMasterFd: Int32 = -1
     private var childPid: pid_t = -1
+    private var shellIntegrationTempDir: URL?
     private var currentDimensions: (columns: Int, rows: Int) = (120, 35)
     private var readSource: DispatchSourceRead?
     private var processSource: DispatchSourceProcess?
@@ -44,8 +69,9 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
     private var directoryStream = DirectoryChangeStreamParser()
     private var prevNet: AgentlessMonitor.NetTickState?
     
-    public init(session: Session = .local()) {
+    public init(session: Session = .local(), autoShellIntegration: Bool = true) {
         self.session = session
+        self.autoShellIntegration = autoShellIntegration
     }
     
     public var wasUserInitiatedDisconnect: Bool { true }
@@ -112,9 +138,300 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
         return envVars
     }
 
+    public static func detectShellKind(for shellPath: String) -> LocalShellKind {
+        let name = (shellPath as NSString).lastPathComponent.lowercased()
+        switch name {
+        case "bash": return .bash
+        case "zsh": return .zsh
+        case "fish": return .fish
+        default: return .other
+        }
+    }
+
+    /// Prepares zero-pollution temporary startup files and argv/env overrides for bash, zsh, or fish.
+    public static func prepareShellIntegration(
+        shellPath: String,
+        baseEnvironment: [String: String],
+        homeDirectory: String,
+        enabled: Bool
+    ) -> LocalShellIntegrationPlan {
+        let shellName = (shellPath as NSString).lastPathComponent
+        let loginArgv0 = "-" + shellName
+        let kind = detectShellKind(for: shellPath)
+        guard enabled, kind != .other else {
+            return LocalShellIntegrationPlan(shellKind: kind, argv: [loginArgv0], environment: baseEnvironment, tempDirectory: nil)
+        }
+
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("apexterm-si-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fm.createDirectory(at: tempDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } catch {
+            return LocalShellIntegrationPlan(shellKind: kind, argv: [loginArgv0], environment: baseEnvironment, tempDirectory: nil)
+        }
+
+        var env = baseEnvironment
+        switch kind {
+        case .bash:
+            let rcURL = tempDir.appendingPathComponent("apexterm.bashrc")
+            let rcContent = #"""
+            # ApexTerm zero-config Bash Shell Integration
+            if [[ -r /etc/profile ]]; then . /etc/profile; fi
+            if [[ -r "$HOME/.bash_profile" ]]; then
+              . "$HOME/.bash_profile"
+            elif [[ -r "$HOME/.bash_login" ]]; then
+              . "$HOME/.bash_login"
+            elif [[ -r "$HOME/.profile" ]]; then
+              . "$HOME/.profile"
+            fi
+            if [[ -r "$HOME/.bashrc" ]]; then
+              if [[ ! -r "$HOME/.bash_profile" ]] || ! grep -q '\.bashrc' "$HOME/.bash_profile" 2>/dev/null; then
+                . "$HOME/.bashrc"
+              fi
+            fi
+            if [[ -z "${__apex_si_loaded:-}" ]]; then
+              __apex_si_loaded=1
+              __apex_si_in_cmd=0
+              __apex_si_in_prompt=0
+              __apex_si_osc7() {
+                printf '\033]7;file://%s%s\007' "${HOSTNAME:-localhost}" "${PWD}"
+              }
+              __apex_si_preexec() {
+                if [[ "$__apex_si_in_prompt" -eq 0 ]] && [[ "${BASH_COMMAND:-}" != "__apex_si_"* ]] && [[ "$__apex_si_in_cmd" -eq 0 ]]; then
+                  __apex_si_in_cmd=1
+                  printf '\033]133;C;%s\007' "${BASH_COMMAND//$'\n'/ }"
+                fi
+              }
+              __apex_si_prompt_pre() {
+                local __ec=$?
+                __apex_si_in_prompt=1
+                if [[ "$__apex_si_in_cmd" -eq 1 ]]; then
+                  __apex_si_in_cmd=0
+                  printf '\033]133;D;%s\007' "$__ec"
+                fi
+              }
+              __apex_si_prompt_post() {
+                __apex_si_in_prompt=0
+                __apex_si_osc7
+                printf '\033]133;A\007'
+                case "${PS1:-}" in
+                  *"133;B"*) ;;
+                  *) PS1="${PS1}\[\033]133;B\007\]" ;;
+                esac
+              }
+              if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+                PROMPT_COMMAND=(__apex_si_prompt_pre "${PROMPT_COMMAND[@]}" __apex_si_prompt_post)
+              elif [[ -n "${PROMPT_COMMAND:-}" ]]; then
+                PROMPT_COMMAND="__apex_si_prompt_pre; ${PROMPT_COMMAND}; __apex_si_prompt_post"
+              else
+                PROMPT_COMMAND="__apex_si_prompt_pre; __apex_si_prompt_post"
+              fi
+              case "${PS1:-}" in
+                *"133;B"*) ;;
+                *) PS1="${PS1}\[\033]133;B\007\]" ;;
+              esac
+              trap '__apex_si_preexec' DEBUG
+            fi
+            """# + "\n"
+            do {
+                try rcContent.write(to: rcURL, atomically: true, encoding: .utf8)
+                try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: rcURL.path)
+                // Bash ignores --rcfile when argv[0] begins with '-' (login mode), so pass non-login argv0 and source profiles above.
+                return LocalShellIntegrationPlan(
+                    shellKind: .bash,
+                    argv: [shellName, "--rcfile", rcURL.path, "-i"],
+                    environment: env,
+                    tempDirectory: tempDir
+                )
+            } catch {
+                try? fm.removeItem(at: tempDir)
+                return LocalShellIntegrationPlan(shellKind: .bash, argv: [loginArgv0], environment: baseEnvironment, tempDirectory: nil)
+            }
+
+        case .zsh:
+            let origZdotdir = baseEnvironment["ZDOTDIR"]
+            env["APEX_SI_ZDOTDIR"] = tempDir.path
+            if let origZdotdir, !origZdotdir.isEmpty {
+                env["APEX_ORIG_ZDOTDIR"] = origZdotdir
+            } else {
+                env.removeValue(forKey: "APEX_ORIG_ZDOTDIR")
+            }
+            env["ZDOTDIR"] = tempDir.path
+
+            let zshenvContent = #"""
+            __apex_orig_zdotdir="${APEX_ORIG_ZDOTDIR:-$HOME}"
+            if [[ -r "$__apex_orig_zdotdir/.zshenv" ]]; then
+              ZDOTDIR="$__apex_orig_zdotdir"
+              builtin source "$__apex_orig_zdotdir/.zshenv"
+            fi
+            if [[ -n "${APEX_SI_ZDOTDIR:-}" ]]; then
+              ZDOTDIR="$APEX_SI_ZDOTDIR"
+            fi
+            unset __apex_orig_zdotdir
+            """# + "\n"
+
+            let zprofileContent = #"""
+            __apex_orig_zdotdir="${APEX_ORIG_ZDOTDIR:-$HOME}"
+            if [[ -r "$__apex_orig_zdotdir/.zprofile" ]]; then
+              ZDOTDIR="$__apex_orig_zdotdir"
+              builtin source "$__apex_orig_zdotdir/.zprofile"
+            fi
+            if [[ -n "${APEX_SI_ZDOTDIR:-}" ]]; then
+              ZDOTDIR="$APEX_SI_ZDOTDIR"
+            fi
+            unset __apex_orig_zdotdir
+            """# + "\n"
+
+            let zshrcContent = #"""
+            __apex_orig_zdotdir="${APEX_ORIG_ZDOTDIR:-$HOME}"
+            if [[ -r "$__apex_orig_zdotdir/.zshrc" ]]; then
+              ZDOTDIR="$__apex_orig_zdotdir"
+              builtin source "$__apex_orig_zdotdir/.zshrc"
+            fi
+            if [[ ! -o login ]]; then
+              if [[ -n "${APEX_ORIG_ZDOTDIR:-}" ]]; then
+                export ZDOTDIR="$APEX_ORIG_ZDOTDIR"
+              else
+                unset ZDOTDIR
+              fi
+              unset APEX_ORIG_ZDOTDIR APEX_SI_ZDOTDIR
+            elif [[ -n "${APEX_SI_ZDOTDIR:-}" ]]; then
+              ZDOTDIR="$APEX_SI_ZDOTDIR"
+            fi
+            unset __apex_orig_zdotdir
+
+            if [[ -z "${__apex_si_loaded:-}" ]]; then
+              __apex_si_loaded=1
+              __apex_si_in_cmd=0
+              __apex_si_precmd() {
+                local __ec=$?
+                if [[ "$__apex_si_in_cmd" -eq 1 ]]; then
+                  __apex_si_in_cmd=0
+                  builtin printf '\033]133;D;%s\007' "$__ec"
+                fi
+                builtin printf '\033]7;file://%s%s\007' "${HOST:-localhost}" "${PWD}"
+                builtin printf '\033]133;A\007'
+                if [[ "${PS1:-}" != *"133;B"* ]]; then
+                  PS1="${PS1}%{\033]133;B\007%}"
+                fi
+              }
+              __apex_si_preexec() {
+                __apex_si_in_cmd=1
+                local __cmd="${1//$'\n'/ }"
+                __cmd="${__cmd//$'\r'/ }"
+                builtin printf '\033]133;C;%s\007' "$__cmd"
+              }
+              if autoload -Uz add-zsh-hook 2>/dev/null; then
+                add-zsh-hook precmd __apex_si_precmd
+                add-zsh-hook preexec __apex_si_preexec
+              else
+                precmd_functions+=(__apex_si_precmd)
+                preexec_functions+=(__apex_si_preexec)
+              fi
+            fi
+            """# + "\n"
+
+            let zloginContent = #"""
+            __apex_orig_zdotdir="${APEX_ORIG_ZDOTDIR:-$HOME}"
+            if [[ -r "$__apex_orig_zdotdir/.zlogin" ]]; then
+              ZDOTDIR="$__apex_orig_zdotdir"
+              builtin source "$__apex_orig_zdotdir/.zlogin"
+            fi
+            if [[ -n "${APEX_ORIG_ZDOTDIR:-}" ]]; then
+              export ZDOTDIR="$APEX_ORIG_ZDOTDIR"
+            else
+              unset ZDOTDIR
+            fi
+            unset APEX_ORIG_ZDOTDIR APEX_SI_ZDOTDIR __apex_orig_zdotdir
+            """# + "\n"
+
+            do {
+                let files: [(String, String)] = [
+                    (".zshenv", zshenvContent),
+                    (".zprofile", zprofileContent),
+                    (".zshrc", zshrcContent),
+                    (".zlogin", zloginContent)
+                ]
+                for (filename, content) in files {
+                    let fileURL = tempDir.appendingPathComponent(filename)
+                    try content.write(to: fileURL, atomically: true, encoding: .utf8)
+                    try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+                }
+                return LocalShellIntegrationPlan(
+                    shellKind: .zsh,
+                    argv: [loginArgv0],
+                    environment: env,
+                    tempDirectory: tempDir
+                )
+            } catch {
+                try? fm.removeItem(at: tempDir)
+                return LocalShellIntegrationPlan(shellKind: .zsh, argv: [loginArgv0], environment: baseEnvironment, tempDirectory: nil)
+            }
+
+        case .fish:
+            let vendorDir = tempDir.appendingPathComponent("fish/vendor_conf.d", isDirectory: true)
+            let scriptURL = vendorDir.appendingPathComponent("apexterm_shell_integration.fish")
+            let fishContent = #"""
+            if status is-interactive; and not set -q __apex_si_loaded
+                set -g __apex_si_loaded 1
+                set -g __apex_si_in_cmd 0
+
+                function __apex_si_prompt --on-event fish_prompt
+                    set -l __ec $status
+                    if test "$__apex_si_in_cmd" -eq 1
+                        set -g __apex_si_in_cmd 0
+                        printf '\033]133;D;%s\007' $__ec
+                    end
+                    printf '\033]7;file://%s%s\007' (hostname) "$PWD"
+                    printf '\033]133;A\007'
+                end
+
+                function __apex_si_preexec --on-event fish_preexec
+                    set -g __apex_si_in_cmd 1
+                    set -l cmd (string replace -a \n ' ' -- "$argv[1]")
+                    printf '\033]133;C;%s\007' "$cmd"
+                end
+            end
+            """# + "\n"
+            do {
+                try fm.createDirectory(at: vendorDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                try fishContent.write(to: scriptURL, atomically: true, encoding: .utf8)
+                try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: scriptURL.path)
+                let existingXDG = baseEnvironment["XDG_DATA_DIRS"]
+                env["XDG_DATA_DIRS"] = (existingXDG?.isEmpty == false)
+                    ? "\(tempDir.path):\(existingXDG!)"
+                    : "\(tempDir.path):/usr/local/share:/usr/share"
+                return LocalShellIntegrationPlan(
+                    shellKind: .fish,
+                    argv: [loginArgv0],
+                    environment: env,
+                    tempDirectory: tempDir
+                )
+            } catch {
+                try? fm.removeItem(at: tempDir)
+                return LocalShellIntegrationPlan(shellKind: .fish, argv: [loginArgv0], environment: baseEnvironment, tempDirectory: nil)
+            }
+
+        case .other:
+            try? fm.removeItem(at: tempDir)
+            return LocalShellIntegrationPlan(shellKind: .other, argv: [loginArgv0], environment: baseEnvironment, tempDirectory: nil)
+        }
+    }
+
+    private func cleanupShellIntegrationTempDir() {
+        let dir = stateLock.withLock { () -> URL? in
+            let d = shellIntegrationTempDir
+            shellIntegrationTempDir = nil
+            return d
+        }
+        if let dir {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
     public func connect() async throws {
         let needsCleanup = stateLock.withLock {
-            ptyMasterFd != -1 || childPid > 0 || readSource != nil || processSource != nil
+            ptyMasterFd != -1 || childPid > 0 || readSource != nil || processSource != nil || shellIntegrationTempDir != nil
         }
         if needsCleanup {
             await disconnect()
@@ -147,18 +464,30 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
         }()
 
         let shellPath = Self.resolveShellPath()
-        let shellName = (shellPath as NSString).lastPathComponent
-        let loginArgv0 = "-" + shellName
-        let envVars = Self.buildSpawnEnvironment(
+        let baseEnv = Self.buildSpawnEnvironment(
             session: session,
             homeDirectory: homeDir,
             workingDirectory: workingDir
         )
+        let launchPlan = Self.prepareShellIntegration(
+            shellPath: shellPath,
+            baseEnvironment: baseEnv,
+            homeDirectory: homeDir,
+            enabled: autoShellIntegration
+        )
+        let envVars = launchPlan.environment
+        stateLock.withLock {
+            if let oldDir = shellIntegrationTempDir, oldDir != launchPlan.tempDirectory {
+                try? FileManager.default.removeItem(at: oldDir)
+            }
+            shellIntegrationTempDir = launchPlan.tempDirectory
+        }
 
         var pid: pid_t = 0
         if DistributionChannel.current == .appStore {
             var slave: Int32 = 0
             guard openpty(&master, &slave, nil, nil, &win) == 0 else {
+                cleanupShellIntegrationTempDir()
                 let err = NSError(domain: "ApexLocalTerminal", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法分配 Darwin PTY"])
                 connectionState = .failed(err.localizedDescription)
                 throw err
@@ -190,7 +519,8 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
             posix_spawnattr_setsigdefault(&spawnAttributes, &defaultSignals)
             posix_spawnattr_setflags(&spawnAttributes, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF))
 
-            let cArgs: [UnsafeMutablePointer<CChar>?] = [strdup(loginArgv0), nil]
+            var cArgs: [UnsafeMutablePointer<CChar>?] = launchPlan.argv.map { strdup($0) }
+            cArgs.append(nil)
             var cEnv: [UnsafeMutablePointer<CChar>?] = envVars.map { strdup("\($0.key)=\($0.value)") }
             cEnv.append(nil)
 
@@ -202,6 +532,7 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
 
             guard spawnResult == 0 else {
                 close(master)
+                cleanupShellIntegrationTempDir()
                 let err = NSError(domain: "ApexLocalTerminal", code: Int(spawnResult), userInfo: [NSLocalizedDescriptionKey: "启动本地 Shell 失败 (code: \(spawnResult))"])
                 connectionState = .failed(err.localizedDescription)
                 throw err
@@ -211,9 +542,12 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
             // while acquiring a controlling terminal (/dev/tty) via setsid + TIOCSCTTY.
             let cShell = strdup(shellPath)
             let cWorkingDir = strdup(workingDir)
-            let cArgv = UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>.allocate(capacity: 2)
-            cArgv[0] = strdup(loginArgv0)
-            cArgv[1] = nil
+            let argvCount = launchPlan.argv.count
+            let cArgv = UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>.allocate(capacity: argvCount + 1)
+            for (idx, arg) in launchPlan.argv.enumerated() {
+                cArgv[idx] = strdup(arg)
+            }
+            cArgv[argvCount] = nil
             let cEnvCount = envVars.count
             let cEnvp = UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>.allocate(capacity: cEnvCount + 1)
             for (idx, item) in envVars.enumerated() {
@@ -224,7 +558,9 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
             defer {
                 if let cShell { free(cShell) }
                 if let cWorkingDir { free(cWorkingDir) }
-                if let p = cArgv[0] { free(p) }
+                for idx in 0..<argvCount {
+                    if let p = cArgv[idx] { free(p) }
+                }
                 cArgv.deallocate()
                 for idx in 0..<cEnvCount {
                     if let p = cEnvp[idx] { free(p) }
@@ -248,6 +584,7 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
             }
 
             guard pid > 0 else {
+                cleanupShellIntegrationTempDir()
                 let errCode = Int(errno)
                 let err = NSError(domain: "ApexLocalTerminal", code: errCode, userInfo: [NSLocalizedDescriptionKey: "无法分配 Darwin PTY (errno: \(errCode))"])
                 connectionState = .failed(err.localizedDescription)
@@ -341,6 +678,7 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
             if exited {
                 var status: Int32 = 0
                 _ = waitpid(pid, &status, WNOHANG)
+                self.cleanupShellIntegrationTempDir()
                 self.queue.asyncAfter(deadline: .now() + .milliseconds(300)) { [weak self, weak source] in
                     guard let self, let source else { return }
                     let pendingRead = self.stateLock.withLock { () -> DispatchSourceRead? in
@@ -407,7 +745,10 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
         if pid > 0 {
             queue.async {
                 Self.reapAndKillIfNeeded(pid: pid)
+                self.cleanupShellIntegrationTempDir()
             }
+        } else {
+            cleanupShellIntegrationTempDir()
         }
     }
 
@@ -437,17 +778,19 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
                 }
             }
         }
+        cleanupShellIntegrationTempDir()
     }
     
     deinit {
-        let (timer, procSource, readSrc, pid, fd) = stateLock.withLock {
-            () -> (Task<Void, Never>?, DispatchSourceProcess?, DispatchSourceRead?, pid_t, Int32) in
+        let (timer, procSource, readSrc, pid, fd, tempDir) = stateLock.withLock {
+            () -> (Task<Void, Never>?, DispatchSourceProcess?, DispatchSourceRead?, pid_t, Int32, URL?) in
             let t = metricsTimer; metricsTimer = nil
             let pSrc = processSource; processSource = nil
             let rSrc = readSource; readSource = nil
             let child = childPid; childPid = -1
             let master = ptyMasterFd; ptyMasterFd = -1
-            return (t, pSrc, rSrc, child, master)
+            let dir = shellIntegrationTempDir; shellIntegrationTempDir = nil
+            return (t, pSrc, rSrc, child, master, dir)
         }
         timer?.cancel()
         procSource?.cancel()
@@ -463,6 +806,9 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
                 _ = kill(pid, SIGKILL)
                 _ = waitpid(pid, &status, WNOHANG)
             }
+        }
+        if let tempDir {
+            try? FileManager.default.removeItem(at: tempDir)
         }
     }
     

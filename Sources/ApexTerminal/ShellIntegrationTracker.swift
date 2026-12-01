@@ -429,6 +429,45 @@ public final class ShellIntegrationTracker: @unchecked Sendable {
         return Array(records.suffix(limit))
     }
 
+    /// Remaps all stored prompt bookmarks and command line indices after a scrollback reflow.
+    public func remapLines(using mapper: (Int) -> Int) {
+        lock.lock()
+        defer { lock.unlock() }
+
+        for index in records.indices {
+            records[index].promptStartLine = mapper(records[index].promptStartLine)
+            records[index].commandStartLine = mapper(records[index].commandStartLine)
+            let newOutStart = mapper(records[index].outputStartLine)
+            records[index].outputStartLine = newOutStart
+            if let oldEnd = records[index].outputEndLine {
+                records[index].outputEndLine = max(newOutStart, mapper(oldEnd))
+            }
+        }
+
+        if var active = activeRecord {
+            active.promptStartLine = mapper(active.promptStartLine)
+            active.commandStartLine = mapper(active.commandStartLine)
+            let newOutStart = mapper(active.outputStartLine)
+            active.outputStartLine = newOutStart
+            if let oldEnd = active.outputEndLine {
+                active.outputEndLine = max(newOutStart, mapper(oldEnd))
+            }
+            activeRecord = active
+        }
+
+        var remappedPrompts: [Int] = []
+        remappedPrompts.reserveCapacity(promptLines.count)
+        for line in promptLines {
+            let mapped = mapper(line)
+            if remappedPrompts.last != mapped {
+                remappedPrompts.append(mapped)
+            }
+        }
+        promptLines = remappedPrompts
+        currentPromptLine = currentPromptLine.map(mapper)
+        currentCommandLine = currentCommandLine.map(mapper)
+    }
+
     public func reset() {
         lock.lock()
         records.removeAll()

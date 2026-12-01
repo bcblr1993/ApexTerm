@@ -1,5 +1,13 @@
 import Foundation
 
+/// Supported interactive shell types for zero-disk remote shell integration injection.
+public enum RemoteShellKind: String, Sendable, Equatable, CaseIterable {
+    case bash
+    case zsh
+    case fish
+    case unsupported
+}
+
 /// Validation, shell-quoting, and iCloud sanitization utilities for session login startup scripts,
 /// initial working directories, and environment variables.
 public enum SessionStartupHelper: Sendable {
@@ -206,5 +214,45 @@ public enum SessionStartupHelper: Sendable {
             }
         }
         return sanitized
+    }
+
+    // MARK: - Remote In-Memory Shell Integration
+
+    private static let supportedShellNames: [String: RemoteShellKind] = [
+        "bash": .bash,
+        "zsh": .zsh,
+        "fish": .fish
+    ]
+
+    /// Detects whether a remote shell path/name corresponds to an interactive bash, zsh, or fish shell.
+    public static func detectRemoteShellKind(_ shellIdentifier: String?) -> RemoteShellKind {
+        guard let raw = shellIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return .unsupported
+        }
+        let token = raw.split(whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? raw
+        let basename = ((token as NSString).lastPathComponent).lowercased()
+        let cleaned = basename.hasPrefix("-") ? String(basename.dropFirst()) : basename
+        return supportedShellNames[cleaned] ?? .unsupported
+    }
+
+    /// Generates an in-memory (no-disk-write) OSC 133 + OSC 7 shell integration one-liner for interactive remote
+    /// `bash`, `zsh`, or `fish` sessions while safely skipping non-POSIX appliances, restricted shells, `csh`, or disabled flags.
+    public static func buildRemoteShellIntegrationCommand(
+        shell: String?,
+        enabled: Bool = true,
+        isInteractive: Bool = true,
+        isRestrictedOrNonPOSIX: Bool = false
+    ) -> String? {
+        guard enabled, isInteractive, !isRestrictedOrNonPOSIX else { return nil }
+        switch detectRemoteShellKind(shell) {
+        case .bash:
+            return #"if [ -n "${BASH_VERSION:-}" ]; then case "$-" in *i*) case "$-" in *r*) ;; *) if [ -z "${__apex_si_loaded:-}" ]; then __apex_si_loaded=1; __apex_si_in_cmd=0; __apex_si_in_prompt=0; __apex_si_osc7() { printf '\033]7;file://%s%s\007' "${HOSTNAME:-localhost}" "${PWD}"; }; __apex_si_preexec() { if [ "${__apex_si_in_prompt:-0}" -eq 0 ] && [ "${__apex_si_in_cmd:-0}" -eq 0 ]; then case "${BASH_COMMAND:-}" in __apex_si_*) ;; *) __apex_si_in_cmd=1; printf '\033]133;C;%s\007' "${BASH_COMMAND//$'\n'/ }" ;; esac; fi; }; __apex_si_prompt_pre() { local __ec=$?; __apex_si_in_prompt=1; if [ "${__apex_si_in_cmd:-0}" -eq 1 ]; then __apex_si_in_cmd=0; printf '\033]133;D;%s\007' "$__ec"; fi; }; __apex_si_prompt_post() { __apex_si_in_prompt=0; __apex_si_osc7; printf '\033]133;A\007'; case "${PS1:-}" in *"133;B"*) ;; *) PS1="${PS1}\[\033]133;B\007\]" ;; esac; }; case "$(declare -p PROMPT_COMMAND 2>/dev/null)" in "declare -a"*) PROMPT_COMMAND=(__apex_si_prompt_pre "${PROMPT_COMMAND[@]}" __apex_si_prompt_post) ;; *) if [ -n "${PROMPT_COMMAND:-}" ]; then PROMPT_COMMAND="__apex_si_prompt_pre; ${PROMPT_COMMAND}; __apex_si_prompt_post"; else PROMPT_COMMAND="__apex_si_prompt_pre; __apex_si_prompt_post"; fi ;; esac; trap '__apex_si_preexec' DEBUG; fi ;; esac ;; esac; fi"#
+        case .zsh:
+            return #"if [[ -n "${ZSH_VERSION:-}" && -o interactive && ! -o restricted && -z "${__apex_si_loaded:-}" ]]; then __apex_si_loaded=1; __apex_si_in_cmd=0; __apex_si_precmd() { local __ec=$?; if [[ "$__apex_si_in_cmd" -eq 1 ]]; then __apex_si_in_cmd=0; builtin printf '\033]133;D;%s\007' "$__ec"; fi; builtin printf '\033]7;file://%s%s\007' "${HOST:-localhost}" "${PWD}"; builtin printf '\033]133;A\007'; if [[ "${PS1:-}" != *"133;B"* ]]; then PS1="${PS1}%{\033]133;B\007%}"; fi; }; __apex_si_preexec() { __apex_si_in_cmd=1; local __cmd="${1//$'\n'/ }"; __cmd="${__cmd//$'\r'/ }"; builtin printf '\033]133;C;%s\007' "$__cmd"; }; if autoload -Uz add-zsh-hook 2>/dev/null; then add-zsh-hook precmd __apex_si_precmd; add-zsh-hook preexec __apex_si_preexec; else precmd_functions+=(__apex_si_precmd); preexec_functions+=(__apex_si_preexec); fi; fi"#
+        case .fish:
+            return #"if status is-interactive; and not set -q __apex_si_loaded; set -g __apex_si_loaded 1; set -g __apex_si_in_cmd 0; function __apex_si_prompt --on-event fish_prompt; set -l __ec $status; if test "$__apex_si_in_cmd" -eq 1; set -g __apex_si_in_cmd 0; printf '\033]133;D;%s\007' $__ec; end; printf '\033]7;file://%s%s\007' (hostname) "$PWD"; printf '\033]133;A\007'; end; function __apex_si_preexec --on-event fish_preexec; set -g __apex_si_in_cmd 1; set -l cmd (string replace -a \n ' ' -- "$argv[1]"); printf '\033]133;C;%s\007' "$cmd"; end; end"#
+        case .unsupported:
+            return nil
+        }
     }
 }

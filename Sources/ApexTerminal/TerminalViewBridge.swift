@@ -13,6 +13,9 @@ public struct TerminalRepresentable: NSViewRepresentable {
     public var onResize: ((Int, Int) -> Void)? = nil
     public var onFileDrop: ((URL) -> Void)? = nil
     public var onTriggerSendResponse: ((String) -> Void)? = nil
+    public var multilinePasteGuardEnabled: Bool = true
+    public var prodPasteGuardEnabled: Bool = true
+    public var isProductionEnvironment: Bool = false
     public let onInput: (Data) -> Void
     
     public init(
@@ -24,6 +27,9 @@ public struct TerminalRepresentable: NSViewRepresentable {
         onResize: ((Int, Int) -> Void)? = nil,
         onFileDrop: ((URL) -> Void)? = nil,
         onTriggerSendResponse: ((String) -> Void)? = nil,
+        multilinePasteGuardEnabled: Bool = true,
+        prodPasteGuardEnabled: Bool = true,
+        isProductionEnvironment: Bool = false,
         onInput: @escaping (Data) -> Void
     ) {
         self.ringBuffer = ringBuffer
@@ -34,6 +40,9 @@ public struct TerminalRepresentable: NSViewRepresentable {
         self.onResize = onResize
         self.onFileDrop = onFileDrop
         self.onTriggerSendResponse = onTriggerSendResponse
+        self.multilinePasteGuardEnabled = multilinePasteGuardEnabled
+        self.prodPasteGuardEnabled = prodPasteGuardEnabled
+        self.isProductionEnvironment = isProductionEnvironment
         self.onInput = onInput
     }
     
@@ -45,6 +54,9 @@ public struct TerminalRepresentable: NSViewRepresentable {
         scrollView.terminalView.ringBuffer = ringBuffer
         scrollView.terminalView.setTriggers(triggers)
         scrollView.terminalView.isCopyOnSelectEnabled = isCopyOnSelectEnabled
+        scrollView.terminalView.multilinePasteGuardEnabled = multilinePasteGuardEnabled
+        scrollView.terminalView.prodPasteGuardEnabled = prodPasteGuardEnabled
+        scrollView.terminalView.isProductionEnvironment = isProductionEnvironment
         scrollView.terminalView.onResize = onResize
         scrollView.terminalView.onFileDrop = onFileDrop
         scrollView.terminalView.onFocus = onFocus
@@ -88,6 +100,9 @@ public struct TerminalRepresentable: NSViewRepresentable {
         terminal.onTriggerSendResponse = onTriggerSendResponse
         terminal.setTriggers(triggers)
         terminal.isCopyOnSelectEnabled = isCopyOnSelectEnabled
+        terminal.multilinePasteGuardEnabled = multilinePasteGuardEnabled
+        terminal.prodPasteGuardEnabled = prodPasteGuardEnabled
+        terminal.isProductionEnvironment = isProductionEnvironment
         terminal.onResize = onResize
         terminal.onFileDrop = onFileDrop
         terminal.onFocus = onFocus
@@ -525,11 +540,13 @@ public final class NativeTerminalScrollView: NSScrollView {
     override public func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         NotificationCenter.default.removeObserver(self, name: NSWindow.didResizeNotification, object: nil)
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didEndLiveResizeNotification, object: nil)
         NotificationCenter.default.removeObserver(self, name: NSWindow.didEnterFullScreenNotification, object: nil)
         NotificationCenter.default.removeObserver(self, name: NSWindow.didExitFullScreenNotification, object: nil)
         
         if let window = self.window {
             NotificationCenter.default.addObserver(self, selector: #selector(handleWindowBoundsChange), name: NSWindow.didResizeNotification, object: window)
+            NotificationCenter.default.addObserver(self, selector: #selector(handleWindowEndLiveResize), name: NSWindow.didEndLiveResizeNotification, object: window)
             NotificationCenter.default.addObserver(self, selector: #selector(handleWindowBoundsChange), name: NSWindow.didEnterFullScreenNotification, object: window)
             NotificationCenter.default.addObserver(self, selector: #selector(handleWindowBoundsChange), name: NSWindow.didExitFullScreenNotification, object: window)
         }
@@ -549,6 +566,14 @@ public final class NativeTerminalScrollView: NSScrollView {
     }
 
     @objc private func handleWindowBoundsChange() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            let isLive = self.inLiveResize || self.window?.inLiveResize == true
+            self.terminalView.notifyDimensionsChangedIfNeeded(immediate: !isLive)
+        }
+    }
+
+    @objc private func handleWindowEndLiveResize() {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.terminalView.notifyDimensionsChangedIfNeeded(immediate: true)
@@ -830,6 +855,10 @@ public final class NativeTerminalView: NSTextView {
     public var onInput: ((Data) -> Void)?
     public var onTriggerSendResponse: ((String) -> Void)?
     public var isCopyOnSelectEnabled: Bool = true
+    public var multilinePasteGuardEnabled: Bool = true
+    public var prodPasteGuardEnabled: Bool = true
+    public var isProductionEnvironment: Bool = false
+    public var pasteConfirmationHandler: ((PasteSafetyAnalysis) -> PasteSafetyAction)? = nil
     public private(set) var bellTriggerCount: Int = 0
     private var visualBellLayer: CALayer?
     public var onResize: ((Int, Int) -> Void)?
@@ -1236,10 +1265,21 @@ public final class NativeTerminalView: NSTextView {
         return buffer.shellIntegration.record(atLine: Int(lastCommittedIndex))
     }
     
-    /// Notify remote PTY of new dimensions with debounce (prevents SIGWINCH storm during drag)
+    private func applyBufferDimensionsIfNeeded(columns cols: Int, rows: Int) {
+        guard let buffer = ringBuffer else { return }
+        if buffer.dimensions.columns != cols {
+            normalModeSnapshot = nil
+        }
+        buffer.setDimensions(columns: cols, rows: rows)
+    }
+
+    /// Notify remote PTY of new dimensions with debounce (prevents SIGWINCH and reflow storms during live drag)
     public func notifyDimensionsChangedIfNeeded(immediate: Bool = false) {
         let (cols, rows) = calculateTerminalDimensions()
-        ringBuffer?.setDimensions(columns: cols, rows: rows)
+        let isLive = !immediate && (inLiveResize || enclosingScrollView?.inLiveResize == true || window?.inLiveResize == true)
+        if !isLive {
+            applyBufferDimensionsIfNeeded(columns: cols, rows: rows)
+        }
         if lastReportedDimensions?.cols != cols || lastReportedDimensions?.rows != rows {
             if !immediate, pendingDimensions?.cols == cols, pendingDimensions?.rows == rows { return }
             resizeDebounceTask?.cancel()
@@ -1252,11 +1292,12 @@ public final class NativeTerminalView: NSTextView {
             } else {
                 pendingDimensions = (cols, rows)
                 resizeDebounceTask = Task { @MainActor [weak self] in
-                    // 100ms debounce ensures remote PTY only resizes after active dragging pauses
+                    // 100ms debounce ensures reflow & remote PTY resize only run after active dragging pauses
                     try? await Task.sleep(nanoseconds: 100_000_000)
                     guard !Task.isCancelled, let self = self else { return }
                     self.pendingDimensions = nil
                     self.resizeDebounceTask = nil
+                    self.applyBufferDimensionsIfNeeded(columns: cols, rows: rows)
                     self.lastReportedDimensions = (cols, rows)
                     self.onResize?(cols, rows)
                 }
@@ -2775,10 +2816,41 @@ public final class NativeTerminalView: NSTextView {
         }
     }
 
-    // Paste support (Cmd+V and Right-Click direct paste, with Bracketed Paste Mode support)
+    // Paste support (Cmd+V and Right-Click direct paste, with Bracketed Paste Mode & safety guardrails)
     @discardableResult
     public func pasteFromClipboard() -> Bool {
         guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else { return false }
+        let analysis = PasteSafetyHelper.analyze(text)
+        var resolvedText = text
+        if analysis.shouldConfirm(
+            multilineGuardEnabled: multilinePasteGuardEnabled,
+            prodGuardEnabled: prodPasteGuardEnabled,
+            isProductionEnvironment: isProductionEnvironment
+        ) {
+            let action: PasteSafetyAction
+            if let handler = pasteConfirmationHandler {
+                action = handler(analysis)
+            } else if let win = self.window, win.isVisible {
+                action = presentPasteSafetyAlert(for: analysis)
+            } else {
+                action = .pasteAsIs
+            }
+            switch action {
+            case .stripTrailingNewlines:
+                resolvedText = PasteSafetyHelper.strippingTrailingNewlines(text)
+            case .flattenToSingleLine:
+                resolvedText = PasteSafetyHelper.flatteningToSingleLine(text)
+            case .pasteAsIs:
+                resolvedText = text
+            case .cancel:
+                return false
+            }
+            guard !resolvedText.isEmpty else { return false }
+        }
+        return sendPastePayload(resolvedText)
+    }
+
+    private func sendPastePayload(_ text: String) -> Bool {
         let isAltScreen = ringBuffer?.isInAlternateScreen == true
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         let toSend: String
@@ -2796,27 +2868,99 @@ public final class NativeTerminalView: NSTextView {
         onInput?(data)
         return true
     }
+
+    private func presentPasteSafetyAlert(for analysis: PasteSafetyAnalysis) -> PasteSafetyAction {
+        let alert = NSAlert()
+        let isDangerProd = isProductionEnvironment && analysis.hasDangerousCommand
+        alert.alertStyle = (isDangerProd || isProductionEnvironment) ? .critical : .warning
+        if isDangerProd {
+            alert.messageText = "生产环境高危粘贴警告"
+        } else if isProductionEnvironment {
+            alert.messageText = "生产环境粘贴确认"
+        } else {
+            alert.messageText = "多行粘贴确认"
+        }
+
+        var details: [String] = []
+        if analysis.isMultiline {
+            details.append("检测到 \(analysis.lineCount) 行内容")
+        } else if analysis.hasTrailingNewline {
+            details.append("检测到末尾换行符（粘贴后可能立即回车执行）")
+        }
+        if analysis.hasDangerousCommand {
+            let labels = analysis.matchedDangerPatterns.map(\.label).joined(separator: ", ")
+            details.append("命中高危命令模式：\(labels)")
+        }
+        let previewLimit = 220
+        let trimmedPreview = analysis.originalText.trimmingCharacters(in: .newlines)
+        let preview = trimmedPreview.count > previewLimit
+            ? String(trimmedPreview.prefix(previewLimit)) + "..."
+            : trimmedPreview
+        details.append("\n\(preview)")
+        alert.informativeText = details.joined(separator: "\n")
+
+        alert.addButton(withTitle: "去除末尾回车后粘贴")
+        alert.addButton(withTitle: "合并单行粘贴")
+        alert.addButton(withTitle: "原样粘贴")
+        let cancelBtn = alert.addButton(withTitle: "取消")
+        cancelBtn.keyEquivalent = "\u{1B}"
+
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            return .stripTrailingNewlines
+        case .alertSecondButtonReturn:
+            return .flattenToSingleLine
+        case .alertThirdButtonReturn:
+            return .pasteAsIs
+        default:
+            return .cancel
+        }
+    }
     
     override public func paste(_ sender: Any?) {
         pasteFromClipboard()
     }
     
     // MARK: - Copy on Select & Right-Click Context Menu
+
+    /// Extracts selection text from `textStorage`, stripping soft-wrap pseudo-newlines while preserving hard newlines.
+    public func extractLosslessSelectionText(in range: NSRange) -> String? {
+        guard range.location != NSNotFound,
+              range.length > 0,
+              let storage = self.textStorage,
+              NSMaxRange(range) <= storage.length else {
+            return nil
+        }
+        if let buffer = ringBuffer,
+           !buffer.isInAlternateScreen,
+           renderedCommittedLineLengths.count > renderedLineHead {
+            let slice = renderedCommittedLineLengths[renderedLineHead..<renderedCommittedLineLengths.count]
+            let committedUTF16 = slice.reduce(0, +)
+            if committedUTF16 <= storage.length {
+                let oldestLine = Int(lastCommittedIndex) - slice.count
+                let extracted = buffer.extractLosslessSelection(
+                    fromRenderedText: storage.string as NSString,
+                    selectedRange: range,
+                    renderedCommittedLineLengths: slice,
+                    oldestRenderedLifetimeIndex: oldestLine
+                )
+                return extracted.isEmpty ? nil : extracted
+            }
+        }
+        let raw = (storage.string as NSString).substring(with: range)
+        return raw.isEmpty ? nil : raw
+    }
     
     @discardableResult
     public func copySelectionToPasteboardIfAny() -> Bool {
-        let range = self.selectedRange()
-        guard range.length > 0, let storage = self.textStorage else { return false }
-        if range.location + range.length <= storage.length {
-            let selectedText = (storage.string as NSString).substring(with: range)
-            if !selectedText.isEmpty {
-                let pb = NSPasteboard.general
-                pb.clearContents()
-                pb.setString(selectedText, forType: .string)
-                return true
-            }
+        guard let selectedText = extractLosslessSelectionText(in: self.selectedRange()),
+              !selectedText.isEmpty else {
+            return false
         }
-        return false
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(selectedText, forType: .string)
+        return true
     }
     
     @objc override public func copy(_ sender: Any?) {

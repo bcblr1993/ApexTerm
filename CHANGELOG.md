@@ -2,6 +2,28 @@
 
 本项目的版本记录严格遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 与 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/) 规范。
 
+## [v1.31.2] - 2026-12-01 (Build 2026120102)
+
+### 🐞 问题修复 (Bug Fixes)
+- **修复应用内在线更新代码签名校验失败 (`UpdateManager`, `V30CoreSecurityTests`, `verify_online_update.py`)**：
+  - 修复 `UpdateManager.verifyCodeSignature(at:)` 调用 `codesign -R` 时规则字符串缺少前导 `=` 导致 `codesign` 将内联 requirement 表达式误判为文件路径并报错 `No such file or directory / invalid requirement specification` 的问题；
+  - 抽取 `UpdateManager.codeSignatureRequirement`（`=identifier "com.apexterm.app" and anchor apple generic and certificate leaf[subject.OU] = "5984KQD4D7"`）作为唯一规则定义；
+  - 在 `V30CoreSecurityTests` 补齐 `/usr/bin/csreq -r` 规则编译校验以及未签名/ad-hoc 签名 Mach-O 包的错误内容断言（明确拒绝规则语法与路径错误），并在发布门禁脚本 `scripts/verify_online_update.py` 及 `test_verify_online_update.py` 中增加解压包的 `codesign -R` 端到端校验；
+  - **升级提示**：已安装 `v1.28.0` ~ `v1.31.1` 的客户端本地仍包含旧版校验逻辑，本次请先通过更新失败弹窗中的「前往 GitHub 下载」手动覆盖安装 `v1.31.2` DMG，升级完成后应用内自动更新即可恢复正常。
+
+### 🧪 质量门禁与性能对比 (Verification & Benchmarks)
+- **全量自动化测试与 Tart VM 真机链路验证 (`./scripts/test_vm_acceptance.sh`)**：
+  - 全量执行 **818 项** XCTest（`ApexSSHTests` 708 项含 6 项条件跳过、`ApexCoreTests` 110 项；**0 失败**），含 **Tart VM (`macos27`) 真实 SSH/SFTP/监控集成测试 10/10 全部通过**，以及 `V30CoreSecurityTests` 7/7、RG-08~RG-13 全部绿色通过；Python 门禁脚本测试 (`scripts/tests`) **80/80 全部通过**；Swift 6 零警告。
+- **8 大 Release 性能基准测试 (`FullPerformanceBenchmarkTests`, 8/8 通过)**：
+  - `[Benchmark 1]` RingBuffer 写入吞吐：`1,883,096 lines/s`（`190.36 MB/s`）
+  - `[Benchmark 2]` ANSI / TrueColor 颜色解析：`448,400 spans/s`
+  - `[Benchmark 3]` 内存水位与驻留集（RSS）：Release 峰值 `100.67 MB`（符合 `≤ 250 MB` 门禁）
+  - `[Benchmark 4]` 16 线程并发写入吞吐：`1,775,414 writes/s`
+  - `[Benchmark 5]` 64 核 Linux 指标解析：`14,686 parses/s`
+  - `[Benchmark 6]` OpenSSH 500 主机批量解析：`158,156 hosts/s`
+  - `[Benchmark 7]` SFTP 100 任务并发调度：`1,049 tasks/s`
+  - `[Benchmark 8]` 终端按键直通延迟：`7.50 μs`
+
 ## [v1.31.1] - 2026-12-01 (Build 2026120101)
 
 ### 🐞 问题修复 (Bug Fixes)

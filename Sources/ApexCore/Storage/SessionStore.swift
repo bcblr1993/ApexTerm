@@ -1,5 +1,55 @@
 import Foundation
 
+/// Parsed target from Quick Connect input (`user@host[:port]` or `ssh [-p port] [-i key] user@host`).
+public struct QuickConnectTarget: Equatable, Sendable {
+    public let username: String
+    public let host: String
+    public let port: Int
+    public let identityPath: String?
+    public let forwardAgent: Bool
+    public let compression: Bool
+
+    public init(
+        username: String,
+        host: String,
+        port: Int = 22,
+        identityPath: String? = nil,
+        forwardAgent: Bool = false,
+        compression: Bool = false
+    ) {
+        self.username = username
+        self.host = host
+        self.port = port
+        self.identityPath = identityPath
+        self.forwardAgent = forwardAgent
+        self.compression = compression
+    }
+
+    public func toSession(name: String? = nil) -> Session {
+        let resolvedName: String
+        if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            resolvedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            resolvedName = port == 22 ? "\(username)@\(host)" : "\(username)@\(host):\(port)"
+        }
+        let authMethod: SSHAuthMethod
+        if let identityPath, !identityPath.isEmpty {
+            authMethod = .privateKey(keychainRef: identityPath, passphraseRef: nil)
+        } else {
+            authMethod = .agent
+        }
+        return Session(
+            name: resolvedName,
+            host: host,
+            port: port,
+            username: username,
+            authMethod: authMethod,
+            forwardAgent: forwardAgent,
+            compression: compression
+        )
+    }
+}
+
 /// Persistent store for sessions, folders, and snippets
 @MainActor
 public final class SessionStore: ObservableObject {
@@ -277,6 +327,299 @@ public final class SessionStore: ObservableObject {
     public func replaceAllTriggers(_ newTriggers: [Trigger]) {
         self.triggers = newTriggers
         saveAll()
+    }
+
+    // MARK: - Trigger Management
+
+    public func addTrigger(_ trigger: Trigger) {
+        if let index = triggers.firstIndex(where: { $0.id == trigger.id }) {
+            triggers[index] = trigger
+        } else {
+            triggers.append(trigger)
+        }
+        saveAll()
+    }
+
+    public func updateTrigger(_ trigger: Trigger) {
+        if let index = triggers.firstIndex(where: { $0.id == trigger.id }) {
+            triggers[index] = trigger
+            saveAll()
+        }
+    }
+
+    public func deleteTrigger(id: UUID) {
+        triggers.removeAll(where: { $0.id == id })
+        saveAll()
+    }
+
+    public func toggleTrigger(id: UUID) {
+        guard let index = triggers.firstIndex(where: { $0.id == id }) else { return }
+        triggers[index].isEnabled.toggle()
+        saveAll()
+    }
+
+    @discardableResult
+    public func importPresetTriggers(_ presets: [Trigger]) -> Int {
+        var added = 0
+        for preset in presets {
+            let duplicate = triggers.contains {
+                $0.id == preset.id || (
+                    $0.name.caseInsensitiveCompare(preset.name) == .orderedSame &&
+                    $0.regexPattern == preset.regexPattern
+                )
+            }
+            if !duplicate {
+                triggers.append(preset)
+                added += 1
+            }
+        }
+        if added > 0 {
+            saveAll()
+        }
+        return added
+    }
+
+    // MARK: - Session Pin & Connection State
+
+    public func togglePin(sessionID: UUID) {
+        guard let index = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
+        sessions[index].isPinned.toggle()
+        sessions[index].updatedAt = Date()
+        saveAll()
+    }
+
+    public func markConnected(sessionID: UUID, at date: Date = Date()) {
+        guard let index = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
+        sessions[index].lastConnectedAt = date
+        saveAll()
+    }
+
+    // MARK: - Quick Connect Parser
+
+    /// Safely parses `user@host[:port]` or `ssh [-p port] [-i key] [-l user] [-A] [-C] user@host`
+    /// while strictly rejecting shell metacharacters, control characters, and `-o`/`ProxyCommand`/unknown option injection.
+    public nonisolated static func parseQuickConnect(_ rawInput: String) -> QuickConnectTarget? {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 1024 else { return nil }
+        guard !containsUnsafeShellOrControlCharacters(trimmed) else { return nil }
+
+        guard var tokens = tokenizeQuickConnect(trimmed), !tokens.isEmpty else { return nil }
+        let hasSSHPrefix = tokens[0].lowercased() == "ssh"
+        if hasSSHPrefix {
+            tokens.removeFirst()
+        }
+        guard !tokens.isEmpty else { return nil }
+
+        var port: Int?
+        var identityPath: String?
+        var explicitUser: String?
+        var forwardAgent = false
+        var compression = false
+        var positional: [String] = []
+
+        var idx = 0
+        while idx < tokens.count {
+            let token = tokens[idx]
+            if token.hasPrefix("-") {
+                guard hasSSHPrefix else { return nil }
+                if token == "-p" {
+                    idx += 1
+                    guard idx < tokens.count, let parsedPort = parseValidPort(tokens[idx]) else { return nil }
+                    port = parsedPort
+                } else if token.hasPrefix("-p"), token.count > 2 {
+                    guard let parsedPort = parseValidPort(String(token.dropFirst(2))) else { return nil }
+                    port = parsedPort
+                } else if token == "-i" {
+                    idx += 1
+                    guard idx < tokens.count, let validKey = sanitizeIdentityPath(tokens[idx]) else { return nil }
+                    identityPath = validKey
+                } else if token.hasPrefix("-i"), token.count > 2 {
+                    guard let validKey = sanitizeIdentityPath(String(token.dropFirst(2))) else { return nil }
+                    identityPath = validKey
+                } else if token == "-l" {
+                    idx += 1
+                    guard idx < tokens.count, isValidUsername(tokens[idx]) else { return nil }
+                    explicitUser = tokens[idx]
+                } else if token == "-A" {
+                    forwardAgent = true
+                } else if token == "-C" {
+                    compression = true
+                } else if token == "-4" || token == "-6" {
+                    // Safe IPv4/IPv6 family hint
+                } else {
+                    // Reject -o, -F, ProxyCommand, LocalCommand, RemoteCommand, forwarding flags, or any unknown option
+                    return nil
+                }
+            } else {
+                positional.append(token)
+            }
+            idx += 1
+        }
+
+        // Only a single destination argument is allowed; trailing remote commands are rejected.
+        guard positional.count == 1 else { return nil }
+        let destination = positional[0]
+        guard let parsedDest = parseDestination(destination, explicitUser: explicitUser, explicitPort: port) else {
+            return nil
+        }
+
+        return QuickConnectTarget(
+            username: parsedDest.username,
+            host: parsedDest.host,
+            port: parsedDest.port,
+            identityPath: identityPath,
+            forwardAgent: forwardAgent,
+            compression: compression
+        )
+    }
+
+    private nonisolated static func containsUnsafeShellOrControlCharacters(_ value: String) -> Bool {
+        let forbiddenChars = CharacterSet(charactersIn: ";|&`$<>()!\\*?\n\r\0")
+        if value.rangeOfCharacter(from: forbiddenChars) != nil {
+            return true
+        }
+        for scalar in value.unicodeScalars {
+            if scalar.value < 0x20 || scalar.value == 0x7F {
+                return true
+            }
+        }
+        return false
+    }
+
+    private nonisolated static func tokenizeQuickConnect(_ input: String) -> [String]? {
+        var tokens: [String] = []
+        var current = ""
+        var activeQuote: Character?
+        var hasStartedToken = false
+
+        for ch in input {
+            if let q = activeQuote {
+                if ch == q {
+                    activeQuote = nil
+                } else {
+                    current.append(ch)
+                }
+            } else if ch == "\"" || ch == "'" {
+                activeQuote = ch
+                hasStartedToken = true
+            } else if ch.isWhitespace {
+                if hasStartedToken {
+                    tokens.append(current)
+                    current = ""
+                    hasStartedToken = false
+                }
+            } else {
+                current.append(ch)
+                hasStartedToken = true
+            }
+        }
+        guard activeQuote == nil else { return nil }
+        if hasStartedToken {
+            tokens.append(current)
+        }
+        return tokens
+    }
+
+    private nonisolated static func parseValidPort(_ raw: String) -> Int? {
+        guard !raw.isEmpty, raw.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let value = Int(raw), (1...65535).contains(value) else {
+            return nil
+        }
+        return value
+    }
+
+    private nonisolated static func sanitizeIdentityPath(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("-"),
+              !containsUnsafeShellOrControlCharacters(trimmed) else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private nonisolated static func isValidUsername(_ user: String) -> Bool {
+        guard !user.isEmpty, user.count <= 128, !user.hasPrefix("-"),
+              !user.contains("@"), !user.contains(":"), !user.contains("/"), !user.contains("\\") else {
+            return false
+        }
+        return user.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 0x30 && v <= 0x39)
+                || (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || v == 0x2E || v == 0x5F || v == 0x2D
+        }
+    }
+
+    private nonisolated static func isValidHost(_ host: String) -> Bool {
+        guard !host.isEmpty, host.count <= 253, !host.hasPrefix("-"),
+              !host.contains("@"), !host.contains("/"), !host.contains("\\") else {
+            return false
+        }
+        return host.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 0x30 && v <= 0x39)
+                || (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || v == 0x2E || v == 0x2D || v == 0x5F || v == 0x3A
+        }
+    }
+
+    private nonisolated static func parseDestination(
+        _ destination: String,
+        explicitUser: String?,
+        explicitPort: Int?
+    ) -> (username: String, host: String, port: Int)? {
+        let user: String
+        let hostAndPort: String
+
+        if let atIdx = destination.firstIndex(of: "@") {
+            let parsedUser = String(destination[..<atIdx])
+            let remainder = String(destination[destination.index(after: atIdx)...])
+            guard remainder.firstIndex(of: "@") == nil, isValidUsername(parsedUser) else { return nil }
+            user = explicitUser ?? parsedUser
+            hostAndPort = remainder
+        } else if let explicitUser {
+            user = explicitUser
+            hostAndPort = destination
+        } else {
+            return nil
+        }
+
+        guard !hostAndPort.isEmpty else { return nil }
+
+        let parsedHost: String
+        let parsedPort: Int
+
+        if hostAndPort.hasPrefix("[") {
+            guard let closeBracket = hostAndPort.firstIndex(of: "]") else { return nil }
+            parsedHost = String(hostAndPort[hostAndPort.index(after: hostAndPort.startIndex)..<closeBracket])
+            let suffix = String(hostAndPort[hostAndPort.index(after: closeBracket)...])
+            if suffix.isEmpty {
+                parsedPort = explicitPort ?? 22
+            } else if suffix.hasPrefix(":") {
+                guard let portVal = parseValidPort(String(suffix.dropFirst())) else { return nil }
+                parsedPort = explicitPort ?? portVal
+            } else {
+                return nil
+            }
+        } else if let colonIdx = hostAndPort.lastIndex(of: ":"),
+                  hostAndPort.firstIndex(of: ":") == colonIdx {
+            parsedHost = String(hostAndPort[..<colonIdx])
+            let portStr = String(hostAndPort[hostAndPort.index(after: colonIdx)...])
+            guard let portVal = parseValidPort(portStr) else { return nil }
+            parsedPort = explicitPort ?? portVal
+        } else if hostAndPort.contains(":") {
+            // Unbracketed IPv6 without port ambiguity check: require valid host characters
+            parsedHost = hostAndPort
+            parsedPort = explicitPort ?? 22
+        } else {
+            parsedHost = hostAndPort
+            parsedPort = explicitPort ?? 22
+        }
+
+        guard isValidHost(parsedHost) else { return nil }
+        return (user, parsedHost, parsedPort)
     }
     
     private func seedDefaultTriggers() {

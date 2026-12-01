@@ -454,7 +454,10 @@ private struct AppearanceSettingsTab: View {
 // MARK: - Tab 3: Behavior
 private struct BehaviorSettingsTab: View {
     @ObservedObject var settings: AppSettings
+    @ObservedObject private var sessionStore = SessionStore.shared
     @State private var isShowingAuditLogViewer = false
+    @State private var isShowingTriggerManager = false
+    @State private var isConfirmingTriggerAutoResponse = false
     
     var body: some View {
         Form {
@@ -498,6 +501,27 @@ private struct BehaviorSettingsTab: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Toggle("中文输入法自动转换全角标点", isOn: $settings.autoConvertCJKPunctuation)
                     Text("开启后，在终端中输入中文全角标点（如 ：；，。）将自动转换为半角 ASCII 标点，便于命令行与 Vim 操作。")
+                        .font(.caption)
+                        .foregroundColor(ApexStyle.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(L10n.autoShellIntegrationLabel, isOn: $settings.autoShellIntegrationEnabled)
+                    Text(L10n.autoShellIntegrationDesc)
+                        .font(.caption)
+                        .foregroundColor(ApexStyle.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(L10n.multilinePasteGuardLabel, isOn: $settings.multilinePasteGuardEnabled)
+                    Text(L10n.multilinePasteGuardDesc)
+                        .font(.caption)
+                        .foregroundColor(ApexStyle.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(L10n.prodPasteGuardLabel, isOn: $settings.prodPasteGuardEnabled)
+                    Text(L10n.prodPasteGuardDesc)
                         .font(.caption)
                         .foregroundColor(ApexStyle.secondary)
                 }
@@ -545,13 +569,38 @@ private struct BehaviorSettingsTab: View {
 
             Section {
                 VStack(alignment: .leading, spacing: 4) {
-                    Toggle("允许触发器自动发送响应内容 (SendResponse)", isOn: $settings.triggerAutoResponseEnabled)
-                    Text("默认关闭以防止输出回显循环或误响应。开启后，仅当触发器规则启用了「发送响应」且超过冷却时间时自动向当前终端发送文本。")
+                    Toggle(L10n.triggerAutoResponseLabel, isOn: Binding(
+                        get: { settings.triggerAutoResponseEnabled },
+                        set: { newValue in
+                            if newValue {
+                                isConfirmingTriggerAutoResponse = true
+                            } else {
+                                settings.triggerAutoResponseEnabled = false
+                            }
+                        }
+                    ))
+                    Text(L10n.triggerAutoResponseDesc)
                         .font(.caption)
                         .foregroundColor(ApexStyle.secondary)
                 }
+
+                HStack {
+                    let enabledCount = sessionStore.triggers.filter(\.isEnabled).count
+                    Text(L10n.triggerRulesSummary(enabled: enabledCount, total: sessionStore.triggers.count))
+                        .font(.caption)
+                        .foregroundColor(ApexStyle.secondary)
+                    Spacer()
+                    ApexActionButton(
+                        L10n.manageTriggersButton,
+                        icon: "wand.and.stars",
+                        tint: ApexStyle.accent,
+                        size: .small
+                    ) {
+                        isShowingTriggerManager = true
+                    }
+                }
             } header: {
-                Text("终端触发器自动化")
+                Text(L10n.triggerAutomationHeader)
             }
             
             Section {
@@ -621,6 +670,18 @@ private struct BehaviorSettingsTab: View {
         .sheet(isPresented: $isShowingAuditLogViewer) {
             AuditLogViewerSheet(logDirectoryPath: settings.sessionLogDirectory)
                 .apexTheme()
+        }
+        .sheet(isPresented: $isShowingTriggerManager) {
+            TriggerManagerSheet(store: sessionStore, settings: settings)
+                .apexTheme()
+        }
+        .alert(L10n.triggerAutoResponseConfirmTitle, isPresented: $isConfirmingTriggerAutoResponse) {
+            Button(L10n.cancel, role: .cancel) {}
+            Button(L10n.triggerAutoResponseConfirmAction, role: .destructive) {
+                settings.triggerAutoResponseEnabled = true
+            }
+        } message: {
+            Text(L10n.triggerAutoResponseConfirmMessage)
         }
     }
 }

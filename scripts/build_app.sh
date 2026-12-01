@@ -148,6 +148,29 @@ cat << EOF > "${CONTENTS_DIR}/Info.plist"
             </dict>
         </dict>
     </array>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>CFBundleURLName</key>
+            <string>com.apexterm.url.ssh</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>ssh</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>CFBundleURLName</key>
+            <string>com.apexterm.url.aetherterm</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>aetherterm</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>
 EOF

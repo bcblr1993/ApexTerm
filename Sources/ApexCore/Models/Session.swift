@@ -109,6 +109,7 @@ public struct Session: Identifiable, Codable, Sendable, Equatable, Hashable {
     public var tags: [String]
     public var colorHex: String?
     public var environmentTier: EnvironmentTier?
+    public var isPinned: Bool
     
     // Jump Server / ProxyJump & Advanced SSH Options
     public var jumpServerId: UUID?
@@ -136,6 +137,8 @@ public struct Session: Identifiable, Codable, Sendable, Equatable, Hashable {
     public var initialWorkingDirectory: String?
     public var startupCommand: String?
     public var environmentVariables: [String: String]
+    public var shellIntegrationEnabled: Bool?
+    public var tmuxSessionName: String?
     
     // Timestamps
     public var createdAt: Date
@@ -149,10 +152,11 @@ public struct Session: Identifiable, Codable, Sendable, Equatable, Hashable {
     
     public enum CodingKeys: String, CodingKey {
         case id, name, host, port, username, authMethod, sessionType
-        case folder, tags, colorHex, environmentTier, jumpServerId, jumpServerChain
+        case folder, tags, colorHex, environmentTier, isPinned, jumpServerId, jumpServerChain
         case forwardAgent, compression, proxyCommand
         case agentlessMonitorEnabled, sftpAutoSyncEnabled, keepAliveIntervalSeconds, terminalType
         case initialWorkingDirectory, startupCommand, environmentVariables
+        case shellIntegrationEnabled, tmuxSessionName
         case createdAt, lastConnectedAt, updatedAt
     }
     
@@ -168,6 +172,7 @@ public struct Session: Identifiable, Codable, Sendable, Equatable, Hashable {
         tags: [String] = [],
         colorHex: String? = nil,
         environmentTier: EnvironmentTier? = nil,
+        isPinned: Bool = false,
         jumpServerId: UUID? = nil,
         jumpServerChain: [UUID] = [],
         forwardAgent: Bool = false,
@@ -180,6 +185,8 @@ public struct Session: Identifiable, Codable, Sendable, Equatable, Hashable {
         initialWorkingDirectory: String? = nil,
         startupCommand: String? = nil,
         environmentVariables: [String: String] = [:],
+        shellIntegrationEnabled: Bool? = nil,
+        tmuxSessionName: String? = nil,
         createdAt: Date = Date(),
         lastConnectedAt: Date? = nil,
         updatedAt: Date? = nil
@@ -195,6 +202,7 @@ public struct Session: Identifiable, Codable, Sendable, Equatable, Hashable {
         self.tags = tags
         self.colorHex = colorHex
         self.environmentTier = environmentTier
+        self.isPinned = isPinned
         let normalizedChain: [UUID]
         if !jumpServerChain.isEmpty {
             var seen: Set<UUID> = []
@@ -217,6 +225,9 @@ public struct Session: Identifiable, Codable, Sendable, Equatable, Hashable {
         self.initialWorkingDirectory = initialWorkingDirectory
         self.startupCommand = startupCommand
         self.environmentVariables = environmentVariables
+        self.shellIntegrationEnabled = shellIntegrationEnabled
+        let cleanTmux = tmuxSessionName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.tmuxSessionName = (cleanTmux?.isEmpty == true) ? nil : cleanTmux
         self.createdAt = createdAt
         self.lastConnectedAt = lastConnectedAt
         self.updatedAt = updatedAt
@@ -237,6 +248,7 @@ public struct Session: Identifiable, Codable, Sendable, Equatable, Hashable {
         self.colorHex = try container.decodeIfPresent(String.self, forKey: .colorHex)
         let rawTier = try? container.decodeIfPresent(String.self, forKey: .environmentTier)
         self.environmentTier = rawTier.flatMap { EnvironmentTier(rawValue: $0) }
+        self.isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
         let decodedLegacyJump = try container.decodeIfPresent(UUID.self, forKey: .jumpServerId)
         let decodedChain = try container.decodeIfPresent([UUID].self, forKey: .jumpServerChain) ?? []
         if !decodedChain.isEmpty {
@@ -264,6 +276,9 @@ public struct Session: Identifiable, Codable, Sendable, Equatable, Hashable {
         self.initialWorkingDirectory = try container.decodeIfPresent(String.self, forKey: .initialWorkingDirectory)
         self.startupCommand = try container.decodeIfPresent(String.self, forKey: .startupCommand)
         self.environmentVariables = try container.decodeIfPresent([String: String].self, forKey: .environmentVariables) ?? [:]
+        self.shellIntegrationEnabled = try container.decodeIfPresent(Bool.self, forKey: .shellIntegrationEnabled)
+        let rawTmux = try container.decodeIfPresent(String.self, forKey: .tmuxSessionName)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.tmuxSessionName = (rawTmux?.isEmpty == true) ? nil : rawTmux
         self.createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         self.lastConnectedAt = try container.decodeIfPresent(Date.self, forKey: .lastConnectedAt)
         self.updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt)
@@ -282,6 +297,9 @@ public struct Session: Identifiable, Codable, Sendable, Equatable, Hashable {
         try container.encode(tags, forKey: .tags)
         try container.encodeIfPresent(colorHex, forKey: .colorHex)
         try container.encodeIfPresent(environmentTier, forKey: .environmentTier)
+        if isPinned {
+            try container.encode(isPinned, forKey: .isPinned)
+        }
         try container.encodeIfPresent(jumpServerId ?? jumpServerChain.first, forKey: .jumpServerId)
         if !jumpServerChain.isEmpty {
             try container.encode(jumpServerChain, forKey: .jumpServerChain)
@@ -302,6 +320,8 @@ public struct Session: Identifiable, Codable, Sendable, Equatable, Hashable {
         if !environmentVariables.isEmpty {
             try container.encode(environmentVariables, forKey: .environmentVariables)
         }
+        try container.encodeIfPresent(shellIntegrationEnabled, forKey: .shellIntegrationEnabled)
+        try container.encodeIfPresent(tmuxSessionName, forKey: .tmuxSessionName)
         try container.encode(createdAt, forKey: .createdAt)
         try container.encodeIfPresent(lastConnectedAt, forKey: .lastConnectedAt)
         try container.encodeIfPresent(updatedAt, forKey: .updatedAt)

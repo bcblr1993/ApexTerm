@@ -33,11 +33,11 @@ public struct AppLockOverlayView: View {
                     }
 
                     VStack(spacing: ApexStyle.s1) {
-                        Text("AetherTerm 已锁定")
+                        Text(L10n.appLockTitle)
                             .font(.system(size: 20, weight: .bold))
                             .foregroundStyle(ApexStyle.primary)
 
-                        Text("终端会话、SFTP 视图与凭据内容已隐藏，请验证身份继续")
+                        Text(L10n.appLockSubtitle)
                             .font(.system(size: 12.5))
                             .foregroundStyle(ApexStyle.secondary)
                             .multilineTextAlignment(.center)
@@ -65,7 +65,7 @@ public struct AppLockOverlayView: View {
                     }
 
                     ApexActionButton(
-                        lockManager.isAuthenticating ? "正在验证身份..." : "使用 Touch ID / 系统密码解锁",
+                        lockManager.isAuthenticating ? L10n.appLockAuthenticating : L10n.appLockUnlockButton,
                         icon: "touchid",
                         tint: ApexStyle.accent,
                         size: .regular,
@@ -83,7 +83,7 @@ public struct AppLockOverlayView: View {
                     HStack(spacing: ApexStyle.sCompact) {
                         Text("⌘⇧L")
                             .apexKeycap()
-                        Text("可随时锁定应用")
+                        Text(L10n.appLockShortcutHint)
                             .font(.caption)
                             .foregroundStyle(ApexStyle.secondary)
                     }
@@ -96,7 +96,7 @@ public struct AppLockOverlayView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
             .accessibilityElement(children: .contain)
-            .accessibilityLabel("AetherTerm 应用锁定界面")
+            .accessibilityLabel(L10n.appLockAccessibilityLabel)
         }
     }
 }

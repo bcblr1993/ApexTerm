@@ -87,11 +87,30 @@ public struct iCloudSyncPayload: Codable, Equatable, Sendable {
     public var triggers: [Trigger]
     public var bookmarks: [SFTPBookmark]
     public var tunnels: [SSHTunnel]
+    public var batchCommandTemplates: [BatchCommandTemplate]
 
     // v2 Tombstone & Per-Item Timestamp Metadata (Optional for v1 JSON compatibility)
     public var deletedTombstones: [UUID: Date]?
     public var itemUpdatedAt: [UUID: Date]?
     public var deletedBookmarkPaths: [String: Date]?
+
+    private enum CodingKeys: String, CodingKey {
+        case version
+        case lastModified
+        case updatedAt
+        case deviceId
+        case deviceName
+        case appVersion
+        case sessions
+        case snippets
+        case triggers
+        case bookmarks
+        case tunnels
+        case batchCommandTemplates
+        case deletedTombstones
+        case itemUpdatedAt
+        case deletedBookmarkPaths
+    }
     
     public init(
         version: Int = 2,
@@ -105,6 +124,7 @@ public struct iCloudSyncPayload: Codable, Equatable, Sendable {
         triggers: [Trigger] = [],
         bookmarks: [SFTPBookmark] = [],
         tunnels: [SSHTunnel] = [],
+        batchCommandTemplates: [BatchCommandTemplate] = [],
         deletedTombstones: [UUID: Date]? = nil,
         itemUpdatedAt: [UUID: Date]? = nil,
         deletedBookmarkPaths: [String: Date]? = nil
@@ -120,9 +140,29 @@ public struct iCloudSyncPayload: Codable, Equatable, Sendable {
         self.triggers = triggers
         self.bookmarks = bookmarks
         self.tunnels = tunnels
+        self.batchCommandTemplates = batchCommandTemplates
         self.deletedTombstones = deletedTombstones
         self.itemUpdatedAt = itemUpdatedAt
         self.deletedBookmarkPaths = deletedBookmarkPaths
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try container.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        self.lastModified = try container.decode(Date.self, forKey: .lastModified)
+        self.updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt)
+        self.deviceId = try container.decode(String.self, forKey: .deviceId)
+        self.deviceName = try container.decode(String.self, forKey: .deviceName)
+        self.appVersion = try container.decode(String.self, forKey: .appVersion)
+        self.sessions = try container.decodeIfPresent([Session].self, forKey: .sessions) ?? []
+        self.snippets = try container.decodeIfPresent([Snippet].self, forKey: .snippets) ?? []
+        self.triggers = try container.decodeIfPresent([Trigger].self, forKey: .triggers) ?? []
+        self.bookmarks = try container.decodeIfPresent([SFTPBookmark].self, forKey: .bookmarks) ?? []
+        self.tunnels = try container.decodeIfPresent([SSHTunnel].self, forKey: .tunnels) ?? []
+        self.batchCommandTemplates = try container.decodeIfPresent([BatchCommandTemplate].self, forKey: .batchCommandTemplates) ?? []
+        self.deletedTombstones = try container.decodeIfPresent([UUID: Date].self, forKey: .deletedTombstones)
+        self.itemUpdatedAt = try container.decodeIfPresent([UUID: Date].self, forKey: .itemUpdatedAt)
+        self.deletedBookmarkPaths = try container.decodeIfPresent([String: Date].self, forKey: .deletedBookmarkPaths)
     }
 }
 
@@ -133,6 +173,7 @@ public enum iCloudSyncDiffDomain: String, CaseIterable, Codable, Sendable, Ident
     case trigger = "触发器"
     case bookmark = "SFTP 书签"
     case tunnel = "SSH 隧道"
+    case batchTemplate = "批量模板"
 
     public var id: String { rawValue }
 
@@ -143,6 +184,7 @@ public enum iCloudSyncDiffDomain: String, CaseIterable, Codable, Sendable, Ident
         case .trigger: return "wand.and.stars"
         case .bookmark: return "bookmark.fill"
         case .tunnel: return "network"
+        case .batchTemplate: return "square.stack.3d.up"
         }
     }
 }

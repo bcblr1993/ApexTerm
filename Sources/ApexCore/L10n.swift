@@ -193,6 +193,64 @@ public enum L10n {
     public static let copyOnSelectDesc = "开启后，使用鼠标在终端中划选任意文字，释放鼠标即可直接复制到系统剪贴板。"
     public static let rightClickPasteLabel = "鼠标右键直接粘贴剪贴板内容"
     public static let rightClickPasteDesc = "开启后，鼠标右键点击终端立即粘贴剪贴板内容；按住 Shift + 右键可调出完整右键菜单。"
+    public static let autoShellIntegrationLabel = "自动注入 Shell 集成 (OSC 133 / 工作目录同步)"
+    public static let autoShellIntegrationDesc = "开启后，为兼容的本地与远端 bash / zsh / fish 会话自动注入轻量提示符标记，解锁命令时间线、退出码追踪与目录联动。"
+    public static let multilinePasteGuardLabel = "多行粘贴安全预览确认"
+    public static let multilinePasteGuardDesc = "粘贴包含换行符的多行文本前弹出预览编辑条，防止换行符意外触发执行。"
+    public static let prodPasteGuardLabel = "生产环境高危粘贴拦截 ([PROD])"
+    public static let prodPasteGuardDesc = "向标记为 [PROD] 的生产环境终端粘贴高危命令（如 rm -rf / mkfs / reboot / DROP）时强制二次确认。"
+    public static let triggerAutomationHeader = "终端触发器自动化"
+    public static let triggerAutoResponseLabel = "允许触发器自动发送响应内容 (SendResponse)"
+    public static let triggerAutoResponseDesc = "默认关闭以防止输出回显循环或误响应。开启后，仅当触发器规则启用了「发送响应」且超过冷却时间时自动向当前终端发送文本。"
+    public static let manageTriggersButton = "管理终端触发器..."
+    public static func triggerRulesSummary(enabled: Int, total: Int) -> String {
+        "已启用 \(enabled) / 共 \(total) 条规则（支持正则高亮、桌面通知与运维预设）"
+    }
+
+    // 触发器管理台 (TriggerManagerSheet)
+    public static let triggerManagerTitle = "终端触发器管理台"
+    public static let triggerManagerSubtitle = "配置实时终端输出正则高亮、桌面告警通知与受控自动响应规则"
+    public static let triggerNewButton = "新建触发器"
+    public static let triggerEditTitle = "编辑触发器"
+    public static let triggerCreateTitle = "新建触发器"
+    public static let triggerImportPresetsButton = "导入运维预设"
+    public static let triggerEmptyTitle = "暂无终端触发器规则"
+    public static let triggerEmptySubtitle = "可点击「导入运维预设」快速加载 OOM / 5xx / Panic / 磁盘满等常用告警规则，或手动新建自定义规则。"
+    public static let triggerSandboxTitle = "实时样例日志正则预览沙盒"
+    public static let triggerSandboxPlaceholder = "在此粘贴样例日志，实时验证选中或编辑中触发器的正则匹配效果..."
+    public static func triggerSandboxMatchSummary(_ count: Int) -> String {
+        count > 0 ? "命中 \(count) 处匹配" : "暂未命中"
+    }
+    public static let triggerInvalidRegexHint = "正则表达式语法无效，请检查括号或转义符"
+    public static let triggerAutoResponseConfirmTitle = "确认开启触发器自动发送响应？"
+    public static let triggerAutoResponseConfirmMessage = "开启后，匹配到「自动发送响应」规则的终端输出将自动向远端写入预设文本（例如交互确认）。请确保仅对可信规则开启并配置合理冷却时间，避免输出回显循环。"
+    public static let triggerAutoResponseConfirmAction = "确认开启"
+    public static let triggerScopeAllEnvironments = "全部环境"
+    public static let triggerScopeAllGroups = "全部分组"
+    public static let triggerNameLabel = "规则名称"
+    public static let triggerRegexLabel = "正则表达式"
+    public static let triggerCaseSensitiveLabel = "区分大小写"
+    public static let triggerActionTypeLabel = "触发动作"
+    public static let triggerActionHighlight = "关键词高亮"
+    public static let triggerActionNotify = "桌面告警通知"
+    public static let triggerActionSendResponse = "自动发送响应"
+    public static let triggerHighlightColorLabel = "高亮颜色 (Hex)"
+    public static let triggerNotifyTitleLabel = "通知标题"
+    public static let triggerResponseTextLabel = "发送文本"
+    public static let triggerCooldownLabel = "冷却时间 (秒)"
+    public static let triggerEnvironmentFilterLabel = "限定环境等级"
+    public static let triggerGroupFilterLabel = "限定会话分组"
+    public static let triggerGroupFilterPlaceholder = "留空表示匹配全部分组"
+    public static let triggerDeleteAction = "删除"
+    public static let triggerEditAction = "编辑"
+
+    // 应用锁界面 (AppLockOverlayView)
+    public static let appLockTitle = "AetherTerm 已锁定"
+    public static let appLockSubtitle = "终端会话、SFTP 视图与凭据内容已隐藏，请验证身份继续"
+    public static let appLockAuthenticating = "正在验证身份..."
+    public static let appLockUnlockButton = "使用 Touch ID / 系统密码解锁"
+    public static let appLockShortcutHint = "可随时锁定应用"
+    public static let appLockAccessibilityLabel = "AetherTerm 应用锁定界面"
     
     // 设置 - SFTP
     public static let sftpShowHiddenLabel = "默认显示隐藏文件 (点开头 .dotfile)"
@@ -237,4 +295,11 @@ public enum L10n {
     public static let openGitHubDownload = "前往 GitHub 下载"
     public static let packageSizeLabel = "更新包大小："
     public static let retry = "重试"
+    public static func aboutUpdateAvailableVersion(_ version: String) -> String { "发现新版本 v\(version)" }
+    public static let aboutViewReleaseNotes = "查看更新日志"
+    public static let aboutViewDownload = "查看"
+    public static func aboutUpdateFailed(_ error: String) -> String { "检查更新失败: \(error)" }
+    public static let dismissHint = "关闭提示"
+    public static let closeWindowShortcutLabel = "关闭 (Esc / ⌘W)"
+    public static let aboutDesignedForFooter = "专为 Mac 开发者与运维工程师打造"
 }

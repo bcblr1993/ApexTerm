@@ -94,7 +94,14 @@ public struct AboutView: View {
                 
                 // Action links
                 HStack(spacing: 12) {
-                    Button {
+                    ApexActionButton(
+                        L10n.checkUpdatesNow,
+                        icon: "arrow.triangle.2.circlepath",
+                        tint: ApexStyle.accent,
+                        size: .regular,
+                        isProminent: true,
+                        isLoading: updateManager.isChecking
+                    ) {
                         dismissedErrorText = nil
                         if updateManager.distributionChannel == .appStore {
                             NSWorkspace.shared.open(DistributionChannel.appStoreURL)
@@ -103,40 +110,27 @@ public struct AboutView: View {
                                 await updateManager.checkForUpdates(manual: false, promptSheet: false)
                             }
                         }
-                    } label: {
-                        HStack(spacing: 6) {
-                            if updateManager.isChecking {
-                                ProgressView()
-                                    .controlSize(.small)
-                            } else {
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                            }
-                            Text(L10n.checkUpdatesNow)
-                        }
-                        .frame(minWidth: 110)
                     }
-                    .apexProminentButton()
-                    .controlSize(.regular)
                     .disabled(updateManager.isChecking)
                     
-                    Button {
+                    ApexActionButton(
+                        L10n.openGitHub,
+                        icon: "network",
+                        tint: ApexStyle.secondary,
+                        size: .regular
+                    ) {
                         if let url = URL(string: "https://github.com/bcblr1993/ApexTerm") {
                             NSWorkspace.shared.open(url)
                         }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "network")
-                            Text(L10n.openGitHub)
-                        }
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
                     
-                    Button(L10n.closeWindow) {
+                    ApexActionButton(
+                        L10n.closeWindow,
+                        tint: ApexStyle.secondary,
+                        size: .regular
+                    ) {
                         dismiss()
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
                     .keyboardShortcut(.cancelAction)
                 }
                 
@@ -159,9 +153,14 @@ public struct AboutView: View {
                         HStack(spacing: 8) {
                             Image(systemName: "arrow.down.circle.fill")
                                 .foregroundColor(ApexStyle.accent)
-                            Text("发现新版本 v\(rel.version)")
+                            Text(L10n.aboutUpdateAvailableVersion(rel.version))
                                 .font(.caption.bold())
-                            Button(L10n.updateNow) {
+                            ApexActionButton(
+                                L10n.updateNow,
+                                tint: ApexStyle.accent,
+                                size: .small,
+                                isProminent: true
+                            ) {
                                 dismiss()
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                                     updateManager.isUpdateSheetPresented = true
@@ -170,17 +169,17 @@ public struct AboutView: View {
                                     }
                                 }
                             }
-                            .apexProminentButton()
-                            .controlSize(.small)
                             
-                            Button("查看更新日志") {
+                            ApexActionButton(
+                                L10n.aboutViewReleaseNotes,
+                                tint: ApexStyle.secondary,
+                                size: .small
+                            ) {
                                 dismiss()
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                                     updateManager.isUpdateSheetPresented = true
                                 }
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
                         }
                     case .downloading(let progress, _, _):
                         HStack(spacing: 8) {
@@ -190,14 +189,16 @@ public struct AboutView: View {
                                 .font(.caption)
                                 .monospacedDigit()
                                 .foregroundColor(ApexStyle.secondary)
-                            Button("查看") {
+                            ApexActionButton(
+                                L10n.aboutViewDownload,
+                                tint: ApexStyle.secondary,
+                                size: .small
+                            ) {
                                 dismiss()
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                                     updateManager.isUpdateSheetPresented = true
                                 }
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
                         }
                     case .preparing(let msg):
                         HStack(spacing: 8) {
@@ -213,25 +214,28 @@ public struct AboutView: View {
                                 .foregroundColor(ApexStyle.success)
                             Text("v\(ver) \(L10n.readyToRestartTitle)")
                                 .font(.caption.bold())
-                            Button(L10n.restartAndInstall) {
+                            ApexActionButton(
+                                L10n.restartAndInstall,
+                                tint: ApexStyle.accent,
+                                size: .small,
+                                isProminent: true
+                            ) {
                                 updateManager.relaunchAndInstall()
                             }
-                            .apexProminentButton()
-                            .controlSize(.small)
                         }
                     case .failed(let err):
                         if dismissedErrorText != err {
                             HStack(spacing: 6) {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .foregroundColor(ApexStyle.warning)
-                                Text("检查更新失败: \(err)")
+                                Text(L10n.aboutUpdateFailed(err))
                                     .font(.caption)
                                     .foregroundColor(ApexStyle.secondary)
                                     .lineLimit(1)
                                     .help(err)
                                 ApexIconButton(
                                     icon: "xmark",
-                                    label: "关闭提示",
+                                    label: L10n.dismissHint,
                                     size: 18,
                                     iconSize: 9
                                 ) {
@@ -256,7 +260,7 @@ public struct AboutView: View {
                         .font(.system(size: 11))
                         .foregroundColor(ApexStyle.secondary)
                     
-                    Text("Designed with ❤️ for Mac developers & engineers")
+                    Text(L10n.aboutDesignedForFooter)
                         .font(.system(size: 10))
                         .foregroundColor(ApexStyle.secondary.opacity(0.8))
                 }
@@ -267,7 +271,7 @@ public struct AboutView: View {
             // Top-right Close Button (X)
             ApexIconButton(
                 icon: "xmark",
-                label: "关闭 (Esc / ⌘W)",
+                label: L10n.closeWindowShortcutLabel,
                 size: 24,
                 iconSize: 11
             ) {

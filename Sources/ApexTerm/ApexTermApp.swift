@@ -222,6 +222,7 @@ private final class ApexTermAppDelegate: NSObject, NSApplicationDelegate, UNUser
             hasDeferredShareImportPicker = false
             IncomingShareCoordinator.shared.requestImport(url: nil)
         }
+        IncomingURLRouter.shared.flushPendingIfUnlocked(sessionStore: SessionStore.shared)
     }
 
     nonisolated func userNotificationCenter(
@@ -264,12 +265,18 @@ private final class ApexTermAppDelegate: NSObject, NSApplicationDelegate, UNUser
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        guard let targetURL = urls.first(where: { SessionBundleExporter.isSupportedShareFileURL($0) }) else {
+        if let targetURL = urls.first(where: { SessionBundleExporter.isSupportedShareFileURL($0) }) {
+            enqueueOrDispatchShareImport(url: targetURL)
+            reopenMainWindow?()
+            NSApp.activate(ignoringOtherApps: true)
             return
         }
-        enqueueOrDispatchShareImport(url: targetURL)
-        reopenMainWindow?()
-        NSApp.activate(ignoringOtherApps: true)
+        if let routeURL = urls.first(where: { IncomingURLRouter.isSupportedURL($0) }) {
+            if IncomingURLRouter.shared.handle(url: routeURL, sessionStore: SessionStore.shared) {
+                reopenMainWindow?()
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
     }
 }
 
@@ -397,9 +404,21 @@ struct ApexTermApp: App {
                 }
             }
             .onOpenURL { url in
-                guard SessionBundleExporter.isSupportedShareFileURL(url) else { return }
-                appDelegate.enqueueOrDispatchShareImport(url: url)
-                showMainWindow()
+                if SessionBundleExporter.isSupportedShareFileURL(url) {
+                    appDelegate.enqueueOrDispatchShareImport(url: url)
+                    showMainWindow()
+                } else if IncomingURLRouter.isSupportedURL(url) {
+                    if IncomingURLRouter.shared.handle(url: url, sessionStore: sessionStore) {
+                        showMainWindow()
+                    }
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: IncomingURLRouter.connectSessionNotification)) { notif in
+                guard !lockManager.isLocked else { return }
+                if let session = notif.object as? Session {
+                    connectToSession(session)
+                    showMainWindow()
+                }
             }
             .onAppear {
                 SSHControlMasterPool.isPoolEnabled = settings.controlMasterPoolEnabled

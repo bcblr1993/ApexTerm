@@ -9,6 +9,11 @@ public struct BatchCommandTemplate: Identifiable, Codable, Sendable, Equatable, 
     public var description: String
     public var isBuiltIn: Bool
     public var createdAt: Date
+    public var updatedAt: Date?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, command, category, description, isBuiltIn, createdAt, updatedAt
+    }
 
     public init(
         id: UUID = UUID(),
@@ -17,7 +22,8 @@ public struct BatchCommandTemplate: Identifiable, Codable, Sendable, Equatable, 
         category: String = "自定义",
         description: String = "",
         isBuiltIn: Bool = false,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        updatedAt: Date? = nil
     ) {
         self.id = id
         self.name = name
@@ -26,6 +32,19 @@ public struct BatchCommandTemplate: Identifiable, Codable, Sendable, Equatable, 
         self.description = description
         self.isBuiltIn = isBuiltIn
         self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.name = try container.decode(String.self, forKey: .name)
+        self.command = try container.decode(String.self, forKey: .command)
+        self.category = try container.decodeIfPresent(String.self, forKey: .category) ?? "自定义"
+        self.description = try container.decodeIfPresent(String.self, forKey: .description) ?? ""
+        self.isBuiltIn = try container.decodeIfPresent(Bool.self, forKey: .isBuiltIn) ?? false
+        self.createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        self.updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt)
     }
 
     /// Extracts ordered unique variable names in `{{var_name}}` placeholders, excluding `{{date}}`
@@ -177,6 +196,10 @@ public final class BatchCommandTemplateStore: ObservableObject {
         load()
     }
 
+    public var customTemplates: [BatchCommandTemplate] {
+        templates.filter { !$0.isBuiltIn }
+    }
+
     public func load() {
         var custom: [BatchCommandTemplate] = []
         if let data = defaults.data(forKey: storageKey),
@@ -189,7 +212,9 @@ public final class BatchCommandTemplateStore: ObservableObject {
     public func saveTemplate(_ template: BatchCommandTemplate) {
         var item = template
         item.isBuiltIn = false
+        item.updatedAt = item.updatedAt ?? Date()
         if let idx = templates.firstIndex(where: { $0.id == item.id && !$0.isBuiltIn }) {
+            item.updatedAt = Date()
             templates[idx] = item
         } else {
             templates.append(item)
@@ -207,12 +232,15 @@ public final class BatchCommandTemplateStore: ObservableObject {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanCommand = command.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanCategory = category.trimmingCharacters(in: .whitespacesAndNewlines)
+        let now = Date()
         let tpl = BatchCommandTemplate(
             name: cleanName.isEmpty ? "未命名模板" : cleanName,
             command: cleanCommand,
             category: cleanCategory.isEmpty ? "自定义" : cleanCategory,
             description: description.trimmingCharacters(in: .whitespacesAndNewlines),
-            isBuiltIn: false
+            isBuiltIn: false,
+            createdAt: now,
+            updatedAt: now
         )
         templates.append(tpl)
         persistCustomTemplates()
@@ -221,6 +249,20 @@ public final class BatchCommandTemplateStore: ObservableObject {
 
     public func deleteTemplate(id: UUID) {
         templates.removeAll { $0.id == id && !$0.isBuiltIn }
+        persistCustomTemplates()
+    }
+
+    public func replaceCustomTemplates(_ newCustomTemplates: [BatchCommandTemplate]) {
+        var seen: Set<UUID> = []
+        let filtered = newCustomTemplates
+            .filter { !$0.isBuiltIn }
+            .compactMap { tpl -> BatchCommandTemplate? in
+                guard seen.insert(tpl.id).inserted else { return nil }
+                var copy = tpl
+                copy.isBuiltIn = false
+                return copy
+            }
+        self.templates = BatchCommandTemplate.curatedDefaults + filtered
         persistCustomTemplates()
     }
 

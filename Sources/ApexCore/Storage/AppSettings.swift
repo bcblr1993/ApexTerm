@@ -121,6 +121,9 @@ public final class AppSettings: ObservableObject {
         static let isKeepAliveEnhanced = "settings.ssh.keepAliveEnhanced"
         static let controlMasterPoolEnabled = "settings.ssh.controlMasterPoolEnabled"
         static let triggerAutoResponseEnabled = "settings.terminal.triggerAutoResponseEnabled"
+        static let autoShellIntegrationEnabled = "settings.terminal.autoShellIntegrationEnabled"
+        static let multilinePasteGuardEnabled = "settings.terminal.multilinePasteGuardEnabled"
+        static let prodPasteGuardEnabled = "settings.terminal.prodPasteGuardEnabled"
         static let restoreWorkspaceOnLaunch = "settings.workspace.restoreOnLaunch"
     }
 
@@ -280,6 +283,24 @@ public final class AppSettings: ObservableObject {
             NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
         }
     }
+    @Published public var autoShellIntegrationEnabled: Bool {
+        didSet {
+            defaults.set(autoShellIntegrationEnabled, forKey: Keys.autoShellIntegrationEnabled)
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        }
+    }
+    @Published public var multilinePasteGuardEnabled: Bool {
+        didSet {
+            defaults.set(multilinePasteGuardEnabled, forKey: Keys.multilinePasteGuardEnabled)
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        }
+    }
+    @Published public var prodPasteGuardEnabled: Bool {
+        didSet {
+            defaults.set(prodPasteGuardEnabled, forKey: Keys.prodPasteGuardEnabled)
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        }
+    }
     @Published public var restoreWorkspaceOnLaunch: Bool {
         didSet { defaults.set(restoreWorkspaceOnLaunch, forKey: Keys.restoreWorkspaceOnLaunch) }
     }
@@ -402,6 +423,18 @@ public final class AppSettings: ObservableObject {
         self.triggerAutoResponseEnabled = persistedTriggerAutoResponse
         Self.triggerAutoResponseSyncLock.withLock { $0 = persistedTriggerAutoResponse }
 
+        self.autoShellIntegrationEnabled = defaults.object(forKey: Keys.autoShellIntegrationEnabled) != nil
+            ? defaults.bool(forKey: Keys.autoShellIntegrationEnabled)
+            : true
+
+        self.multilinePasteGuardEnabled = defaults.object(forKey: Keys.multilinePasteGuardEnabled) != nil
+            ? defaults.bool(forKey: Keys.multilinePasteGuardEnabled)
+            : true
+
+        self.prodPasteGuardEnabled = defaults.object(forKey: Keys.prodPasteGuardEnabled) != nil
+            ? defaults.bool(forKey: Keys.prodPasteGuardEnabled)
+            : true
+
         self.restoreWorkspaceOnLaunch = defaults.object(forKey: Keys.restoreWorkspaceOnLaunch) != nil
             ? defaults.bool(forKey: Keys.restoreWorkspaceOnLaunch)
             : false
@@ -440,6 +473,9 @@ public final class AppSettings: ObservableObject {
         isKeepAliveEnhanced = true
         controlMasterPoolEnabled = true
         triggerAutoResponseEnabled = false
+        autoShellIntegrationEnabled = true
+        multilinePasteGuardEnabled = true
+        prodPasteGuardEnabled = true
         restoreWorkspaceOnLaunch = false
 
         defaults.removeObject(forKey: "externalEdit.preferredEditorBundleID")

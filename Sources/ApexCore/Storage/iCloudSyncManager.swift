@@ -28,6 +28,7 @@ public final class iCloudSyncManager: ObservableObject {
     public let sessionStore: SessionStore
     public let bookmarkManager: SFTPBookmarkManager
     public let tunnelManager: SSHTunnelManager
+    public let batchTemplateStore: BatchCommandTemplateStore
     public let deviceId: String
     public let deviceName: String
 
@@ -37,11 +38,28 @@ public final class iCloudSyncManager: ObservableObject {
         var knownSnippetIDs: Set<UUID> = []
         var knownTriggerIDs: Set<UUID> = []
         var knownTunnelIDs: Set<UUID> = []
+        var knownBatchTemplateIDs: Set<UUID> = []
         var knownBookmarkPaths: Set<String> = []
         var itemHashes: [UUID: String] = [:]
         var itemUpdatedAt: [UUID: Date] = [:]
         var deletedTombstones: [UUID: Date] = [:]
         var deletedBookmarkPaths: [String: Date] = [:]
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            knownSessionIDs = try container.decodeIfPresent(Set<UUID>.self, forKey: .knownSessionIDs) ?? []
+            knownSnippetIDs = try container.decodeIfPresent(Set<UUID>.self, forKey: .knownSnippetIDs) ?? []
+            knownTriggerIDs = try container.decodeIfPresent(Set<UUID>.self, forKey: .knownTriggerIDs) ?? []
+            knownTunnelIDs = try container.decodeIfPresent(Set<UUID>.self, forKey: .knownTunnelIDs) ?? []
+            knownBatchTemplateIDs = try container.decodeIfPresent(Set<UUID>.self, forKey: .knownBatchTemplateIDs) ?? []
+            knownBookmarkPaths = try container.decodeIfPresent(Set<String>.self, forKey: .knownBookmarkPaths) ?? []
+            itemHashes = try container.decodeIfPresent([UUID: String].self, forKey: .itemHashes) ?? [:]
+            itemUpdatedAt = try container.decodeIfPresent([UUID: Date].self, forKey: .itemUpdatedAt) ?? [:]
+            deletedTombstones = try container.decodeIfPresent([UUID: Date].self, forKey: .deletedTombstones) ?? [:]
+            deletedBookmarkPaths = try container.decodeIfPresent([String: Date].self, forKey: .deletedBookmarkPaths) ?? [:]
+        }
     }
 
     private var baselineState = SyncBaselineState()
@@ -56,6 +74,7 @@ public final class iCloudSyncManager: ObservableObject {
         sessionStore: SessionStore = .shared,
         bookmarkManager: SFTPBookmarkManager = .shared,
         tunnelManager: SSHTunnelManager = .shared,
+        batchTemplateStore: BatchCommandTemplateStore = .shared,
         conflictStrategy: iCloudConflictStrategy? = nil,
         deviceId: String = Host.current().localizedName ?? UUID().uuidString,
         deviceName: String = Host.current().localizedName ?? "Mac",
@@ -65,6 +84,7 @@ public final class iCloudSyncManager: ObservableObject {
         self.sessionStore = sessionStore
         self.bookmarkManager = bookmarkManager
         self.tunnelManager = tunnelManager
+        self.batchTemplateStore = batchTemplateStore
         self.deviceId = deviceId
         self.deviceName = deviceName
 
@@ -146,18 +166,20 @@ public final class iCloudSyncManager: ObservableObject {
             safeSessions.append(s)
         }
         sanitized.sessions = safeSessions
+        sanitized.batchCommandTemplates = payload.batchCommandTemplates.filter { !$0.isBuiltIn }
         return sanitized
     }
 
     // MARK: - Explicit Tombstone Helpers
 
-    /// Records a local deletion tombstone for an entity UUID (session, snippet, trigger, or tunnel).
+    /// Records a local deletion tombstone for an entity UUID (session, snippet, trigger, tunnel, or batch template).
     public func recordDeletion(id: UUID, at date: Date = Date()) {
         baselineState.deletedTombstones[id] = max(baselineState.deletedTombstones[id] ?? .distantPast, date)
         baselineState.knownSessionIDs.remove(id)
         baselineState.knownSnippetIDs.remove(id)
         baselineState.knownTriggerIDs.remove(id)
         baselineState.knownTunnelIDs.remove(id)
+        baselineState.knownBatchTemplateIDs.remove(id)
         saveBaselineState()
     }
 
@@ -308,6 +330,7 @@ public final class iCloudSyncManager: ObservableObject {
         sessionStore.replaceAllTriggers(remotePayload.triggers)
         bookmarkManager.replaceCustomBookmarks(remotePayload.bookmarks)
         tunnelManager.replaceAllTunnels(remotePayload.tunnels)
+        batchTemplateStore.replaceCustomTemplates(remotePayload.batchCommandTemplates)
 
         commitSyncedBaseline(
             payload: remotePayload,
@@ -345,6 +368,7 @@ public final class iCloudSyncManager: ObservableObject {
         sessionStore.replaceAllTriggers(outcome.mergedPayload.triggers)
         bookmarkManager.replaceCustomBookmarks(outcome.mergedPayload.bookmarks)
         tunnelManager.replaceAllTunnels(outcome.mergedPayload.tunnels)
+        batchTemplateStore.replaceCustomTemplates(outcome.mergedPayload.batchCommandTemplates)
         
         // Write combined payload back to cloud off-MainActor
         let sanitized = Self.sanitizeForCloud(payload: outcome.mergedPayload)
@@ -595,15 +619,26 @@ public final class iCloudSyncManager: ObservableObject {
         var seenTriggerNames = Set<String>()
         triggerMerge.merged = triggerMerge.merged.filter { seenTriggerNames.insert($0.name).inserted }
 
+        // 6. Batch Command Templates (custom templates only)
+        let batchTemplateMerge = mergeUUIDEntities(
+            localItems: local.batchCommandTemplates.filter { !$0.isBuiltIn },
+            remoteItems: remote.batchCommandTemplates.filter { !$0.isBuiltIn },
+            localTimestamp: { $0.updatedAt ?? local.itemUpdatedAt?[$0.id] },
+            remoteTimestamp: { $0.updatedAt ?? remote.itemUpdatedAt?[$0.id] },
+            localTombstones: localTombstones,
+            remoteTombstones: remoteTombstones,
+            sort: { $0.name < $1.name }
+        )
+
         var combinedItemUpdatedAt: [UUID: Date] = [:]
-        for dict in [sessionMerge.itemTimestamps, snippetMerge.itemTimestamps, tunnelMerge.itemTimestamps, triggerMerge.itemTimestamps] {
+        for dict in [sessionMerge.itemTimestamps, snippetMerge.itemTimestamps, tunnelMerge.itemTimestamps, triggerMerge.itemTimestamps, batchTemplateMerge.itemTimestamps] {
             for (k, v) in dict {
                 combinedItemUpdatedAt[k] = max(combinedItemUpdatedAt[k] ?? .distantPast, v)
             }
         }
 
         var combinedTombstones: [UUID: Date] = [:]
-        for dict in [sessionMerge.survivingTombstones, snippetMerge.survivingTombstones, tunnelMerge.survivingTombstones, triggerMerge.survivingTombstones] {
+        for dict in [sessionMerge.survivingTombstones, snippetMerge.survivingTombstones, tunnelMerge.survivingTombstones, triggerMerge.survivingTombstones, batchTemplateMerge.survivingTombstones] {
             for (k, v) in dict {
                 combinedTombstones[k] = max(combinedTombstones[k] ?? .distantPast, v)
             }
@@ -622,6 +657,7 @@ public final class iCloudSyncManager: ObservableObject {
             triggers: triggerMerge.merged,
             bookmarks: finalBookmarks,
             tunnels: tunnelMerge.merged,
+            batchCommandTemplates: batchTemplateMerge.merged,
             deletedTombstones: combinedTombstones.isEmpty ? nil : combinedTombstones,
             itemUpdatedAt: combinedItemUpdatedAt.isEmpty ? nil : combinedItemUpdatedAt,
             deletedBookmarkPaths: survivingBookmarkTombstones.isEmpty ? nil : survivingBookmarkTombstones
@@ -689,6 +725,18 @@ public final class iCloudSyncManager: ObservableObject {
                     source: .local,
                     title: bm.name,
                     subtitle: bm.path
+                ))
+            }
+            for tpl in local.batchCommandTemplates where !tpl.isBuiltIn {
+                added.append(iCloudSyncDiffItem(
+                    id: "batchtpl-\(tpl.id.uuidString)",
+                    entityId: tpl.id,
+                    domain: .batchTemplate,
+                    kind: .added,
+                    source: .local,
+                    title: tpl.name,
+                    subtitle: tpl.command,
+                    localTimestamp: tpl.updatedAt ?? local.itemUpdatedAt?[tpl.id]
                 ))
             }
             return iCloudSyncDiff(added: added)
@@ -849,6 +897,15 @@ public final class iCloudSyncManager: ObservableObject {
             localTimeOf: { local.itemUpdatedAt?[$0.id] },
             remoteTimeOf: { remote.itemUpdatedAt?[$0.id] }
         )
+        diffUUIDDomain(
+            domain: .batchTemplate,
+            localItems: local.batchCommandTemplates.filter { !$0.isBuiltIn },
+            remoteItems: remote.batchCommandTemplates.filter { !$0.isBuiltIn },
+            titleOf: \.name,
+            subtitleOf: \.command,
+            localTimeOf: { $0.updatedAt ?? local.itemUpdatedAt?[$0.id] },
+            remoteTimeOf: { $0.updatedAt ?? remote.itemUpdatedAt?[$0.id] }
+        )
 
         // Bookmarks diff by path
         let localBMMap = Dictionary(local.bookmarks.filter { !$0.isPreset }.map { ($0.path, $0) }, uniquingKeysWith: { f, _ in f })
@@ -898,11 +955,13 @@ public final class iCloudSyncManager: ObservableObject {
         let currentTriggers = sessionStore.triggers
         let currentBookmarks = bookmarkManager.customBookmarks.filter { !$0.isPreset }
         let currentTunnels = tunnelManager.tunnels
+        let currentBatchTemplates = batchTemplateStore.customTemplates
 
         let currentSessionIDs = Set(currentSessions.map(\.id))
         let currentSnippetIDs = Set(currentSnippets.map(\.id))
         let currentTriggerIDs = Set(currentTriggers.map(\.id))
         let currentTunnelIDs = Set(currentTunnels.map(\.id))
+        let currentBatchTemplateIDs = Set(currentBatchTemplates.map(\.id))
         let currentBookmarkPaths = Set(currentBookmarks.map(\.path))
 
         // Detect deletions compared to previously synced baseline
@@ -916,6 +975,9 @@ public final class iCloudSyncManager: ObservableObject {
             working.deletedTombstones[oldId] = max(working.deletedTombstones[oldId] ?? .distantPast, now)
         }
         for oldId in working.knownTunnelIDs where !currentTunnelIDs.contains(oldId) {
+            working.deletedTombstones[oldId] = max(working.deletedTombstones[oldId] ?? .distantPast, now)
+        }
+        for oldId in working.knownBatchTemplateIDs where !currentBatchTemplateIDs.contains(oldId) {
             working.deletedTombstones[oldId] = max(working.deletedTombstones[oldId] ?? .distantPast, now)
         }
         for oldPath in working.knownBookmarkPaths where !currentBookmarkPaths.contains(oldPath) {
@@ -962,6 +1024,15 @@ public final class iCloudSyncManager: ObservableObject {
             }
             if commitBaselineMutations { working.itemHashes[tun.id] = hash }
         }
+        for tpl in currentBatchTemplates {
+            let hash = itemDigest(tpl)
+            if let explicit = tpl.updatedAt {
+                itemTimestamps[tpl.id] = max(itemTimestamps[tpl.id] ?? .distantPast, explicit)
+            } else if working.knownBatchTemplateIDs.contains(tpl.id), working.itemHashes[tpl.id] != hash {
+                itemTimestamps[tpl.id] = now
+            }
+            if commitBaselineMutations { working.itemHashes[tpl.id] = hash }
+        }
 
         if commitBaselineMutations {
             working.itemUpdatedAt = itemTimestamps
@@ -980,6 +1051,7 @@ public final class iCloudSyncManager: ObservableObject {
             triggers: currentTriggers,
             bookmarks: currentBookmarks,
             tunnels: currentTunnels,
+            batchCommandTemplates: currentBatchTemplates,
             deletedTombstones: working.deletedTombstones.isEmpty ? nil : working.deletedTombstones,
             itemUpdatedAt: itemTimestamps.isEmpty ? nil : itemTimestamps,
             deletedBookmarkPaths: working.deletedBookmarkPaths.isEmpty ? nil : working.deletedBookmarkPaths
@@ -997,6 +1069,7 @@ public final class iCloudSyncManager: ObservableObject {
         baselineState.knownSnippetIDs = Set(payload.snippets.map(\.id))
         baselineState.knownTriggerIDs = Set(payload.triggers.map(\.id))
         baselineState.knownTunnelIDs = Set(payload.tunnels.map(\.id))
+        baselineState.knownBatchTemplateIDs = Set(payload.batchCommandTemplates.filter { !$0.isBuiltIn }.map(\.id))
         baselineState.knownBookmarkPaths = Set(payload.bookmarks.filter { !$0.isPreset }.map(\.path))
         baselineState.itemUpdatedAt = itemUpdatedAt
         baselineState.deletedTombstones = tombstones
@@ -1007,6 +1080,7 @@ public final class iCloudSyncManager: ObservableObject {
         for snip in sessionStore.snippets { hashes[snip.id] = itemDigest(snip) }
         for trig in sessionStore.triggers { hashes[trig.id] = itemDigest(trig) }
         for tun in tunnelManager.tunnels { hashes[tun.id] = itemDigest(tun) }
+        for tpl in batchTemplateStore.customTemplates { hashes[tpl.id] = itemDigest(tpl) }
         baselineState.itemHashes = hashes
         saveBaselineState()
     }

@@ -31,7 +31,7 @@ public struct TriggerManagerSheet: View {
     @State private var statusMessage: String?
 
     public static let defaultSandboxLogText = """
-    2026-12-01 10:15:02 [INFO] nginx: HTTP/1.1 200 OK upstream=10.20.1.5:8080
+    2026-12-01 10:15:02 [INFO] nginx: HTTP/1.1 200 OK upstream=198.51.100.5:8080
     2026-12-01 10:15:08 [ERROR] gateway: upstream returned HTTP/1.1 502 Bad Gateway
     2026-12-01 10:15:11 [CRIT] kernel: Out of memory: Killed process 4128 (java)
     2026-12-01 10:15:14 [FATAL] worker: panic: runtime error: invalid memory address

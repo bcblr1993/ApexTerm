@@ -161,6 +161,14 @@ swift test
      4. `SFTPOpsAndHighlightTests`（`TC-V24-17 ~ 20`）：覆盖含空格/引号/中文路径的 `.tar.gz`/`.zip` 打包解压安全转义、`find`/`grep -F` 远端搜索命令构建与冒号保真解析、`SyntaxHighlighter` 对 YAML/JSON/Shell/Dockerfile/Nginx 高亮识别与 >512KB 自动降级耗时断言（<5ms）。
    - 任何单项未通过立即熔断打包流水线。
 
+14. **v1.32.0 全链路顺滑与安全闭环门禁 (RG-16: v1.32.0 Full-Lifecycle Smoothness & Security Gate - 每版必测)**：
+   - 每次发布新版本前，**必须无条件通过 `v1.32.0` 新增 4 大自动化测试套件（23 项测试覆盖 `TC-V32-01 ~ TC-V32-20`）**：
+     1. `V32MonitorAndReconnectTests`（6 项）：覆盖网络休眠唤醒错峰自愈与 sanitized tmux 恢复、持久化监控单流帧边界与防孤儿机制、多挂载点磁盘 IO/GPU 采集及 Benchmark 5 吞吐、远程日志增量过滤防抖、多跳跳转链超时防静默降级、以及 SFTP FilePromise 取消与 `TransferManager` 同步（`TC-V32-06 ~ 09`, `TC-V32-18`）；
+     2. `V32OpsWorkflowTests`（3 项）：覆盖侧栏智能筛选/置顶排序/快速直连保存、`BatchOutputClusterer` 批量输出聚类 Diff 与状态栏隧道摘要格式化、以及生产 tier 防护/响应式弹窗尺寸与命令面板动作（`TC-V32-14`, `TC-V32-15`, `TC-V32-19`）；
+     3. `V32TerminalReflowAndShellTests`（9 项）：覆盖软硬换行无损复制、双向缩放 Reflow 与提示符书签同步、大批量写入 Reflow 性能与内存边界、本地/远端内存级 Shell 集成注入（含用户先输入及备用屏防误注入护栏）、多行粘贴与生产环境高危粘贴防护、以及跨模块设置联动（`TC-V32-01 ~ 05`, `TC-V32-12 ~ 13`）；
+     4. `V32TriggerAndURLSecurityTests`（5 项）：覆盖触发器 CRUD/预设/正则沙盒预览、会话新字段/批量模板/iCloud 增量同步与 `AppSettings`、`IncomingURLRouter` 注入拦截与锁屏延后路由、以及设置 6 标签页布局与 `L10n` 合规（`TC-V32-10 ~ 11`, `TC-V32-16 ~ 17`, `TC-V32-20`）。
+   - 任何单项未通过立即熔断打包流水线。
+
 ---
 
 ## 🔏 五、构建、Apple 签名与安全公证规范 (Code Signing Standards)

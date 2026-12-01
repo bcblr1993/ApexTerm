@@ -2,6 +2,44 @@
 
 本项目的版本记录严格遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 与 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/) 规范。
 
+## [v1.32.0] - 2026-12-01 (Build 2026120102)
+
+### ✨ 新增特性 (Features)
+- **终端逻辑行 Reflow 无损复制、Shell 集成自动注入与粘贴安全护栏 (`RingBuffer`, `TerminalViewBridge`, `ShellIntegrationTracker`, `SessionStartupHelper`, `LocalTerminalSession`, `NativeSSHSession`, `PasteSafetyHelper`)**：
+  - `RingBuffer` 区分软折行与硬换行并支持窗口缩放双向逻辑行 Reflow、选区与 `ShellIntegrationTracker` 提示符书签同步重映射，保障跨软换行文本复制无损连续；
+  - 新增本地与远端无落盘内存级 Shell 集成脚本注入（支持 zsh / bash / fish，自动跳过 `tmux`/`screen` 等嵌套复用环境），并结合 `hasUserSentInputSinceConnect`、`pendingShellIntegrationTask` 取消与 `AlternateScreenStreamTracker`，避免用户在连接初期提前键入或进入备用屏程序时误注入脚本；
+  - 新增 `PasteSafetyHelper`，支持多行粘贴安全护栏、高危生产命令模式告警与尾随换行控制策略，并与 `AppSettings` 开关联动。
+- **网络休眠自愈、持久化单流多盘 IO/GPU 监控与日志流增量过滤 (`NetworkWakeMonitor`, `NativeSSHSession`, `AgentlessMonitor`, `ServerMetrics`, `MetricCapsuleView`, `RemoteLogTailStreamer`, `SFTPView`)**：
+  - 新增 `NetworkWakeMonitor` 监听系统休眠唤醒与网络路径切换，触发错峰自动重连与清理后的 `tmux` 会话恢复，同时收口多跳跳转链在超时与失败场景的错误处理，严禁静默丢弃跳板链降级直连；
+  - `AgentlessMonitor` 升级为持久化单 SSH 流帧边界采集（内置 Broken Pipe 防孤儿进程机制），新增多挂载点磁盘 IO 与 GPU 指标采集，并通过 `MetricCapsuleView` 呈现交互式指标胶囊详情；`RemoteLogTailStreamer` 新增增量关键字过滤与防抖策略，`SFTPView` 补全 FilePromise 取消与 `TransferManager` 同步。
+- **批量输出聚类 Diff、侧栏智能筛选/快速直连与状态栏隧道感知 (`BatchOutputClusterer`, `BatchOperationsSheet`, `SidebarView`, `WorkspaceView`, `CommandPaletteModalView`, `CommandPaletteItem`)**：
+  - 新增 `BatchOutputClusterer` 与响应式 `BatchOperationsSheet`（`minWidth: 540`, `minHeight: 380`），对多主机批量执行结果进行归一化聚类与 Diff 差异对比，并在 `environmentTier == .prod` 生产会话执行高危操作前强制二次确认；
+  - `SidebarView` 新增智能筛选、置顶排序与快速直连保存流；`WorkspaceView` 状态栏新增 SSH 隧道实时状态感知，并与 `CommandPaletteModalView` 全局命令动作打通。
+- **触发器可视化管理台、URL Scheme 安全路由与 iCloud 模板同步 (`TriggerManagerSheet`, `Trigger`, `IncomingURLRouter`, `ApexTermApp`, `SessionStore`, `BatchCommandTemplate`, `iCloudSyncManager`, `iCloudSyncPayload`, `SettingsView`, `AboutView`, `AppLockOverlayView`)**：
+  - 新增 `TriggerManagerSheet`（支持规则 CRUD、预设模板导入与实时正则沙盒预览），补全全部文案的 `L10n` 国际化与无障碍标签；
+  - 新增 `IncomingURLRouter` 统一处理 `ssh://` 与 `aetherterm://` URL 路由（严格校验参数并拒绝命令注入、支持应用锁屏期间延后执行及 `.aetherpack`/快速直连路由）；扩展 `iCloudSyncPayload` 与 `iCloudSyncManager` 对 `BatchCommandTemplate` 同步的支持，同时保持 `SettingsView` 6 个工具栏标签紧凑无溢出布局。
+
+### ⚡️ 体验优化 (Improvements)
+- 优化 `BatchOperationsSheet`、`SidebarView` 与 `WorkspaceView` 在窄窗（如 `600×400`）场景下的响应式布局，确保底部操作区与筛选控件不裁切；
+- 持续保持 App Store 与直发双渠道配置隔离（`DistributionChannel` / `SandboxSSHPaths` / `ChildProcessFileGrants`）及全库 Zero-Bundle 零敏感信息合规。
+
+### 🐞 问题修复 (Bug Fixes)
+- 修复 `NativeSSHSession` 在建立连接初期用户已键入或进入备用屏（如 Vim）后延迟触发远端 Shell 集成脚本注入的问题；
+- 修复 `TriggerManagerSheet` 新建与预设导入菜单缺少 `L10n` 与 `.accessibilityLabel` 的可访问性遗漏，以及 SFTP 文件拖拽取消未同步取消 `TransferManager` 任务的问题。
+
+### 🧪 质量门禁与性能对比 (Verification & Benchmarks)
+- **全量自动化测试与 Tart VM 真机链路验证 (`./scripts/test_vm_acceptance.sh`)**：
+  - 全量执行 **841 项** XCTest（`ApexSSHTests` 731 项含 6 项环境条件跳过、`ApexCoreTests` 110 项；**0 失败**），含 **Tart VM (`macos27`) 真实 SSH/SFTP/监控集成测试 10/10 全部通过**，以及 `RG-16`（`V32MonitorAndReconnectTests` 6 项、`V32OpsWorkflowTests` 3 项、`V32TerminalReflowAndShellTests` 9 项、`V32TriggerAndURLSecurityTests` 5 项，共 23 项覆盖 `TC-V32-01 ~ TC-V32-20`，**0 失败**）与 RG-08 ~ RG-15 全部绿色通过；Python 门禁脚本测试 (`scripts/tests`) **80/80 全部通过**；Swift 6 `-warnings-as-errors` 零警告。
+- **8 大 Release 性能基准测试 (`FullPerformanceBenchmarkTests`, 8/8 通过)**：
+  - `[Benchmark 1]` RingBuffer 写入吞吐：`1,896,202 行/秒`（`191.69 MB/秒`）
+  - `[Benchmark 2]` ANSI / TrueColor 颜色解析：`463,941 spans/秒`（`2.155 μs/span`）
+  - `[Benchmark 3]` 内存水位与驻留集（RSS）：Release 峰值 `99.98 MB`（初始 `36.62 MB`，熔断上限 `2,500,000` 字符，符合 `≤ 250 MB` 门禁）
+  - `[Benchmark 4]` 16 线程高并发写入吞吐：`2,270,144 writes/秒`
+  - `[Benchmark 5]` 64 核 Linux 指标解析：`386,554 次/秒`（`2.59 μs/次`）
+  - `[Benchmark 6]` OpenSSH 500 主机批量解析：`162,630 hosts/秒`
+  - `[Benchmark 7]` SFTP 100 任务并发调度：`916 tasks/秒`
+  - `[Benchmark 8]` 终端按键直通延迟：`6.75 μs`（`148,254 keys/秒`）
+
 ## [v1.31.2] - 2026-12-01 (Build 2026120102)
 
 ### 🐞 问题修复 (Bug Fixes)

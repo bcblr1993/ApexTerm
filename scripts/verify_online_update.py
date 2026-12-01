@@ -27,6 +27,8 @@ import argparse
 
 REPO = "bcblr1993/ApexTerm"
 API_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
+EXPECTED_TEAM_ID = "5984KQD4D7"
+EXPECTED_CODE_REQUIREMENT = f'=identifier "com.apexterm.app" and anchor apple generic and certificate leaf[subject.OU] = "{EXPECTED_TEAM_ID}"'
 
 def log(msg):
     print(f"[verify_online_update] {msg}")
@@ -134,6 +136,16 @@ def verify_release(target_version: str, local_build_dir: str = ".build"):
         if not os.path.isfile(exec_path) or not os.access(exec_path, os.X_OK):
             fail("主可执行文件 Contents/MacOS/ApexTerm 缺失或无执行权限！")
         log("   ✓ 主程序可执行权限校验通过")
+
+        codesign_res = subprocess.run(
+            ["codesign", "--verify", "--deep", "--strict", "--verbose=2", "-R", EXPECTED_CODE_REQUIREMENT, found_app],
+            capture_output=True,
+            text=True,
+        )
+        if codesign_res.returncode != 0:
+            detail = (codesign_res.stderr or codesign_res.stdout).strip()
+            fail(f"应用包代码签名或开发者团队校验失败 ({EXPECTED_TEAM_ID}): {detail}")
+        log(f"   ✓ 代码签名与开发者 Team ID ({EXPECTED_TEAM_ID}) 校验通过")
 
     # 5. 若本地有 .build 目录，校验 SHA256SUMS.txt 是否一致
     local_sums = os.path.join(local_build_dir, "SHA256SUMS.txt")

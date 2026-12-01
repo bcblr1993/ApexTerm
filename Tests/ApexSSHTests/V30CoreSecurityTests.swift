@@ -551,10 +551,56 @@ final class V30CoreSecurityTests: XCTestCase {
         )
         XCTAssertEqual(parsedHex, expectedHex)
 
+        // Code requirement expression must start with '=' so codesign/csreq compiles it inline
+        XCTAssertTrue(UpdateManager.codeSignatureRequirement.hasPrefix("="))
+        let csreqProc = Process()
+        csreqProc.executableURL = URL(fileURLWithPath: "/usr/bin/csreq")
+        csreqProc.arguments = ["-r", UpdateManager.codeSignatureRequirement, "-t"]
+        csreqProc.standardOutput = FileHandle.nullDevice
+        csreqProc.standardError = FileHandle.nullDevice
+        try csreqProc.run()
+        csreqProc.waitUntilExit()
+        XCTAssertEqual(csreqProc.terminationStatus, 0, "Requirement expression must compile via csreq -r")
+
         let unsignedApp = tempDir.appendingPathComponent("Unsigned.app", isDirectory: true)
         try FileManager.default.createDirectory(at: unsignedApp.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
         try Data("bin".utf8).write(to: unsignedApp.appendingPathComponent("Contents/MacOS/ApexTerm"))
-        XCTAssertThrowsError(try UpdateManager.verifyCodeSignature(at: unsignedApp))
+        XCTAssertThrowsError(try UpdateManager.verifyCodeSignature(at: unsignedApp)) { error in
+            let message = error.localizedDescription
+            XCTAssertFalse(message.contains("invalid requirement specification"), "Unexpected requirement syntax error: \(message)")
+            XCTAssertFalse(message.contains("No such file or directory"), "codesign -R treated requirement as file path: \(message)")
+        }
+
+        // Ad-hoc signed Mach-O bundle with matching bundle ID must still be rejected for missing Apple anchor / Team ID, not requirement syntax
+        let adHocApp = tempDir.appendingPathComponent("AdHoc.app", isDirectory: true)
+        let adHocMacOS = adHocApp.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: adHocMacOS, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(
+            at: URL(fileURLWithPath: "/usr/bin/true"),
+            to: adHocMacOS.appendingPathComponent("ApexTerm")
+        )
+        let adHocPlist: [String: Any] = [
+            "CFBundleIdentifier": UpdateManager.expectedBundleIdentifier,
+            "CFBundleExecutable": "ApexTerm",
+            "CFBundleShortVersionString": "9.9.9",
+        ]
+        let adHocPlistData = try PropertyListSerialization.data(fromPropertyList: adHocPlist, format: .xml, options: 0)
+        try adHocPlistData.write(to: adHocApp.appendingPathComponent("Contents/Info.plist"))
+
+        let adHocSign = Process()
+        adHocSign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        adHocSign.arguments = ["--force", "--sign", "-", "--identifier", UpdateManager.expectedBundleIdentifier, adHocApp.path]
+        adHocSign.standardOutput = FileHandle.nullDevice
+        adHocSign.standardError = FileHandle.nullDevice
+        try adHocSign.run()
+        adHocSign.waitUntilExit()
+        XCTAssertEqual(adHocSign.terminationStatus, 0)
+
+        XCTAssertThrowsError(try UpdateManager.verifyCodeSignature(at: adHocApp)) { error in
+            let message = error.localizedDescription
+            XCTAssertFalse(message.contains("invalid requirement specification"), "Unexpected requirement syntax error: \(message)")
+            XCTAssertFalse(message.contains("No such file or directory"), "codesign -R treated requirement as file path: \(message)")
+        }
 
         let fakeLogHome = tempDir.appendingPathComponent("LogHome", isDirectory: true)
         let updateLogURL = try UpdateManager.defaultUpdateLogURL(homeDirectory: fakeLogHome)

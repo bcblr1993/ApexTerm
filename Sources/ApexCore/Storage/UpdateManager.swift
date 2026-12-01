@@ -106,6 +106,10 @@ public final class UpdateManager: ObservableObject {
 
     nonisolated public static let expectedTeamIdentifier = "5984KQD4D7"
     nonisolated public static let expectedBundleIdentifier = "com.apexterm.app"
+    /// Literal `codesign -R` / `csreq -r` requirement expression (leading `=` tells `codesign` to compile the string inline rather than treat it as a file path).
+    nonisolated public static var codeSignatureRequirement: String {
+        "=identifier \"\(expectedBundleIdentifier)\" and anchor apple generic and certificate leaf[subject.OU] = \"\(expectedTeamIdentifier)\""
+    }
 
     private let fetch: FetchHandler
     private let downloadFileHandler: DownloadHandler?
@@ -642,7 +646,7 @@ public final class UpdateManager: ObservableObject {
 
     /// Verifies deep strict code signature, Bundle ID, and Apple Developer Team ID (`5984KQD4D7`) on a staged `.app`.
     nonisolated public static func verifyCodeSignature(at appURL: URL) throws {
-        let requirement = "identifier \"\(expectedBundleIdentifier)\" and anchor apple generic and certificate leaf[subject.OU] = \"\(expectedTeamIdentifier)\""
+        let requirement = codeSignatureRequirement
 
         let verifyProc = Process()
         verifyProc.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")

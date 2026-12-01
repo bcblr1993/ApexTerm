@@ -2,6 +2,27 @@
 
 本项目的版本记录严格遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 与 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/) 规范。
 
+## [v1.31.1] - 2026-12-01 (Build 2026120101)
+
+### 🐞 问题修复 (Bug Fixes)
+- **修复窄窗口粘贴或输入超长命令自动折行覆盖提示符 (`TerminalRingBuffer`, `VTParserStressTests`, `TerminalCopyAndContextMenuTests`)**：
+  - 排查真机 `/bin/bash` 与 `/bin/zsh` PTY 在窄列宽下的行回绕行为，定位到 `TerminalRingBuffer` 此前仅在备用屏幕模式执行自动折行，而在普通命令输入/编辑行模式下未按 `screenColumns` 维护物理列宽并执行 VT100/xterm 自动换行（`am`）与第 `screenColumns` 列延迟折行（`xn`），导致远端 readline/zle 输出归位回车 `\r` 时将光标跳回第 1 物理行行首并覆盖当前提示符及前序命令；
+  - 在 `TerminalRingBuffer` 普通模式 ASCII 快速路径、通用可打印字符与宽字形（CJK）路径、普通模式 `\t` 夹紧、行内编辑插入 `putCell(_:)` 及 `CSI C/G/H/f` 光标列边界上统一接入 `activeLineCols`、`screenColumns` 自动换行与 `xn` 延迟折行语义，同时保持 `commitActiveLine()`、`ensureEditingMode()` 与清屏复位状态严格同步；
+  - 新增 `testNarrowWindowWrappedPasteDoesNotOverwriteShellPrompt`（覆盖 84 列 Bash/Zsh 折行重绘、`Ctrl-A`/`Ctrl-E` 光标往返、恰好满行 `xn` 延迟折行及行尾宽字符提前折行），并将 `VTParserStressTests` 10 列边界断言对齐实际自动折行行为。
+
+### 🧪 质量门禁与性能对比 (Verification & Benchmarks)
+- **全量自动化测试与 Tart VM 真机链路验证 (`./scripts/test_vm_acceptance.sh`)**：
+  - 全量执行 **818 项** XCTest（`ApexSSHTests` 708 项含 6 项条件跳过、`ApexCoreTests` 110 项；**0 失败**），含 **Tart VM (`macos27`) 真实 SSH/SFTP/监控集成测试 10/10 全部通过**，以及 `TerminalCopyAndContextMenuTests` 14/14、Vim 备用屏回归与 RG-08~RG-13 全部绿色通过；Swift 6 `-warnings-as-errors` 零警告。
+- **8 大 Release 性能基准测试 (`FullPerformanceBenchmarkTests`, 8/8 通过)**：
+  - `[Benchmark 1]` RingBuffer 写入吞吐：`1,865,395 lines/s`（`188.57 MB/s`）
+  - `[Benchmark 2]` ANSI / TrueColor 颜色解析：`435,873 spans/s`
+  - `[Benchmark 3]` 内存水位与驻留集（RSS）：Release 峰值 `98.58 MB`（符合 `≤ 250 MB` 门禁）
+  - `[Benchmark 4]` 16 线程并发写入吞吐：`2,418,730 writes/s`
+  - `[Benchmark 5]` 64 核 Linux 指标解析：`14,700 parses/s`
+  - `[Benchmark 6]` OpenSSH 500 主机批量解析：`154,914 hosts/s`
+  - `[Benchmark 7]` SFTP 100 任务并发调度：`1,059 tasks/s`
+  - `[Benchmark 8]` 终端按键直通延迟：`6.85 μs`
+
 ## [v1.31.0] - 2026-11-26 (Build 2026112603)
 
 ### ✨ 新增特性 (Features)

@@ -243,6 +243,16 @@ public enum L10n {
     public static let triggerGroupFilterPlaceholder = "留空表示匹配全部分组"
     public static let triggerDeleteAction = "删除"
     public static let triggerEditAction = "编辑"
+    public static func triggerImportAllPresetsSummary(_ count: Int) -> String {
+        count > 0 ? "已导入 \(count) 条内置运维预设触发器" : "全部内置运维预设已存在"
+    }
+    public static func triggerImportAllPresetsMenuLabel(_ count: Int) -> String {
+        "一键导入全部运维预设 (\(count))"
+    }
+    public static func triggerImportSinglePresetSummary(name: String, importedCount: Int) -> String {
+        importedCount > 0 ? "已导入「\(name)」" : "「\(name)」已存在"
+    }
+    public static let triggerEnabledLabel = "启用该规则"
 
     // 应用锁界面 (AppLockOverlayView)
     public static let appLockTitle = "AetherTerm 已锁定"

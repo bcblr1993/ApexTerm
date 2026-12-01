@@ -161,12 +161,12 @@ public struct TriggerManagerSheet: View {
             Menu {
                 Button {
                     let count = store.importPresetTriggers(Trigger.opsPresets)
-                    statusMessage = count > 0 ? "已导入 \(count) 条内置运维预设触发器" : "全部内置运维预设已存在"
+                    statusMessage = L10n.triggerImportAllPresetsSummary(count)
                     if selectedTriggerID == nil {
                         selectedTriggerID = store.triggers.first?.id
                     }
                 } label: {
-                    Label("一键导入全部运维预设 (\(Trigger.opsPresets.count))", systemImage: "tray.and.arrow.down.fill")
+                    Label(L10n.triggerImportAllPresetsMenuLabel(Trigger.opsPresets.count), systemImage: "tray.and.arrow.down.fill")
                 }
 
                 Divider()
@@ -174,7 +174,7 @@ public struct TriggerManagerSheet: View {
                 ForEach(Trigger.opsPresets) { preset in
                     Button {
                         let count = store.importPresetTriggers([preset])
-                        statusMessage = count > 0 ? "已导入「\(preset.name)」" : "「\(preset.name)」已存在"
+                        statusMessage = L10n.triggerImportSinglePresetSummary(name: preset.name, importedCount: count)
                         selectedTriggerID = store.triggers.first(where: { $0.name == preset.name })?.id ?? preset.id
                     } label: {
                         Text(preset.name)
@@ -191,6 +191,7 @@ public struct TriggerManagerSheet: View {
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
+            .accessibilityLabel(L10n.triggerImportPresetsButton)
 
             ApexActionButton(
                 L10n.triggerNewButton,
@@ -528,7 +529,7 @@ private struct TriggerRuleEditorSheet: View {
                         }
                     }
                     Toggle(L10n.triggerCaseSensitiveLabel, isOn: $isCaseSensitive)
-                    Toggle("启用该规则", isOn: $isEnabled)
+                    Toggle(L10n.triggerEnabledLabel, isOn: $isEnabled)
                 }
 
                 Section {

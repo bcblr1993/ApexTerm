@@ -2,6 +2,7 @@ import XCTest
 import AppKit
 import SwiftUI
 import Darwin
+import os
 @testable import ApexCore
 @testable import ApexSSH
 @testable import ApexTerminal
@@ -596,5 +597,106 @@ final class V32TerminalReflowAndShellTests: XCTestCase {
         XCTAssertTrue(workspaceSource.contains("multilinePasteGuardEnabled: themeSettings.multilinePasteGuardEnabled"))
         XCTAssertTrue(workspaceSource.contains("prodPasteGuardEnabled: themeSettings.prodPasteGuardEnabled"))
         XCTAssertTrue(workspaceSource.contains("isProductionEnvironment: pane.session.environmentTier == .prod"))
+    }
+
+    // MARK: - Shell Integration Race & Alternate Screen Regression
+
+    func testTC_V32_ShellIntegrationSkipsAfterUserInputOrAlternateScreen() async throws {
+        let session = Session(
+            name: "si-race",
+            host: "198.51.100.55",
+            username: "ops",
+            shellIntegrationEnabled: true
+        )
+        let client = NativeSSHSession(session: session, autoShellIntegration: true)
+        let injectedPayloads = OSAllocatedUnfairLock<[Data]>(initialState: [])
+
+        // 1. User executes a command ending in \r (which clears recentInputLineBuffer) during delay -> must cancel & skip
+        let attempt1 = client.simulateConnectedAttemptForTesting()
+        let task1 = client.schedulePostConnectShellIntegration(
+            attemptId: attempt1,
+            delayNanoseconds: 120_000_000,
+            environmentProbe: {
+                NativeSSHSession.RemoteShellEnvironment(homeDirectory: "/home/ops", shellPath: "/bin/zsh")
+            },
+            injectSink: { data in
+                injectedPayloads.withLock { $0.append(data) }
+            }
+        )
+        XCTAssertTrue(client.hasPendingShellIntegrationTaskForTesting)
+        try await client.sendInput(Data("vim /tmp/test.txt\r".utf8))
+        XCTAssertTrue(client.hasUserSentInputSinceConnectForTesting)
+        XCTAssertFalse(client.hasPendingShellIntegrationTaskForTesting)
+        await task1.value
+        XCTAssertFalse(client.didInjectShellIntegrationForAttemptForTesting)
+        XCTAssertTrue(injectedPayloads.withLock { $0.isEmpty }, "Must NEVER inject after user sent input")
+
+        // 2. User sends input while environmentProbe is already in-flight -> atomic check must block injection
+        let attempt2 = client.simulateConnectedAttemptForTesting()
+        let probeStarted = expectation(description: "Probe started")
+        let allowProbeFinish = OSAllocatedUnfairLock(initialState: false)
+        let task2 = client.schedulePostConnectShellIntegration(
+            attemptId: attempt2,
+            delayNanoseconds: 0,
+            environmentProbe: {
+                probeStarted.fulfill()
+                while !allowProbeFinish.withLock({ $0 }) {
+                    if Task.isCancelled { break }
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
+                return NativeSSHSession.RemoteShellEnvironment(homeDirectory: "/home/ops", shellPath: "/bin/zsh")
+            },
+            injectSink: { data in
+                injectedPayloads.withLock { $0.append(data) }
+            }
+        )
+        await fulfillment(of: [probeStarted], timeout: 2.0)
+        client.sendInputSync(Data("ihello".utf8))
+        allowProbeFinish.withLock { $0 = true }
+        await task2.value
+        XCTAssertFalse(client.didInjectShellIntegrationForAttemptForTesting)
+        XCTAssertTrue(injectedPayloads.withLock { $0.isEmpty }, "In-flight probe must not inject after concurrent input")
+
+        // 3. Remote enters alternate screen (split ESC sequence \e[?10 + 49h) with zero user input -> must block injection
+        let attempt3 = client.simulateConnectedAttemptForTesting()
+        client.recordRemotePTYOutputForTesting(Data("\u{1B}[?10".utf8))
+        client.recordRemotePTYOutputForTesting(Data("49h".utf8))
+        XCTAssertTrue(client.isRemoteAlternateScreenActiveForTesting)
+        let task3 = client.schedulePostConnectShellIntegration(
+            attemptId: attempt3,
+            delayNanoseconds: 0,
+            environmentProbe: {
+                NativeSSHSession.RemoteShellEnvironment(homeDirectory: "/home/ops", shellPath: "/bin/zsh")
+            },
+            injectSink: { data in
+                injectedPayloads.withLock { $0.append(data) }
+            }
+        )
+        await task3.value
+        XCTAssertFalse(client.didInjectShellIntegrationForAttemptForTesting)
+        XCTAssertTrue(injectedPayloads.withLock { $0.isEmpty }, "Must NEVER inject while remote PTY is in alternate screen")
+
+        // Leaving alternate screen resets tracker accurately
+        client.recordRemotePTYOutputForTesting(Data("\u{1B}[?1049l".utf8))
+        XCTAssertFalse(client.isRemoteAlternateScreenActiveForTesting)
+
+        // 4. Clean idle connection attempt (reset state) injects exactly once without marking user input
+        let attempt4 = client.simulateConnectedAttemptForTesting()
+        let task4 = client.schedulePostConnectShellIntegration(
+            attemptId: attempt4,
+            delayNanoseconds: 0,
+            environmentProbe: {
+                NativeSSHSession.RemoteShellEnvironment(homeDirectory: "/home/ops", shellPath: "/bin/zsh")
+            },
+            injectSink: { data in
+                injectedPayloads.withLock { $0.append(data) }
+            }
+        )
+        await task4.value
+        XCTAssertTrue(client.didInjectShellIntegrationForAttemptForTesting)
+        XCTAssertFalse(client.hasUserSentInputSinceConnectForTesting, "Injection itself must not flip user-input flag")
+        let captured = injectedPayloads.withLock { $0 }
+        XCTAssertEqual(captured.count, 1)
+        XCTAssertTrue(String(decoding: captured[0], as: UTF8.self).contains("__apex_si_loaded"))
     }
 }

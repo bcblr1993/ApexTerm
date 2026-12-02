@@ -2,6 +2,36 @@
 
 本项目的版本记录严格遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 与 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/) 规范。
 
+## [v1.32.1] - 2026-12-02 (Build 2026120201)
+
+### 🐞 问题修复 (Bug Fixes)
+- **在线更新代码签名校验重构与重试体验修复 (`UpdateManager`, `UpdateSheetView`, `L10n`, `V321UpdaterSignatureTests`)**：
+  - 将在线更新签名校验从外部 `codesign -R` 命令重构为 Apple 原生 `Security` framework（`SecStaticCodeCreateWithPath` / `SecRequirementCreateWithString` / `SecStaticCodeCheckValidityWithErrors` / `SecCodeCopySigningInformation`），彻底根除 `codesign -R` 路径解析导致的 `No such file or directory / invalid requirement specification` 更新失败；
+  - 优化更新失败页「重试」交互以直接重走下载校验流程，并补齐 `UpdateSheetView` 全量 `L10n` 国际化文案。
+- **消除远端 SSH 登录后交互式 PTY 脚本回显刷屏 (`NativeSSHSession`, `V32TerminalReflowAndShellTests`)**：
+  - 禁止在远端 SSH 连接建立后向交互式 `ptyMasterFd` 自动键入 Shell Integration 脚本，彻底消除远端 PTY `ECHO` 导致的十余行脚本回显刷屏；
+  - 保留无回显带外非交互式 `$HOME` 探测、被动 `OSC 133` / `OSC 7` 解析与本地终端 `bash / zsh / fish` 静默集成。
+
+### 🔧 工程规范 (Engineering & Release)
+- **发布打包默认保护本机安装环境 (`AGENTS.md`, `scripts/build_app.sh`)**：
+  - 更新 `AGENTS.md` 与 `scripts/build_app.sh`，确立发布打包默认跳过 `/Applications/AetherTerm.app` 覆盖安装，仅针对 `.build/AetherTerm.app` 与分发归档进行 Developer ID 签名与 Apple 公证验收。
+
+### 🧪 质量门禁与性能对比 (Verification & Benchmarks)
+- **全量自动化测试与 Tart VM 真机链路验证 (`./scripts/test_vm_acceptance.sh`)**：
+  - `ApexSSHTests` **735 项**（含 6 项环境条件跳过：1 项 store-only 用例与 5 项公网集成用例）、**0 失败**，含 **Tart VM (`macos27`) 真实 SSH/SFTP/监控集成测试 10/10 全部通过**（`vm_test_report.log` 确认无 `__apex_si_loaded` 刷屏输出）；
+  - `ApexCoreTests` **110 项全部通过**（0 失败）；
+  - `V32*` 专项门禁 **27/27 全部通过**（`V321UpdaterSignatureTests` 4 项、`V32MonitorAndReconnectTests` 6 项、`V32OpsWorkflowTests` 3 项、`V32TerminalReflowAndShellTests` 9 项、`V32TriggerAndURLSecurityTests` 5 项，0 失败）；
+  - Python 门禁脚本测试（`scripts/tests`）**81/81 全部通过**；Swift 6 `-warnings-as-errors` 零警告。
+- **8 大 Release 性能基准测试 (`FullPerformanceBenchmarkTests`, 8/8 通过)**：
+  - `[Benchmark 1]` RingBuffer 写入吞吐：`1,859,429 行/秒`（`187.97 MB/秒`，单行 `537.8 ns`）
+  - `[Benchmark 2]` ANSI / TrueColor 颜色解析：`451,865 spans/秒`（`2.213 μs/span`）
+  - `[Benchmark 3]` 内存水位与驻留集（RSS）：Release 峰值 `99.27 MB`（初始 `35.56 MB`，存储 `1,823,958` 字符，上限 `2,500,000`，符合 `≤ 250 MB` 门禁）
+  - `[Benchmark 4]` 16 线程高并发写入吞吐：`2,248,768 writes/秒`
+  - `[Benchmark 5]` 64 核 Linux 无代理指标解析：`381,604 次/秒`（`2.62 μs/次`）
+  - `[Benchmark 6]` OpenSSH 500 主机集群解析：`161,538 hosts/秒`
+  - `[Benchmark 7]` SFTP 100 任务并发调度：`938 tasks/秒`
+  - `[Benchmark 8]` 终端物理按键直通与延迟：`6.74 μs`（`148,306 keys/秒`）
+
 ## [v1.32.0] - 2026-12-01 (Build 2026120102)
 
 ### ✨ 新增特性 (Features)

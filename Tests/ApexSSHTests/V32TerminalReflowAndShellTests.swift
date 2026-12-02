@@ -514,7 +514,7 @@ final class V32TerminalReflowAndShellTests: XCTestCase {
     // MARK: - Wave 1 Cross-Module Settings & Session Glue
 
     @MainActor
-    func testTC_V32_Wave1_CrossModuleSettingsAndSessionGlue() throws {
+    func testTC_V32_Wave1_CrossModuleSettingsAndSessionGlue() async throws {
         let settings = AppSettings.shared
         let prevShell = settings.autoShellIntegrationEnabled
         let prevMulti = settings.multilinePasteGuardEnabled
@@ -551,12 +551,30 @@ final class V32TerminalReflowAndShellTests: XCTestCase {
         XCTAssertNotNil(forceOnRemote.remoteShellIntegrationCommand(forRemoteShell: "/bin/bash"))
         XCTAssertNil(forceOnRemote.remoteShellIntegrationCommand(forRemoteShell: "/bin/csh"))
 
-        // Global true + per-session false disables integration
+        // Global true + per-session false disables integration for local; remote SSH never auto-writes scripts to PTY
         settings.autoShellIntegrationEnabled = true
         XCTAssertTrue(AppSettings.isAutoShellIntegrationEnabledSync)
         XCTAssertEqual(inheritLocal?.autoShellIntegration, true)
         XCTAssertEqual(inheritRemote?.isShellIntegrationEnabled, true)
         XCTAssertNotNil(inheritRemote?.remoteShellIntegrationCommand(forRemoteShell: "/bin/zsh"))
+
+        if let inheritRemote {
+            let postConnectBytes = OSAllocatedUnfairLock<[Data]>(initialState: [])
+            let attempt = inheritRemote.simulateConnectedAttemptForTesting()
+            let task = inheritRemote.schedulePostConnectShellIntegration(
+                attemptId: attempt,
+                delayNanoseconds: 0,
+                environmentProbe: {
+                    NativeSSHSession.RemoteShellEnvironment(homeDirectory: "/home/ops", shellPath: "/bin/zsh")
+                },
+                injectSink: { data in
+                    postConnectBytes.withLock { $0.append(data) }
+                }
+            )
+            await task.value
+            XCTAssertTrue(postConnectBytes.withLock { $0.isEmpty }, "Remote SSH post-connect hook must never write scripts into PTY")
+            XCTAssertFalse(inheritRemote.didInjectShellIntegrationForAttemptForTesting)
+        }
 
         var forceOffLocal = Session.local()
         forceOffLocal.shellIntegrationEnabled = false
@@ -599,65 +617,77 @@ final class V32TerminalReflowAndShellTests: XCTestCase {
         XCTAssertTrue(workspaceSource.contains("isProductionEnvironment: pane.session.environmentTier == .prod"))
     }
 
-    // MARK: - Shell Integration Race & Alternate Screen Regression
+    // MARK: - v1.32.1 Remote SSH Clean PTY & Local Shell Integration Verification
 
-    func testTC_V32_ShellIntegrationSkipsAfterUserInputOrAlternateScreen() async throws {
+    @MainActor
+    func testTC_V321_RemoteSSHNeverWritesShellIntegrationScriptToPTY() async throws {
+        let settings = AppSettings.shared
+        let prevShell = settings.autoShellIntegrationEnabled
+        defer { settings.autoShellIntegrationEnabled = prevShell }
+        settings.autoShellIntegrationEnabled = true
+
         let session = Session(
-            name: "si-race",
+            name: "ssh-clean-pty",
             host: "198.51.100.55",
             username: "ops",
             shellIntegrationEnabled: true
         )
         let client = NativeSSHSession(session: session, autoShellIntegration: true)
         let injectedPayloads = OSAllocatedUnfairLock<[Data]>(initialState: [])
+        let reportedDirectories = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let probeCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        client.setDirectoryChangeHandler { dir in
+            reportedDirectories.withLock { $0.append(dir) }
+        }
 
-        // 1. User executes a command ending in \r (which clears recentInputLineBuffer) during delay -> must cancel & skip
+        // 1. Even with both global & per-session shell integration enabled, post-connect only probes $HOME out-of-band
+        //    and writes 0 bytes to PTY stdin / injectSink (never echoes __apex_si_loaded).
         let attempt1 = client.simulateConnectedAttemptForTesting()
         let task1 = client.schedulePostConnectShellIntegration(
             attemptId: attempt1,
-            delayNanoseconds: 120_000_000,
-            environmentProbe: {
-                NativeSSHSession.RemoteShellEnvironment(homeDirectory: "/home/ops", shellPath: "/bin/zsh")
-            },
-            injectSink: { data in
-                injectedPayloads.withLock { $0.append(data) }
-            }
-        )
-        XCTAssertTrue(client.hasPendingShellIntegrationTaskForTesting)
-        try await client.sendInput(Data("vim /tmp/test.txt\r".utf8))
-        XCTAssertTrue(client.hasUserSentInputSinceConnectForTesting)
-        XCTAssertFalse(client.hasPendingShellIntegrationTaskForTesting)
-        await task1.value
-        XCTAssertFalse(client.didInjectShellIntegrationForAttemptForTesting)
-        XCTAssertTrue(injectedPayloads.withLock { $0.isEmpty }, "Must NEVER inject after user sent input")
-
-        // 2. User sends input while environmentProbe is already in-flight -> atomic check must block injection
-        let attempt2 = client.simulateConnectedAttemptForTesting()
-        let probeStarted = expectation(description: "Probe started")
-        let allowProbeFinish = OSAllocatedUnfairLock(initialState: false)
-        let task2 = client.schedulePostConnectShellIntegration(
-            attemptId: attempt2,
             delayNanoseconds: 0,
             environmentProbe: {
-                probeStarted.fulfill()
-                while !allowProbeFinish.withLock({ $0 }) {
-                    if Task.isCancelled { break }
-                    try? await Task.sleep(for: .milliseconds(5))
-                }
-                return NativeSSHSession.RemoteShellEnvironment(homeDirectory: "/home/ops", shellPath: "/bin/zsh")
+                probeCalls.withLock { $0 += 1 }
+                return NativeSSHSession.RemoteShellEnvironment(homeDirectory: "/home/ops", shellPath: "/bin/bash")
             },
             injectSink: { data in
                 injectedPayloads.withLock { $0.append(data) }
             }
         )
-        await fulfillment(of: [probeStarted], timeout: 2.0)
-        client.sendInputSync(Data("ihello".utf8))
-        allowProbeFinish.withLock { $0 = true }
-        await task2.value
+        await task1.value
+        XCTAssertEqual(probeCalls.withLock { $0 }, 1)
+        XCTAssertEqual(reportedDirectories.withLock { $0 }, ["/home/ops"])
         XCTAssertFalse(client.didInjectShellIntegrationForAttemptForTesting)
-        XCTAssertTrue(injectedPayloads.withLock { $0.isEmpty }, "In-flight probe must not inject after concurrent input")
+        XCTAssertFalse(client.hasUserSentInputSinceConnectForTesting)
+        XCTAssertFalse(client.hasPendingShellIntegrationTaskForTesting)
+        XCTAssertEqual(
+            injectedPayloads.withLock { $0.reduce(0) { $0 + $1.count } },
+            0,
+            "Remote SSH post-connect must write 0 bytes to PTY stdin"
+        )
 
-        // 3. Remote enters alternate screen (split ESC sequence \e[?10 + 49h) with zero user input -> must block injection
+        // 2. Concurrent user input still triggers zero PTY script writes, while out-of-band $HOME probe remains safe.
+        let attempt2 = client.simulateConnectedAttemptForTesting()
+        let task2 = client.schedulePostConnectShellIntegration(
+            attemptId: attempt2,
+            delayNanoseconds: 50_000_000,
+            environmentProbe: {
+                probeCalls.withLock { $0 += 1 }
+                return NativeSSHSession.RemoteShellEnvironment(homeDirectory: "/home/deploy", shellPath: "/bin/zsh")
+            },
+            injectSink: { data in
+                injectedPayloads.withLock { $0.append(data) }
+            }
+        )
+        try await client.sendInput(Data("ls -la\r".utf8))
+        XCTAssertTrue(client.hasUserSentInputSinceConnectForTesting)
+        await task2.value
+        XCTAssertEqual(probeCalls.withLock { $0 }, 2)
+        XCTAssertEqual(reportedDirectories.withLock { $0 }, ["/home/ops", "/home/deploy"])
+        XCTAssertFalse(client.didInjectShellIntegrationForAttemptForTesting)
+        XCTAssertTrue(injectedPayloads.withLock { $0.isEmpty })
+
+        // 3. Alternate screen tracking works accurately and never causes PTY script injection.
         let attempt3 = client.simulateConnectedAttemptForTesting()
         client.recordRemotePTYOutputForTesting(Data("\u{1B}[?10".utf8))
         client.recordRemotePTYOutputForTesting(Data("49h".utf8))
@@ -666,7 +696,8 @@ final class V32TerminalReflowAndShellTests: XCTestCase {
             attemptId: attempt3,
             delayNanoseconds: 0,
             environmentProbe: {
-                NativeSSHSession.RemoteShellEnvironment(homeDirectory: "/home/ops", shellPath: "/bin/zsh")
+                probeCalls.withLock { $0 += 1 }
+                return NativeSSHSession.RemoteShellEnvironment(homeDirectory: "/home/ops", shellPath: "/bin/bash")
             },
             injectSink: { data in
                 injectedPayloads.withLock { $0.append(data) }
@@ -674,29 +705,25 @@ final class V32TerminalReflowAndShellTests: XCTestCase {
         )
         await task3.value
         XCTAssertFalse(client.didInjectShellIntegrationForAttemptForTesting)
-        XCTAssertTrue(injectedPayloads.withLock { $0.isEmpty }, "Must NEVER inject while remote PTY is in alternate screen")
-
-        // Leaving alternate screen resets tracker accurately
+        XCTAssertTrue(injectedPayloads.withLock { $0.isEmpty })
         client.recordRemotePTYOutputForTesting(Data("\u{1B}[?1049l".utf8))
         XCTAssertFalse(client.isRemoteAlternateScreenActiveForTesting)
 
-        // 4. Clean idle connection attempt (reset state) injects exactly once without marking user input
-        let attempt4 = client.simulateConnectedAttemptForTesting()
-        let task4 = client.schedulePostConnectShellIntegration(
-            attemptId: attempt4,
-            delayNanoseconds: 0,
-            environmentProbe: {
-                NativeSSHSession.RemoteShellEnvironment(homeDirectory: "/home/ops", shellPath: "/bin/zsh")
-            },
-            injectSink: { data in
-                injectedPayloads.withLock { $0.append(data) }
-            }
+        // 4. LocalTerminalSession silent shell integration toggle remains active and effective.
+        let localClient = LocalTerminalSession(session: .local())
+        XCTAssertTrue(localClient.autoShellIntegration)
+        let localZshPlan = LocalTerminalSession.prepareShellIntegration(
+            shellPath: "/bin/zsh",
+            baseEnvironment: ["HOME": NSHomeDirectory()],
+            homeDirectory: NSHomeDirectory(),
+            enabled: localClient.autoShellIntegration
         )
-        await task4.value
-        XCTAssertTrue(client.didInjectShellIntegrationForAttemptForTesting)
-        XCTAssertFalse(client.hasUserSentInputSinceConnectForTesting, "Injection itself must not flip user-input flag")
-        let captured = injectedPayloads.withLock { $0 }
-        XCTAssertEqual(captured.count, 1)
-        XCTAssertTrue(String(decoding: captured[0], as: UTF8.self).contains("__apex_si_loaded"))
+        defer { if let dir = localZshPlan.tempDirectory { try? FileManager.default.removeItem(at: dir) } }
+        XCTAssertNotNil(localZshPlan.tempDirectory)
+
+        var localDisabledSession = Session.local()
+        localDisabledSession.shellIntegrationEnabled = false
+        let localDisabledClient = LocalTerminalSession(session: localDisabledSession)
+        XCTAssertFalse(localDisabledClient.autoShellIntegration)
     }
 }

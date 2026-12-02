@@ -227,6 +227,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     private var keepAliveTask: Task<Void, Never>?
     private var selfHealTask: Task<Void, Never>?
     private var pendingShellIntegrationTask: Task<Void, Never>?
+    private var pendingShellIntegrationToken: UUID?
     private var activeMonitorStreamProcess: Process?
     private var processActivityToken: NSObjectProtocol?
     private var lastPTYActivityTime: TimeInterval = ProcessInfo.processInfo.systemUptime
@@ -934,6 +935,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             probeTask = nil
             let si = pendingShellIntegrationTask
             pendingShellIntegrationTask = nil
+            pendingShellIntegrationToken = nil
             return (ka, pr, si)
         }
         previousKeepAlive?.cancel()
@@ -1258,6 +1260,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                             self.probeTask = nil
                             let si = self.pendingShellIntegrationTask
                             self.pendingShellIntegrationTask = nil
+                            self.pendingShellIntegrationToken = nil
                             let mProc = self.activeMonitorStreamProcess
                             self.activeMonitorStreamProcess = nil
                             let kAccess = self.connectionKeyAccess
@@ -1422,7 +1425,8 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
 
         startChannelKeepAliveLoop()
         
-        // Probe user's real home directory and shell after connection, then inject in-memory shell integration if enabled
+        // Probe user's real home directory out-of-band (non-PTY exec channel) for ~ path resolution.
+        // Never auto-type shell integration scripts into remote SSH PTY stdin (ECHO would pollute the screen).
         _ = schedulePostConnectShellIntegration(attemptId: attemptId)
         
         // Start agentless metrics probe if enabled
@@ -1438,7 +1442,46 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         environmentProbe: (@Sendable () async -> RemoteShellEnvironment)? = nil,
         injectSink: (@Sendable (Data) -> Void)? = nil
     ) -> Task<Void, Never> {
+        // Keep parameter for test signature compatibility; remote SSH must never inject script bytes into PTY stdin.
+        _ = injectSink
+
+        let probeToken = UUID()
+        let previousTask: Task<Void, Never>? = stateLock.withLock {
+            guard self.activeAttemptId == attemptId,
+                  self.isActiveAttemptEstablished,
+                  self.storedConnectionState == .connected else {
+                return nil
+            }
+            let previous = self.pendingShellIntegrationTask
+            self.pendingShellIntegrationTask = nil
+            self.pendingShellIntegrationToken = probeToken
+            return previous
+        }
+        previousTask?.cancel()
+
+        let shouldSchedule = stateLock.withLock {
+            self.pendingShellIntegrationToken == probeToken
+                && self.activeAttemptId == attemptId
+                && self.isActiveAttemptEstablished
+                && self.storedConnectionState == .connected
+        }
+        guard shouldSchedule else {
+            let cancelledTask = Task<Void, Never> {}
+            cancelledTask.cancel()
+            return cancelledTask
+        }
+
         let task = Task { [weak self] in
+            defer {
+                if let self {
+                    self.stateLock.withLock {
+                        if self.pendingShellIntegrationToken == probeToken {
+                            self.pendingShellIntegrationToken = nil
+                            self.pendingShellIntegrationTask = nil
+                        }
+                    }
+                }
+            }
             if delayNanoseconds > 0 {
                 do {
                     try await Task.sleep(nanoseconds: delayNanoseconds)
@@ -1451,95 +1494,42 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                 self.activeAttemptId == attemptId
                     && self.isActiveAttemptEstablished
                     && self.storedConnectionState == .connected
-                    && !self.hasUserSentInputSinceConnect
             }
             guard canProbe else { return }
 
             let env: RemoteShellEnvironment
             if let environmentProbe {
                 env = await environmentProbe()
-            } else if self.isShellIntegrationEnabled {
-                env = await self.probeRemoteShellEnvironment()
             } else {
                 env = RemoteShellEnvironment(homeDirectory: await self.probeRemoteHome(), shellPath: nil)
             }
 
             guard !Task.isCancelled else { return }
-            let stillConnected = self.stateLock.withLock {
-                self.activeAttemptId == attemptId
-                    && self.isActiveAttemptEstablished
-                    && self.storedConnectionState == .connected
-            }
-            guard stillConnected else { return }
-
-            if let home = env.homeDirectory, !home.isEmpty {
-                let dirHandler: (@Sendable (String) -> Void)? = self.stateLock.withLock {
-                    self.remoteHomeDirectory = home
-                    return self.directoryChangeHandler
-                }
-                dirHandler?(home)
-            }
-
-            guard !Task.isCancelled,
-                  self.isShellIntegrationEnabled,
-                  let command = self.remoteShellIntegrationCommand(forRemoteShell: env.shellPath),
-                  !command.isEmpty,
-                  let payload = (" " + command + "\n").data(using: .utf8) else {
-                return
-            }
-
-            enum InjectionTarget {
-                case skip
-                case sink(@Sendable (Data) -> Void)
-                case pty(Int32)
-            }
-            let target: InjectionTarget = self.stateLock.withLock {
-                guard !Task.isCancelled,
-                      self.activeAttemptId == attemptId,
+            let dispatchHome: (home: String, handler: (@Sendable (String) -> Void)?)? = self.stateLock.withLock {
+                guard self.activeAttemptId == attemptId,
                       self.isActiveAttemptEstablished,
                       self.storedConnectionState == .connected,
-                      !self.hasUserSentInputSinceConnect,
-                      !self.didInjectShellIntegrationForAttempt,
-                      !self.alternateScreenTracker.isInAlternateScreen else {
-                    if self.activeAttemptId == attemptId {
-                        self.pendingShellIntegrationTask = nil
-                    }
-                    return .skip
+                      let home = env.homeDirectory,
+                      !home.isEmpty else {
+                    return nil
                 }
-                self.didInjectShellIntegrationForAttempt = true
-                self.pendingShellIntegrationTask = nil
-                if let injectSink {
-                    return .sink(injectSink)
-                }
-                let dupFd = self.ptyMasterFd >= 0 ? dup(self.ptyMasterFd) : -1
-                return dupFd >= 0 ? .pty(dupFd) : .skip
+                self.remoteHomeDirectory = home
+                return (home, self.directoryChangeHandler)
             }
-
-            switch target {
-            case .skip:
-                break
-            case .sink(let sink):
-                sink(payload)
-            case .pty(let descriptor):
-                self.inputQueue.async {
-                    defer { close(descriptor) }
-                    Self.writePTYInput(payload, to: descriptor)
-                }
+            if let dispatchHome {
+                dispatchHome.handler?(dispatchHome.home)
             }
         }
 
         let taskToCancel: Task<Void, Never>? = stateLock.withLock {
-            guard self.activeAttemptId == attemptId,
+            guard self.pendingShellIntegrationToken == probeToken,
+                  self.activeAttemptId == attemptId,
                   self.isActiveAttemptEstablished,
-                  self.storedConnectionState == .connected,
-                  !self.hasUserSentInputSinceConnect,
-                  !self.didInjectShellIntegrationForAttempt,
-                  !self.alternateScreenTracker.isInAlternateScreen else {
+                  self.storedConnectionState == .connected else {
                 return task
             }
-            let previous = self.pendingShellIntegrationTask
             self.pendingShellIntegrationTask = task
-            return previous
+            return nil
         }
         taskToCancel?.cancel()
         return task
@@ -1877,6 +1867,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             self.isActiveAttemptEstablished = false
             let siTask = self.pendingShellIntegrationTask
             self.pendingShellIntegrationTask = nil
+            self.pendingShellIntegrationToken = nil
 
             let lSource = self.logReadSource
             let pSource = self.handshakeProcessSource
@@ -2066,6 +2057,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             probeTask = nil
             let si = pendingShellIntegrationTask
             pendingShellIntegrationTask = nil
+            pendingShellIntegrationToken = nil
             return (ka, pr, si)
         }
         pendingKeepAlive?.cancel()
@@ -2203,7 +2195,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             () -> (Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?, DispatchSourceRead?, Int32, FileAccessLease?, FileAccessLease?, ChildProcessFileGrants?, pid_t) in
             let ka = keepAliveTask; keepAliveTask = nil
             let pr = probeTask; probeTask = nil
-            let si = pendingShellIntegrationTask; pendingShellIntegrationTask = nil
+            let si = pendingShellIntegrationTask; pendingShellIntegrationTask = nil; pendingShellIntegrationToken = nil
             let s = readSource; readSource = nil
             let descriptor = ptyMasterFd; ptyMasterFd = -1
             let kAccess = connectionKeyAccess; connectionKeyAccess = nil
@@ -2257,21 +2249,17 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     public func sendInputSync(_ data: Data) {
         guard !data.isEmpty else { return }
         let hasNewline = data.contains(13) || data.contains(10)
-        let (descriptor, taskToCancel) = stateLock.withLock { () -> (Int32, Task<Void, Never>?) in
+        let descriptor = stateLock.withLock { () -> Int32 in
             lastPTYActivityTime = ProcessInfo.processInfo.systemUptime
             hasUserSentInputSinceConnect = true
-            let pendingTask = pendingShellIntegrationTask
-            pendingShellIntegrationTask = nil
             if Self.recordExitIntent(data: data, lineBuffer: &recentInputLineBuffer) {
                 lastUserExitCommandAt = Date()
             }
             if hasNewline {
                 hasPendingCommandExecution = true
             }
-            let fd = ptyMasterFd >= 0 ? dup(ptyMasterFd) : -1
-            return (fd, pendingTask)
+            return ptyMasterFd >= 0 ? dup(ptyMasterFd) : -1
         }
-        taskToCancel?.cancel()
         guard descriptor >= 0 else { return }
         // A duplicated descriptor prevents queued input from reaching a reused fd after reconnect.
         inputQueue.async {
@@ -2307,6 +2295,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         let oldTask: Task<Void, Never>? = stateLock.withLock {
             let previous = pendingShellIntegrationTask
             pendingShellIntegrationTask = nil
+            pendingShellIntegrationToken = nil
             activeAttemptId = attemptId
             isActiveAttemptEstablished = true
             storedConnectionState = .connected

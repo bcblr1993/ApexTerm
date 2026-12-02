@@ -205,8 +205,8 @@ swift test
 1. `git status` 确认工作区干净，无未暂存残留；
 2. 运行 `swift test` 确保 100% 通过测试门禁；
 3. 更新 `CHANGELOG.md`，添加当前版本的完整更新日志；
-4. 运行发布打包脚本：`./scripts/build_app.sh <VERSION> <BUILD>`；
-5. 脚本自动完成：清理缓存 -> 测试门禁 -> Release 编译 -> 捆绑与 Info.plist 对齐 -> Developer ID 签名 -> 深度验签 -> 产出 DMG 与 SHA256SUMS -> 本地安装验证；
+4. 运行发布打包脚本：`APEX_SKIP_LOCAL_INSTALL=1 ./scripts/build_app.sh <VERSION> <BUILD>`；**严禁在发布流程中自动覆盖本机 `/Applications/AetherTerm.app`**（所有 `codesign`/`spctl`/`stapler` 校验均直接针对 `.build/AetherTerm.app` 与发布包执行；除非用户明确要求，否则本机由用户自行升级或通过应用内更新验证）；
+5. 脚本自动完成：清理缓存 -> 测试门禁 -> Release 编译 -> 捆绑与 Info.plist 对齐 -> Developer ID 签名与公证 -> 深度验签（`.build/AetherTerm.app` 与发布包）-> 产出 DMG/tar.gz 与 SHA256SUMS（默认跳过 `/Applications` 覆盖安装）；
 6. 提交 Git 变更：`git commit -m "chore(release): 发布 v<VERSION> 正式版"`；
 7. 打带注释的 Git Tag：`git tag -a "v<VERSION>" -m "Release v<VERSION>"`；
 8. **推送主干与 Tag 至 GitHub**：

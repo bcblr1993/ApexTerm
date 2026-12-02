@@ -2,6 +2,7 @@ import Foundation
 import Combine
 import AppKit
 import CryptoKit
+import Security
 
 /// Release information payload
 public struct ReleaseInfo: Codable, Equatable, Sendable, Identifiable {
@@ -644,44 +645,73 @@ public final class UpdateManager: ObservableObject {
         return nil
     }
 
+    private nonisolated static func securityErrorDetail(status: OSStatus, cfError: Unmanaged<CFError>? = nil) -> String {
+        let cfDesc = (cfError?.takeRetainedValue() as Error?)?.localizedDescription
+        let statusDesc = (SecCopyErrorMessageString(status, nil) as String?)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let statusDesc, !statusDesc.isEmpty {
+            return "\(statusDesc) (OSStatus \(status))"
+        }
+        if let cfDesc, !cfDesc.isEmpty {
+            return cfDesc
+        }
+        return "OSStatus \(status)"
+    }
+
     /// Verifies deep strict code signature, Bundle ID, and Apple Developer Team ID (`5984KQD4D7`) on a staged `.app`.
     nonisolated public static func verifyCodeSignature(at appURL: URL) throws {
-        let requirement = codeSignatureRequirement
-
-        let verifyProc = Process()
-        verifyProc.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        verifyProc.arguments = ["--verify", "--deep", "--strict", "--verbose=2", "-R", requirement, appURL.path]
-        let verifyErr = Pipe()
-        verifyProc.standardOutput = FileHandle.nullDevice
-        verifyProc.standardError = verifyErr
-        try verifyProc.run()
-        let verifyData = verifyErr.fileHandleForReading.readDataToEndOfFile()
-        verifyProc.waitUntilExit()
-
-        guard verifyProc.terminationStatus == 0 else {
-            let detail = String(data: verifyData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard FileManager.default.fileExists(atPath: appURL.path) else {
             throw NSError(
                 domain: "UpdateManager",
                 code: 112,
-                userInfo: [NSLocalizedDescriptionKey: "更新包代码签名或开发者团队校验失败 (\(expectedTeamIdentifier))\(detail.isEmpty ? "" : ": \(detail)")"]
+                userInfo: [NSLocalizedDescriptionKey: "更新包代码签名或开发者团队校验失败 (\(expectedTeamIdentifier)): 应用包路径不存在"]
             )
         }
 
-        let infoProc = Process()
-        infoProc.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        infoProc.arguments = ["-dv", "--verbose=4", appURL.path]
-        let infoPipe = Pipe()
-        infoProc.standardOutput = infoPipe
-        infoProc.standardError = infoPipe
-        try infoProc.run()
-        let infoData = infoPipe.fileHandleForReading.readDataToEndOfFile()
-        infoProc.waitUntilExit()
+        var staticCode: SecStaticCode?
+        let createStatus = SecStaticCodeCreateWithPath(appURL as CFURL, SecCSFlags(), &staticCode)
+        guard createStatus == errSecSuccess, let staticCode else {
+            let detail = securityErrorDetail(status: createStatus)
+            throw NSError(
+                domain: "UpdateManager",
+                code: 112,
+                userInfo: [NSLocalizedDescriptionKey: "更新包代码签名或开发者团队校验失败 (\(expectedTeamIdentifier)): \(detail)"]
+            )
+        }
 
-        let metadata = String(data: infoData, encoding: .utf8) ?? ""
-        let lines = metadata.components(separatedBy: .newlines)
-        let hasExpectedTeam = lines.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines) == "TeamIdentifier=\(expectedTeamIdentifier)" }
-        let hasExpectedId = lines.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines) == "Identifier=\(expectedBundleIdentifier)" }
-        guard infoProc.terminationStatus == 0, hasExpectedTeam, hasExpectedId else {
+        let rawRequirement = codeSignatureRequirement
+        let requirementString = rawRequirement.hasPrefix("=") ? String(rawRequirement.dropFirst()) : rawRequirement
+        var requirement: SecRequirement?
+        let reqStatus = SecRequirementCreateWithString(requirementString as CFString, SecCSFlags(), &requirement)
+        guard reqStatus == errSecSuccess, let requirement else {
+            let detail = securityErrorDetail(status: reqStatus)
+            throw NSError(
+                domain: "UpdateManager",
+                code: 112,
+                userInfo: [NSLocalizedDescriptionKey: "更新包代码签名或开发者团队校验失败 (\(expectedTeamIdentifier)): \(detail)"]
+            )
+        }
+
+        let validationFlags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate)
+        var cfError: Unmanaged<CFError>?
+        let validityStatus = SecStaticCodeCheckValidityWithErrors(staticCode, validationFlags, requirement, &cfError)
+        guard validityStatus == errSecSuccess else {
+            let detail = securityErrorDetail(status: validityStatus, cfError: cfError)
+            throw NSError(
+                domain: "UpdateManager",
+                code: 112,
+                userInfo: [NSLocalizedDescriptionKey: "更新包代码签名或开发者团队校验失败 (\(expectedTeamIdentifier)): \(detail)"]
+            )
+        }
+        cfError?.release()
+
+        var infoCFDict: CFDictionary?
+        let infoStatus = SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCFDict)
+        let infoDict = infoCFDict as? [String: Any]
+        let identifier = infoDict?[kSecCodeInfoIdentifier as String] as? String
+        let teamIdentifier = infoDict?[kSecCodeInfoTeamIdentifier as String] as? String
+        guard infoStatus == errSecSuccess,
+              identifier == expectedBundleIdentifier,
+              teamIdentifier == expectedTeamIdentifier else {
             throw NSError(
                 domain: "UpdateManager",
                 code: 113,

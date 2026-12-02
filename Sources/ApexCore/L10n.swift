@@ -194,7 +194,7 @@ public enum L10n {
     public static let rightClickPasteLabel = "鼠标右键直接粘贴剪贴板内容"
     public static let rightClickPasteDesc = "开启后，鼠标右键点击终端立即粘贴剪贴板内容；按住 Shift + 右键可调出完整右键菜单。"
     public static let autoShellIntegrationLabel = "自动注入 Shell 集成 (OSC 133 / 工作目录同步)"
-    public static let autoShellIntegrationDesc = "开启后，为兼容的本地与远端 bash / zsh / fish 会话自动注入轻量提示符标记，解锁命令时间线、退出码追踪与目录联动。"
+    public static let autoShellIntegrationDesc = "开启后，对本地 bash / zsh / fish 会话自动静默注入轻量提示符标记；远端 SSH 会话默认被动解析服务端输出的 OSC 133 / OSC 7，不再向远端交互终端自动键入脚本。"
     public static let multilinePasteGuardLabel = "多行粘贴安全预览确认"
     public static let multilinePasteGuardDesc = "粘贴包含换行符的多行文本前弹出预览编辑条，防止换行符意外触发执行。"
     public static let prodPasteGuardLabel = "生产环境高危粘贴拦截 ([PROD])"
@@ -305,6 +305,14 @@ public enum L10n {
     public static let openGitHubDownload = "前往 GitHub 下载"
     public static let packageSizeLabel = "更新包大小："
     public static let retry = "重试"
+    public static let softwareUpdateTitle = "软件更新"
+    public static func updateCurrentVersionBuild(version: String, build: String) -> String {
+        "当前版本: v\(version) (Build \(build))"
+    }
+    public static func updateNewVersion(_ version: String) -> String { "新版本: v\(version)" }
+    public static func updateCurrentVersionInline(_ version: String) -> String { "(当前: v\(version))" }
+    public static let releaseNotesSectionTitle = "更新日志与新特性："
+    public static func updateVersionLabel(_ version: String) -> String { "版本 v\(version)" }
     public static func aboutUpdateAvailableVersion(_ version: String) -> String { "发现新版本 v\(version)" }
     public static let aboutViewReleaseNotes = "查看更新日志"
     public static let aboutViewDownload = "查看"

@@ -64,10 +64,10 @@ public struct UpdateSheetView: View {
                 .font(.system(size: 40))
                 .foregroundColor(ApexStyle.accent)
 
-            Text("软件更新")
+            Text(L10n.softwareUpdateTitle)
                 .font(.headline)
 
-            Text("当前版本: v\(updateManager.currentVersion) (Build \(updateManager.currentBuild))")
+            Text(L10n.updateCurrentVersionBuild(version: updateManager.currentVersion, build: updateManager.currentBuild))
                 .font(.subheadline)
                 .monospacedDigit()
                 .foregroundColor(ApexStyle.secondary)
@@ -147,10 +147,10 @@ public struct UpdateSheetView: View {
                     Text(L10n.updateAvailableTitle)
                         .font(.headline)
                     HStack(spacing: 6) {
-                        Text("新版本: v\(release.version)")
+                        Text(L10n.updateNewVersion(release.version))
                             .font(.subheadline)
                             .foregroundColor(ApexStyle.primary)
-                        Text("(当前: v\(updateManager.currentVersion))")
+                        Text(L10n.updateCurrentVersionInline(updateManager.currentVersion))
                             .font(.caption)
                             .foregroundColor(ApexStyle.secondary)
                     }
@@ -164,7 +164,7 @@ public struct UpdateSheetView: View {
             }
             
             VStack(alignment: .leading, spacing: 6) {
-                Text("更新日志与新特性：")
+                Text(L10n.releaseNotesSectionTitle)
                     .font(.caption)
                     .foregroundColor(ApexStyle.secondary)
                 
@@ -224,7 +224,7 @@ public struct UpdateSheetView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(L10n.downloadingUpdate)
                         .font(.headline)
-                    Text("版本 v\(updateManager.latestRelease?.version ?? "")")
+                    Text(L10n.updateVersionLabel(updateManager.latestRelease?.version ?? ""))
                         .font(.caption)
                         .foregroundColor(ApexStyle.secondary)
                 }
@@ -440,7 +440,7 @@ public struct UpdateSheetView: View {
                     isProminent: true
                 ) {
                     Task {
-                        await updateManager.checkForUpdates(manual: true)
+                        await Self.performRetry(using: updateManager)
                     }
                 }
                 .keyboardShortcut(.defaultAction)
@@ -449,6 +449,15 @@ public struct UpdateSheetView: View {
         }
         .padding(24)
         .frame(width: 420)
+    }
+
+    @MainActor
+    static func performRetry(using updateManager: UpdateManager) async {
+        if let release = updateManager.latestRelease {
+            await updateManager.startInAppUpdate(release: release)
+        } else {
+            await updateManager.checkForUpdates(manual: true)
+        }
     }
     
     private func formatBytes(_ bytes: Int64) -> String {

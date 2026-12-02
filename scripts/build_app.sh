@@ -257,7 +257,7 @@ echo "🔐 Generating SHA256 distribution checksums..."
 (cd "${BUILD_DIR}" && shasum -a 256 "$(basename "${DIST_DMG}")" "$(basename "${DIST_ARCHIVE}")") > "${SHA_FILE}"
 cat "${SHA_FILE}"
 
-if [ -z "${APEX_SKIP_LOCAL_INSTALL:-}" ] && [ -d "/Applications" ]; then
+if [ "${APEX_INSTALL_LOCAL:-0}" = "1" ] && [ "${APEX_SKIP_LOCAL_INSTALL:-0}" != "1" ] && [ -d "/Applications" ]; then
     echo "📲 Updating local /Applications/AetherTerm.app..."
     if [ -d "/Applications/AetherTerm.app" ]; then
         BACKUP_DIR="${BUILD_DIR}/installed-backup-$(date +%Y%m%d%H%M%S)"
@@ -267,10 +267,12 @@ if [ -z "${APEX_SKIP_LOCAL_INSTALL:-}" ] && [ -d "/Applications" ]; then
         python3 scripts/prune_build_artifacts.py --installed-backups-only
     fi
     cp -R "${APP_DIR}" "/Applications/AetherTerm.app"
+else
+    echo "⏭️  Skipped local /Applications/AetherTerm.app install (set APEX_INSTALL_LOCAL=1 to install locally)."
 fi
 
 echo "✅ Build & Signed Packaging complete!"
-echo "📍 Application: ${APP_DIR} (and /Applications/AetherTerm.app)"
+echo "📍 Application: ${APP_DIR}"
 echo "📍 Tarball:     ${DIST_ARCHIVE}"
 if [ -f "${DIST_DMG}" ]; then
     echo "📍 Disk Image:  ${DIST_DMG}"

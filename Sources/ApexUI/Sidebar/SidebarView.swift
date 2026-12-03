@@ -13,15 +13,31 @@ public enum SidebarSmartFilter: String, CaseIterable, Identifiable, Sendable {
     case staging = "STAGING"
     case dev = "DEV"
 
+    public static let primaryFilters: [SidebarSmartFilter] = [.all, .pinned, .recent, .online]
+    public static let environmentFilters: [SidebarSmartFilter] = [.prod, .staging, .dev]
+
     public var id: String { rawValue }
 
-    var iconName: String? {
+    public var isEnvironmentFilter: Bool {
+        Self.environmentFilters.contains(self)
+    }
+
+    var shortLabel: String {
         switch self {
-        case .all: return nil
-        case .pinned: return "pin.fill"
-        case .recent: return "clock.arrow.circlepath"
-        case .online: return "circle.fill"
-        case .prod, .staging, .dev: return nil
+        case .prod: return "PROD"
+        case .staging: return "STG"
+        case .dev: return "DEV"
+        default: return rawValue
+        }
+    }
+
+    @MainActor
+    var tintColor: Color {
+        switch self {
+        case .prod: return ApexStyle.error
+        case .staging: return ApexStyle.warning
+        case .dev: return ApexStyle.accent
+        default: return ApexStyle.accent
         }
     }
 }
@@ -49,6 +65,7 @@ public struct SidebarView: View {
     
     @State private var searchFilter = ""
     @State private var smartFilter: SidebarSmartFilter = .all
+    @State private var hoveredSmartFilter: SidebarSmartFilter?
     @State private var quickConnectInput = ""
     @State private var quickConnectError: String?
     @FocusState private var isQuickConnectFocused: Bool
@@ -183,6 +200,7 @@ public struct SidebarView: View {
                 .padding(.bottom, ApexStyle.s2)
 
             smartFilterBar
+                .padding(.horizontal, ApexStyle.s4)
                 .padding(.bottom, ApexStyle.s2)
             
             Divider()
@@ -681,23 +699,141 @@ public struct SidebarView: View {
 
     @ViewBuilder
     private var smartFilterBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 5) {
-                ForEach(SidebarSmartFilter.allCases) { filter in
-                    ApexPillButton(
-                        title: filter.rawValue,
-                        icon: filter.iconName,
-                        isSelected: smartFilter == filter,
-                        count: countForSmartFilter(filter)
-                    ) {
-                        smartFilter = filter
+        HStack(spacing: ApexStyle.sCompact) {
+            HStack(spacing: 2) {
+                ForEach(SidebarSmartFilter.primaryFilters) { filter in
+                    let isSelected = smartFilter == filter
+                    let isHovered = hoveredSmartFilter == filter
+                    let filterCount = countForSmartFilter(filter)
+                    Button {
+                        withAnimation(ApexStyle.springSnappy) {
+                            smartFilter = filter
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            if filter == .online, (filterCount ?? 0) > 0 {
+                                Circle()
+                                    .fill(ApexStyle.success)
+                                    .frame(width: 5, height: 5)
+                            }
+                            Text(filter.rawValue)
+                                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .background(
+                            RoundedRectangle(cornerRadius: max(4, ApexStyle.controlRadius - 2))
+                                .fill(
+                                    isSelected
+                                        ? ApexStyle.accent.opacity(0.16)
+                                        : (isHovered ? ApexStyle.primary.opacity(0.06) : Color.clear)
+                                )
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: max(4, ApexStyle.controlRadius - 2))
+                                .stroke(isSelected ? ApexStyle.accent.opacity(0.35) : Color.clear, lineWidth: 0.75)
+                        )
+                        .foregroundColor(
+                            isSelected
+                                ? ApexStyle.accent
+                                : (isHovered ? ApexStyle.primary : ApexStyle.secondary)
+                        )
                     }
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        hoveredSmartFilter = hovering ? filter : (hoveredSmartFilter == filter ? nil : hoveredSmartFilter)
+                    }
+                    .help(filterCount.map { "\(filter.rawValue) (\($0))" } ?? filter.rawValue)
                     .accessibilityLabel("筛选会话：\(filter.rawValue)")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
-            .padding(.horizontal, ApexStyle.s4)
-            .padding(.vertical, 1)
+            .padding(2)
+            .frame(maxWidth: .infinity)
+            .frame(height: 24)
+            .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
+            .overlay(
+                RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
+                    .stroke(ApexStyle.border.opacity(0.7), lineWidth: 0.75)
+            )
+
+            Menu {
+                Button {
+                    withAnimation(ApexStyle.springSnappy) {
+                        if smartFilter.isEnvironmentFilter {
+                            smartFilter = .all
+                        }
+                    }
+                } label: {
+                    HStack {
+                        Text("全部环境")
+                        if !smartFilter.isEnvironmentFilter {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+
+                Divider()
+
+                ForEach(SidebarSmartFilter.environmentFilters) { envFilter in
+                    let envCount = countForSmartFilter(envFilter)
+                    Button {
+                        withAnimation(ApexStyle.springSnappy) {
+                            smartFilter = envFilter
+                        }
+                    } label: {
+                        HStack {
+                            if smartFilter == envFilter {
+                                Image(systemName: "checkmark")
+                            }
+                            Text(envCount.map { "\(envFilter.rawValue) (\($0))" } ?? envFilter.rawValue)
+                        }
+                    }
+                }
+            } label: {
+                let isEnvActive = smartFilter.isEnvironmentFilter
+                let activeTint = smartFilter.tintColor
+                HStack(spacing: 3) {
+                    if isEnvActive {
+                        Circle()
+                            .fill(activeTint)
+                            .frame(width: 5, height: 5)
+                        Text(smartFilter.shortLabel)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .lineLimit(1)
+                    } else {
+                        Image(systemName: "line.3.horizontal.decrease")
+                            .font(.system(size: 9.5, weight: .medium))
+                        Text("环境")
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 7.5, weight: .semibold))
+                        .opacity(0.75)
+                }
+                .foregroundColor(isEnvActive ? activeTint : ApexStyle.secondary)
+                .padding(.horizontal, 7)
+                .frame(height: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
+                        .fill(isEnvActive ? activeTint.opacity(0.14) : ApexStyle.subtleSurface)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
+                        .stroke(isEnvActive ? activeTint.opacity(0.45) : ApexStyle.border.opacity(0.7), lineWidth: 0.75)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize(horizontal: true, vertical: false)
+            .help("按环境等级筛选 (PROD / STAGING / DEV)")
+            .accessibilityLabel("按环境筛选会话")
         }
+        .frame(height: 24)
     }
 
     private func countForSmartFilter(_ filter: SidebarSmartFilter) -> Int? {

@@ -164,17 +164,40 @@ final class V32OpsWorkflowTests: XCTestCase {
         _ = WorkspaceView.saveTemporarySession(quickSession, to: store)
         XCTAssertEqual(store.sessions.count, countBefore)
 
-        // Render smoke check for SidebarView with smart filter & Quick Connect bar
+        // Smart filter partition & zero-clipping single-row layout invariants
+        XCTAssertEqual(SidebarSmartFilter.primaryFilters, [.all, .pinned, .recent, .online])
+        XCTAssertEqual(SidebarSmartFilter.environmentFilters, [.prod, .staging, .dev])
+        XCTAssertFalse(SidebarSmartFilter.all.isEnvironmentFilter)
+        XCTAssertTrue(SidebarSmartFilter.prod.isEnvironmentFilter)
+        XCTAssertTrue(SidebarSmartFilter.staging.isEnvironmentFilter)
+        XCTAssertTrue(SidebarSmartFilter.dev.isEnvironmentFilter)
+
+        // Render check for SidebarView at narrow (220pt) and default (260pt) widths without horizontal overflow
         let sidebar = SidebarView(
             store: store,
             selectedSession: .constant(nil),
             onConnect: { _ in },
             initialConnectedSessionIDs: onlineIDs
         )
-        let host = NSHostingView(rootView: sidebar.apexTheme())
-        host.frame = NSRect(x: 0, y: 0, width: 240, height: 480)
-        host.layoutSubtreeIfNeeded()
-        XCTAssertGreaterThan(host.subviews.count, 0)
+        for targetWidth in [CGFloat(220), CGFloat(260)] {
+            let host = NSHostingView(rootView: sidebar.apexTheme())
+            host.frame = NSRect(x: 0, y: 0, width: targetWidth, height: 480)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(host.subviews.count, 0)
+            XCTAssertLessThanOrEqual(host.fittingSize.width, 260, "Sidebar must fit cleanly without horizontal overflow at width \(targetWidth)")
+        }
+
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let sidebarSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/ApexUI/Sidebar/SidebarView.swift"),
+            encoding: .utf8
+        )
+        XCTAssertFalse(sidebarSource.contains("ScrollView(.horizontal"), "smartFilterBar must not horizontally scroll/clip filter pills")
+        XCTAssertTrue(sidebarSource.contains("SidebarSmartFilter.primaryFilters"))
+        XCTAssertTrue(sidebarSource.contains("SidebarSmartFilter.environmentFilters"))
     }
 
     // MARK: - TC-V32-15: BatchOutputClusterer Normalization, Baseline Diff & Tunnel Summary Formatting

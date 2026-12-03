@@ -2,6 +2,29 @@
 
 本项目的版本记录严格遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 与 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/) 规范。
 
+## [v1.32.2] - 2026-12-03 (Build 2026120301)
+
+### ⚡️ 体验优化 (Improvements)
+- **重构侧边栏智能筛选栏，消除窄窗右侧截断 (`SidebarView`, `SidebarSmartFilter`, `V32OpsWorkflowTests`)**：
+  - 将原先横向滚动易在窄侧栏中被右边缘裁切的 7 颗胶囊按钮重构为单行原生布局：左侧为 4 项自适应等宽分段控制器（`全部 / 置顶 / 最近 / 在线`，仅在存在活跃在线会话时显示极简绿点指示，移除突兀黑圆点），右侧为独立紧凑「环境」分级下拉菜单（支持切换 `全部环境 / PROD / STAGING / DEV`，激活时呈现对应环境色点与紧凑徽章 `PROD / STG / DEV`）；
+  - 与搜索框及快速直连栏严格对齐 `ApexStyle.s4` (16pt) 统一边距网格与 `24pt` 控件高度，保证 `220pt~260pt` 侧栏宽度下零横向溢出；
+  - 补充 `V32OpsWorkflowTests` 宽/窄双宽度布局与 `ScrollView(.horizontal)` 防回退源码断言。
+
+### 🧪 质量门禁与性能对比 (Verification & Benchmarks)
+- **全量自动化测试与 Tart VM 真机链路验证 (`./scripts/test_vm_acceptance.sh`)**：
+  - `ApexSSHTests` **735 项**（含 6 项环境条件跳过）、**0 失败**，含 **Tart VM (`macos27`) 真实 SSH/SFTP/监控集成测试 10/10 全部通过**；
+  - `ApexCoreTests` **110 项全部通过**（0 失败），全量总计 **845 项** XCTest 零失败；
+  - `V32*` 专项门禁 **27/27 全部通过**（`V321UpdaterSignatureTests` 4 项、`V32MonitorAndReconnectTests` 6 项、`V32OpsWorkflowTests` 3 项、`V32TerminalReflowAndShellTests` 9 项、`V32TriggerAndURLSecurityTests` 5 项），`RG-08 ~ RG-13` 全绿；Swift 6 `-warnings-as-errors` 零警告。
+- **8 大 Release 性能基准测试 (`FullPerformanceBenchmarkTests`, 8/8 通过)**：
+  - `[Benchmark 1]` RingBuffer 写入吞吐：`1,777,022 行/秒`（`179.64 MB/秒`）
+  - `[Benchmark 2]` ANSI / TrueColor 颜色解析：`403,869 spans/秒`
+  - `[Benchmark 3]` 内存水位与驻留集（RSS）：Release 峰值 `101.09 MB`（符合 `≤ 250 MB` 门禁）
+  - `[Benchmark 4]` 16 线程并发写入吞吐：`1,848,424 writes/秒`
+  - `[Benchmark 5]` 64 核 Linux 无代理指标解析：`371,194 次/秒`
+  - `[Benchmark 6]` OpenSSH 500 主机集群解析：`151,883 hosts/秒`
+  - `[Benchmark 7]` SFTP 100 任务并发调度：`1,019 tasks/秒`
+  - `[Benchmark 8]` 终端物理按键直通延迟：`7.25 微秒 (μs)`
+
 ## [v1.32.1] - 2026-12-02 (Build 2026120201)
 
 ### 🐞 问题修复 (Bug Fixes)

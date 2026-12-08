@@ -84,7 +84,7 @@ public struct AboutView: View {
                 // Tech badges
                 HStack(spacing: 10) {
                     techBadge(icon: "bolt.fill", title: Self.isArm64Architecture ? "Apple Silicon" : "Intel x86_64", color: ApexStyle.warning)
-                    techBadge(icon: "display", title: "Metal 120Hz", color: ApexStyle.accent)
+                    techBadge(icon: "display", title: "CoreText 120Hz", color: ApexStyle.accent)
                     techBadge(icon: "lock.shield.fill", title: "Native SSH / SFTP", color: ApexStyle.success)
                     techBadge(icon: "swift", title: "Swift 6 Native", color: ApexStyle.error)
                 }

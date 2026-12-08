@@ -58,14 +58,51 @@ final class V32TerminalReflowAndShellTests: XCTestCase {
         XCTAssertGreaterThan(pid, 0)
         defer { close(master) }
 
-        usleep(180_000)
-        let payload = Array(input.utf8)
-        _ = payload.withUnsafeBytes { ptr in
-            write(master, ptr.baseAddress, ptr.count)
-        }
-
         var collected = Data()
         var buf = [UInt8](repeating: 0, count: 4096)
+        // Wait for the interactive shell to print its initial prompt and enter line-editing (~ICANON)
+        // so single-line payloads > MAX_CANON (1024 bytes on macOS PTYs) are never truncated.
+        let startupDeadline = Date().addingTimeInterval(1.0)
+        while Date() < startupDeadline {
+            var pfd = pollfd(fd: master, events: Int16(POLLIN), revents: 0)
+            if poll(&pfd, 1, 40) > 0 {
+                let n = read(master, &buf, buf.count)
+                if n > 0 {
+                    collected.append(contentsOf: buf[0..<n])
+                    var tios = termios()
+                    if tcgetattr(master, &tios) == 0 && (tios.c_lflag & tcflag_t(ICANON)) == 0 {
+                        break
+                    }
+                } else {
+                    break
+                }
+            } else {
+                var tios = termios()
+                if tcgetattr(master, &tios) == 0 && (tios.c_lflag & tcflag_t(ICANON)) == 0 && !collected.isEmpty {
+                    break
+                }
+            }
+        }
+        usleep(30_000)
+
+        // Write input in small chunks while draining PTY echo to avoid kernel input buffer overflow.
+        let payload = Array(input.utf8)
+        var offset = 0
+        while offset < payload.count {
+            let chunkEnd = min(offset + 256, payload.count)
+            _ = payload[offset..<chunkEnd].withUnsafeBytes { ptr in
+                write(master, ptr.baseAddress, ptr.count)
+            }
+            offset = chunkEnd
+            var pfd = pollfd(fd: master, events: Int16(POLLIN), revents: 0)
+            if poll(&pfd, 1, 15) > 0 {
+                let n = read(master, &buf, buf.count)
+                if n > 0 {
+                    collected.append(contentsOf: buf[0..<n])
+                }
+            }
+        }
+
         let deadline = Date().addingTimeInterval(3.0)
         while Date() < deadline {
             var pfd = pollfd(fd: master, events: Int16(POLLIN), revents: 0)
@@ -87,8 +124,15 @@ final class V32TerminalReflowAndShellTests: XCTestCase {
             }
         }
         var status: Int32 = 0
-        _ = kill(pid, SIGTERM)
-        _ = waitpid(pid, &status, 0)
+        if waitpid(pid, &status, WNOHANG) == 0 {
+            // Interactive shells ignore SIGTERM; send SIGHUP then SIGKILL fallback so waitpid cannot deadlock.
+            _ = kill(pid, SIGHUP)
+            usleep(100_000)
+            if waitpid(pid, &status, WNOHANG) == 0 {
+                _ = kill(pid, SIGKILL)
+            }
+            _ = waitpid(pid, &status, 0)
+        }
         return String(decoding: collected, as: UTF8.self)
     }
 

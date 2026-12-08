@@ -845,6 +845,10 @@ public final class NativeTerminalView: NSTextView {
                 normalModeSnapshot = nil
                 clearFind()
                 textStorage?.setAttributedString(NSAttributedString())
+                if let oldBuffer = oldValue, didAttachQueryResponseHook {
+                    oldBuffer.onTerminalQueryResponse = nil
+                    didAttachQueryResponseHook = false
+                }
                 if let buffer = ringBuffer {
                     attachTriggerHooks(to: buffer)
                 }
@@ -878,6 +882,7 @@ public final class NativeTerminalView: NSTextView {
     private var findResyncTask: Task<Void, Never>? = nil
     private var pendingDimensions: (cols: Int, rows: Int)?
     private var lastPromptNavigationLine: Int? = nil
+    private var didAttachQueryResponseHook: Bool = false
     private let autoResponseLock = NSLock()
     nonisolated(unsafe) private var _cachedTriggerAutoResponseEnabled: Bool = false
     
@@ -916,6 +921,21 @@ public final class NativeTerminalView: NSTextView {
                 } else {
                     Task { @MainActor [weak self] in
                         self?.deliverTriggerSendResponse(responseText)
+                    }
+                }
+            }
+        }
+        if buffer.onTerminalQueryResponse == nil {
+            didAttachQueryResponseHook = true
+            buffer.onTerminalQueryResponse = { [weak self] response in
+                guard let data = response.data(using: .utf8) else { return }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.onInput?(data)
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.onInput?(data)
                     }
                 }
             }
@@ -1665,6 +1685,10 @@ public final class NativeTerminalView: NSTextView {
         if let settingsObserver {
             NotificationCenter.default.removeObserver(settingsObserver)
             self.settingsObserver = nil
+        }
+        if let oldBuffer = ringBuffer, didAttachQueryResponseHook {
+            oldBuffer.onTerminalQueryResponse = nil
+            didAttachQueryResponseHook = false
         }
         ringBuffer?.onUpdate = nil
         ringBuffer = nil
@@ -2678,6 +2702,59 @@ public final class NativeTerminalView: NSTextView {
             super.keyDown(with: event)
             return
         }
+
+        // 0.5 Kitty Keyboard Protocol & xterm modifyOtherKeys encoding (when active on current screen)
+        if let buffer = ringBuffer,
+           !buffer.kittyKeyboardFlags.isEmpty || buffer.modifyOtherKeysMode != .disabled {
+            let kittyFlags = buffer.kittyKeyboardFlags
+            let mokMode = buffer.modifyOtherKeysMode
+            let hasMarked = hasMarkedText()
+
+            if event.keyCode == 53 { // ESC
+                if hasMarked {
+                    inputContext?.discardMarkedText()
+                    unmarkText()
+                }
+                if let sv = self.enclosingScrollView as? NativeTerminalScrollView, !sv.searchBarOverlay.isHidden {
+                    sv.hideFindBar()
+                    return
+                }
+                if buffer.isInAlternateScreen || !hasMarked {
+                    let input = KittyKeyInput(
+                        key: .escape,
+                        modifiers: Self.kittyModifiers(from: event.modifierFlags),
+                        eventType: event.isARepeat ? .repeat : .press
+                    )
+                    if let encoded = buffer.encodeKittyKey(input, optionAsMeta: Self.isOptionAsMetaEnabled()),
+                       let data = encoded.data(using: .utf8) {
+                        onInput?(data)
+                        return
+                    }
+                } else {
+                    return
+                }
+            }
+
+            if !hasMarked {
+                let isFunctional = KittyKey.fromMacKeyCode(event.keyCode) != nil
+                let hasCtrl = event.modifierFlags.contains(.control)
+                let hasOpt = event.modifierFlags.contains(.option)
+                let hasShiftSpaceInMok2 = (mokMode == .allModified && event.modifierFlags.contains(.shift) && event.keyCode == 49)
+                let shouldHandleViaKitty = isFunctional
+                    || hasCtrl
+                    || (!kittyFlags.isEmpty && (hasOpt || kittyFlags.contains(.reportAllKeys)))
+                    || (mokMode != .disabled && hasOpt && Self.isOptionAsMetaEnabled())
+                    || hasShiftSpaceInMok2
+
+                if shouldHandleViaKitty,
+                   let input = makeKittyKeyInput(for: event, eventType: event.isARepeat ? .repeat : .press),
+                   let encoded = buffer.encodeKittyKey(input, optionAsMeta: Self.isOptionAsMetaEnabled()),
+                   let data = encoded.data(using: .utf8) {
+                    onInput?(data)
+                    return
+                }
+            }
+        }
         
         // 1. Handle Ctrl key combinations: Ctrl+C, Ctrl+D, Ctrl+Z, Ctrl+L, Ctrl+[, Ctrl+/, etc. (HIGHEST PRIORITY)
         if event.modifierFlags.contains(.control),
@@ -2761,6 +2838,98 @@ public final class NativeTerminalView: NSTextView {
         
         // 5. Fallback to interpretKeyEvents
         self.interpretKeyEvents([event])
+    }
+
+    override public func keyUp(with event: NSEvent) {
+        if let buffer = ringBuffer,
+           buffer.kittyKeyboardFlags.contains(.reportEvents),
+           !hasMarkedText(),
+           !event.modifierFlags.contains(.command),
+           let input = makeKittyKeyInput(for: event, eventType: .release),
+           let encoded = buffer.encodeKittyKey(input, optionAsMeta: Self.isOptionAsMetaEnabled()),
+           let data = encoded.data(using: .utf8) {
+            onInput?(data)
+            return
+        }
+        super.keyUp(with: event)
+    }
+
+    private static func kittyModifiers(from flags: NSEvent.ModifierFlags) -> KittyKeyModifiers {
+        var mods = KittyKeyModifiers()
+        if flags.contains(.shift) { mods.insert(.shift) }
+        if flags.contains(.option) { mods.insert(.alt) }
+        if flags.contains(.control) { mods.insert(.control) }
+        if flags.contains(.capsLock) { mods.insert(.capsLock) }
+        return mods
+    }
+
+    private func makeKittyKeyInput(
+        for event: NSEvent,
+        eventType: KittyKeyEventType
+    ) -> KittyKeyInput? {
+        let mods = Self.kittyModifiers(from: event.modifierFlags)
+        if let specialKey = KittyKey.fromMacKeyCode(event.keyCode) {
+            let assocText: String?
+            if eventType != .release,
+               !event.modifierFlags.contains(.control),
+               !event.modifierFlags.contains(.option),
+               let chars = event.characters,
+               !chars.isEmpty {
+                assocText = chars
+            } else {
+                assocText = nil
+            }
+            return KittyKeyInput(
+                key: specialKey,
+                modifiers: mods,
+                eventType: eventType,
+                associatedText: assocText
+            )
+        }
+
+        let baseScalarValue: UInt32?
+        if let scalar = event.charactersIgnoringModifiers?.unicodeScalars.first {
+            baseScalarValue = scalar.value
+        } else if event.keyCode == 49 {
+            baseScalarValue = 0x20
+        } else {
+            baseScalarValue = nil
+        }
+
+        guard let scalarValue = baseScalarValue else {
+            return nil
+        }
+
+        var shiftedKey: UInt32?
+        if event.modifierFlags.contains(.shift),
+           let shiftedScalar = (event.characters(byApplyingModifiers: [.shift]) ?? event.characters)?.unicodeScalars.first,
+           shiftedScalar.value >= 0x20,
+           shiftedScalar.value != 0x7F {
+            shiftedKey = shiftedScalar.value
+        }
+
+        let baseLayoutScalar = (scalarValue >= 0x41 && scalarValue <= 0x5A) ? (scalarValue + 32) : scalarValue
+
+        let assocText: String?
+        if eventType != .release,
+           !event.modifierFlags.contains(.control),
+           !event.modifierFlags.contains(.option),
+           let chars = event.characters,
+           !chars.isEmpty,
+           chars.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F }) {
+            assocText = chars
+        } else {
+            assocText = nil
+        }
+
+        return KittyKeyInput(
+            key: .unicode(scalarValue),
+            modifiers: mods,
+            eventType: eventType,
+            shiftedKey: shiftedKey,
+            baseLayoutKey: baseLayoutScalar,
+            associatedText: assocText
+        )
     }
     
     private func specialKeySequence(for event: NSEvent) -> String? {

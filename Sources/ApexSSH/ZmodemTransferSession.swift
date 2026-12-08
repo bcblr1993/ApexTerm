@@ -121,6 +121,8 @@ public struct ZmodemStreamDetector: Sendable {
 
     public init() {}
 
+    public var hasPendingBytes: Bool { !pending.isEmpty }
+
     public mutating func reset() {
         pending.removeAll(keepingCapacity: false)
     }
@@ -427,6 +429,10 @@ public final class ZmodemTransferSession: Sendable {
                 return true
             }
         }
+    }
+
+    public var hasPendingDetectorBytes: Bool {
+        state.withLock { $0.detector.hasPendingBytes }
     }
 
     /// Consumes incoming bytes from the remote PTY.

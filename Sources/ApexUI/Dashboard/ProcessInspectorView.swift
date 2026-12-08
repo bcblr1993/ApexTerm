@@ -10,6 +10,7 @@ public struct ProcessInspectorView: View {
     public let sshClient: SSHSessionProtocol?
     @Binding public var isPresented: Bool
     public var onOpenContainerShell: ((Session, String) -> Void)? = nil
+    public var onOpenPodShell: ((Session, String) -> Void)? = nil
     
     @State private var processes: [ProcessDetailItem] = []
     @State private var services: [SystemdServiceItem] = []
@@ -38,6 +39,7 @@ public struct ProcessInspectorView: View {
         case processes = "活跃进程"
         case containers = "容器"
         case listeningPorts = "监听端口"
+        case kubernetes = "Kubernetes"
 
         public var id: String { rawValue }
     }
@@ -55,12 +57,14 @@ public struct ProcessInspectorView: View {
         session: Session,
         sshClient: SSHSessionProtocol?,
         isPresented: Binding<Bool>,
-        onOpenContainerShell: ((Session, String) -> Void)? = nil
+        onOpenContainerShell: ((Session, String) -> Void)? = nil,
+        onOpenPodShell: ((Session, String) -> Void)? = nil
     ) {
         self.session = session
         self.sshClient = sshClient
         self._isPresented = isPresented
         self.onOpenContainerShell = onOpenContainerShell
+        self.onOpenPodShell = onOpenPodShell
     }
     
     public var body: some View {
@@ -81,7 +85,7 @@ public struct ProcessInspectorView: View {
             
             Divider()
             
-            // Main Process, Container, or Listening Ports Table
+            // Main Process, Container, Listening Ports, or Kubernetes Table
             switch inspectorMode {
             case .processes:
                 processTable
@@ -89,6 +93,18 @@ public struct ProcessInspectorView: View {
                 containersTable
             case .listeningPorts:
                 listeningPortsTable
+            case .kubernetes:
+                KubernetesOpsView(
+                    sshClient: sshClient,
+                    searchText: searchText,
+                    onOpenPodShell: { execCommand in
+                        isPresented = false
+                        onOpenPodShell?(session, execCommand)
+                    },
+                    onStatusFeedback: { feedback in
+                        statusFeedback = feedback
+                    }
+                )
             }
             
             Divider()
@@ -299,6 +315,7 @@ public struct ProcessInspectorView: View {
             Text("活跃进程 (\(processes.count))").monospacedDigit().tag(InspectorMode.processes)
             Text("容器 (\(containers.count))").monospacedDigit().tag(InspectorMode.containers)
             Text("监听端口 (\(listeningPorts.count))").monospacedDigit().tag(InspectorMode.listeningPorts)
+            Text(L10n.k8sTabTitle).tag(InspectorMode.kubernetes)
         }
         .pickerStyle(.segmented)
         .labelsHidden()
@@ -372,7 +389,7 @@ public struct ProcessInspectorView: View {
                     .foregroundColor(ApexStyle.secondary)
             }
             .fixedSize(horizontal: true, vertical: false)
-        } else {
+        } else if inspectorMode == .listeningPorts {
             let publicCount = filteredListeningPorts.filter(\.isPubliclyExposed).count
             HStack(spacing: 6) {
                 Circle()
@@ -381,6 +398,17 @@ public struct ProcessInspectorView: View {
                 Text("公网/全网卡暴露: \(publicCount) 项")
                     .font(.system(size: 11, weight: .medium))
                     .monospacedDigit()
+                    .lineLimit(1)
+                    .foregroundColor(ApexStyle.secondary)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+        } else {
+            HStack(spacing: 6) {
+                Image(systemName: "square.stack.3d.up")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(ApexStyle.accent)
+                Text(L10n.k8sToolbarHint)
+                    .font(.system(size: 11, weight: .medium))
                     .lineLimit(1)
                     .foregroundColor(ApexStyle.secondary)
             }
@@ -674,6 +702,7 @@ public struct ProcessInspectorView: View {
         case .processes: return "搜索 PID / 进程名 / 用户 / 参数..."
         case .containers: return "搜索容器名 / 镜像 / 端口 / 状态..."
         case .listeningPorts: return "搜索端口 / 进程 / 协议 / 公网..."
+        case .kubernetes: return L10n.k8sSearchPlaceholder
         }
     }
 
@@ -685,6 +714,8 @@ public struct ProcessInspectorView: View {
             return "共检测到 \(filteredContainers.count) 个容器 · 支持一键进入容器终端 (exec) 与查看日志"
         case .listeningPorts:
             return "共检测到 \(filteredListeningPorts.count) 个监听端口 · 支持一键生成本地端口转发隧道 (-L)"
+        case .kubernetes:
+            return L10n.k8sFooterSummary
         }
     }
 

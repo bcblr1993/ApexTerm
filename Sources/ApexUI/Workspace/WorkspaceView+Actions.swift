@@ -381,6 +381,18 @@ extension WorkspaceView {
         newTab.connect()
     }
 
+    func openExecShellTab(from hostSession: Session, execCommand: String, titleSuffix: String) {
+        var execSession = hostSession
+        execSession.initialWorkingDirectory = nil
+        execSession.startupCommand = execCommand
+        let client = SSHClientFactory.makeClient(for: execSession)
+        let newTab = TerminalTabItem(session: execSession, sshClient: client)
+        newTab.customTitle = "\(hostSession.name) · \(titleSuffix)"
+        activeTabs.append(newTab)
+        selectedTabId = newTab.id
+        newTab.connect()
+    }
+
     func clearActiveTerminalScrollback() {
         guard let tab = currentTab, let pane = tab.activePane ?? tab.panes.first else { return }
         guard !pane.ringBuffer.isInAlternateScreen else {

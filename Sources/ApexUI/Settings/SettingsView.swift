@@ -729,6 +729,13 @@ private struct SFTPSettingsTab: View {
                     Spacer()
                     Stepper("\(settings.maxConcurrentTransfers)", value: $settings.maxConcurrentTransfers, in: 1...8)
                 }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(L10n.zmodemEnabledLabel, isOn: $settings.zmodemEnabled)
+                    Text(L10n.zmodemEnabledDesc)
+                        .font(.caption)
+                        .foregroundColor(ApexStyle.secondary)
+                }
             } header: {
                 Text("传输设置")
             }

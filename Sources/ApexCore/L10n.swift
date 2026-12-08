@@ -326,4 +326,34 @@ public enum L10n {
     public static let dismissHint = "关闭提示"
     public static let closeWindowShortcutLabel = "关闭 (Esc / ⌘W)"
     public static let aboutDesignedForFooter = "专为 Mac 开发者与运维工程师打造"
+
+    // ZMODEM 终端文件传输
+    public static let zmodemEnabledLabel = "启用 ZMODEM 终端文件传输 (rz / sz)"
+    public static let zmodemEnabledDesc = "在远程 SSH 会话中自动识别 rz / sz 协议头，支持直接收发文件、断点续传与同名防覆盖重命名。"
+    public static let zmodemReceivingTitle = "正在通过 ZMODEM 接收"
+    public static let zmodemSendingTitle = "正在通过 ZMODEM 发送"
+    public static let zmodemHandshaking = "ZMODEM 正在握手..."
+    public static let zmodemAwaitingFileSelection = "等待选择要发送的文件 (rz)..."
+    public static let zmodemOpenPanelTitle = "选择要通过 ZMODEM (rz) 上传的文件"
+    public static let zmodemOpenPanelPrompt = "上传"
+    public static let zmodemCancelAction = "取消传输"
+    public static let zmodemDisabledToast = "ZMODEM 传输功能已在偏好设置中关闭"
+    public static let zmodemCancelledToast = "ZMODEM 传输已取消"
+    public static let zmodemOverwriteSafeHint = "同名文件将自动追加 (1)、(2) 后缀防覆盖"
+    public static let zmodemReceiveCompletedFormat = "ZMODEM 接收完成：%@"
+    public static let zmodemSendCompletedFormat = "ZMODEM 发送完成：%@"
+    public static let zmodemCompletedMultiFileFormat = "%@ 等 %d 个文件"
+    public static let zmodemFailedFormat = "ZMODEM 传输失败：%@"
+
+    // Kitty 键盘增强协议
+    public static let kittyKeyboardProtocolTitle = "Kitty 键盘增强协议"
+    public static let kittyKeyboardDisambiguateLabel = "已启用 Kitty 增强按键编码 (CSI u)"
+    public static let kittyKeyboardModifyOtherKeysLabel = "已启用 modifyOtherKeys 扩展编码"
+
+    // Kubernetes Pod 运维
+    public static let k8sTabTitle = "Kubernetes"
+    public static let k8sPodShellTabSuffix = "Pod 终端"
+    public static let k8sSearchPlaceholder = "搜索 Pod / 命名空间 / 节点 / IP / 容器..."
+    public static let k8sFooterSummary = "支持切换上下文与命名空间，一键进入 Pod 终端 (exec) 或查看日志"
+    public static let k8sToolbarHint = "kubectl 无代理运维"
 }

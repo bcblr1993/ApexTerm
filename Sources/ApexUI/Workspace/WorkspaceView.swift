@@ -724,6 +724,12 @@ public struct WorkspaceView: View {
                 showHUDToast(msg)
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: TerminalPaneItem.zmodemToastNotification)) { notif in
+            if let message = notif.userInfo?["message"] as? String {
+                let isWarning = (notif.userInfo?["isWarning"] as? Bool) ?? false
+                showHUDToast(message, isWarning: isWarning)
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: Self.executeSnippetNotification)) { notif in
             guard !AppLockManager.shared.isLocked else { return }
             if let snippet = notif.object as? Snippet {
@@ -863,15 +869,10 @@ public struct WorkspaceView: View {
                     sshClient: tab.activePane?.sshClient ?? tab.sshClient,
                     isPresented: $isProcessInspectorPresented,
                     onOpenContainerShell: { hostSession, execCommand in
-                        var containerSession = hostSession
-                        containerSession.initialWorkingDirectory = nil
-                        containerSession.startupCommand = execCommand
-                        let client = SSHClientFactory.makeClient(for: containerSession)
-                        let newTab = TerminalTabItem(session: containerSession, sshClient: client)
-                        newTab.customTitle = "\(hostSession.name) · 容器终端"
-                        activeTabs.append(newTab)
-                        selectedTabId = newTab.id
-                        newTab.connect()
+                        openExecShellTab(from: hostSession, execCommand: execCommand, titleSuffix: "容器终端")
+                    },
+                    onOpenPodShell: { hostSession, execCommand in
+                        openExecShellTab(from: hostSession, execCommand: execCommand, titleSuffix: L10n.k8sPodShellTabSuffix)
                     }
                 )
                 .apexTheme()
@@ -2001,6 +2002,51 @@ private struct PaneContainerView: View {
                             }
                         }
                     }
+
+                    if let zmodem = pane.zmodemProgress, !zmodem.phase.isTerminal {
+                        terminalTopBanner(borderColor: ApexStyle.accent.opacity(0.45)) {
+                            HStack(spacing: 10) {
+                                Image(systemName: zmodem.direction == .receive ? "arrow.down.circle.fill" : "arrow.up.circle.fill")
+                                    .foregroundColor(ApexStyle.accent)
+                                    .accessibilityHidden(true)
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Text(Self.zmodemBannerTitle(for: zmodem))
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundColor(ApexStyle.primary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Spacer(minLength: 4)
+                                        Text(Self.zmodemBannerStats(for: zmodem))
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .monospacedDigit()
+                                            .foregroundColor(ApexStyle.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    if let total = zmodem.totalBytes, total > 0 {
+                                        ProgressView(value: zmodem.fractionCompleted)
+                                            .progressViewStyle(.linear)
+                                            .frame(minWidth: 160)
+                                    } else {
+                                        ProgressView()
+                                            .progressViewStyle(.linear)
+                                            .frame(minWidth: 160)
+                                    }
+                                }
+
+                                ApexActionButton(
+                                    L10n.cancel,
+                                    tint: ApexStyle.error,
+                                    size: .small
+                                ) {
+                                    pane.cancelZmodemTransfer()
+                                }
+                                .fixedSize()
+                                .accessibilityLabel(L10n.zmodemCancelAction)
+                            }
+                        }
+                    }
                 }
                 .padding(.horizontal, ApexStyle.s4)
                 .padding(.top, hasMaximizedPill ? 48 : 12)
@@ -2042,6 +2088,36 @@ private struct PaneContainerView: View {
                     lineWidth: isBroadcastTarget ? 2.0 : 1.5
                 )
         )
+    }
+    private static func zmodemBannerTitle(for progress: ZmodemTransferProgress) -> String {
+        switch progress.phase {
+        case .awaitingFiles:
+            return L10n.zmodemAwaitingFileSelection
+        case .handshaking:
+            return L10n.zmodemHandshaking
+        case .transferring:
+            let prefix = progress.direction == .receive ? L10n.zmodemReceivingTitle : L10n.zmodemSendingTitle
+            if let file = progress.currentFileName, !file.isEmpty {
+                return "\(prefix)：\(file)"
+            }
+            return prefix
+        default:
+            return L10n.zmodemHandshaking
+        }
+    }
+
+    private static func zmodemBannerStats(for progress: ZmodemTransferProgress) -> String {
+        let transferred = ByteCountFormatter.string(fromByteCount: Int64(clamping: progress.bytesTransferred), countStyle: .file)
+        if let total = progress.totalBytes, total > 0 {
+            let totalStr = ByteCountFormatter.string(fromByteCount: Int64(clamping: total), countStyle: .file)
+            let pct = Int((progress.fractionCompleted * 100.0).rounded())
+            if progress.bytesPerSecond >= 1024 {
+                let speed = ByteCountFormatter.string(fromByteCount: Int64(progress.bytesPerSecond), countStyle: .file)
+                return "\(transferred) / \(totalStr) (\(pct)%) · \(speed)/s"
+            }
+            return "\(transferred) / \(totalStr) (\(pct)%)"
+        }
+        return transferred
     }
 }
 

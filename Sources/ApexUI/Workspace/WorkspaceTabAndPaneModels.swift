@@ -88,9 +88,120 @@ public final class TerminalPaneItem: Identifiable, ObservableObject {
     @Published public var dropTransferNotice: String? = nil
     @Published public var dropTransferIsError: Bool = false
     @Published public var isConnectionBannerDismissed: Bool = false
+    @Published public var zmodemProgress: ZmodemTransferProgress? = nil
+    public var onZmodemToast: ((String, Bool) -> Void)?
+    public var onZmodemSendFilePicker: ((@escaping ([URL]?) -> Void) -> Void)?
+    public static let zmodemToastNotification = Notification.Name("ApexTermZmodemToast")
     public var onWriteClipboard: (String) -> Void = { text in
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    public func startZmodemUpload(files: [URL]) throws {
+        guard !isTornDown, let nativeSSH = sshClient as? NativeSSHSession else { return }
+        try nativeSSH.startZmodemUpload(files: files)
+    }
+
+    public func cancelZmodemTransfer() {
+        guard !isTornDown else { return }
+        if let nativeSSH = sshClient as? NativeSSHSession {
+            nativeSSH.cancelZmodemTransfer()
+        }
+        zmodemProgress = nil
+    }
+
+    public func handleZmodemProgress(_ progress: ZmodemTransferProgress) {
+        guard !isTornDown else { return }
+        switch progress.phase {
+        case .idle:
+            zmodemProgress = nil
+        case .awaitingFiles, .handshaking, .transferring:
+            zmodemProgress = progress
+        case .completed:
+            zmodemProgress = nil
+            let summary = Self.formatZmodemCompletedSummary(progress)
+            let message = progress.direction == .receive
+                ? String(format: L10n.zmodemReceiveCompletedFormat, summary)
+                : String(format: L10n.zmodemSendCompletedFormat, summary)
+            emitZmodemToast(message, isError: false)
+        case .cancelled:
+            zmodemProgress = nil
+            emitZmodemToast(L10n.zmodemCancelledToast, isError: true)
+        case .failed(let reason):
+            zmodemProgress = nil
+            emitZmodemToast(String(format: L10n.zmodemFailedFormat, reason), isError: true)
+        }
+    }
+
+    public func handleZmodemSendRequested(_ header: ZmodemHeader) {
+        guard !isTornDown else { return }
+        let completion: ([URL]?) -> Void = { [weak self] selectedURLs in
+            guard let self, !self.isTornDown else { return }
+            guard let urls = selectedURLs, !urls.isEmpty else {
+                self.cancelZmodemTransfer()
+                return
+            }
+            do {
+                try self.startZmodemUpload(files: urls)
+            } catch {
+                let message = String(format: L10n.zmodemFailedFormat, error.localizedDescription)
+                self.emitZmodemToast(message, isError: true)
+                self.cancelZmodemTransfer()
+            }
+        }
+        if let customPicker = onZmodemSendFilePicker {
+            customPicker(completion)
+        } else {
+            Self.presentDefaultZmodemOpenPanel(completion: completion)
+        }
+    }
+
+    private func emitZmodemToast(_ message: String, isError: Bool) {
+        onZmodemToast?(message, isError)
+        NotificationCenter.default.post(
+            name: Self.zmodemToastNotification,
+            object: self.id,
+            userInfo: ["message": message, "isWarning": isError]
+        )
+    }
+
+    private static func formatZmodemCompletedSummary(_ progress: ZmodemTransferProgress) -> String {
+        let count = progress.completedFiles.count
+        if count <= 1 {
+            return progress.completedFiles.first?.filename
+                ?? progress.currentFileName
+                ?? "文件"
+        }
+        let firstName = progress.completedFiles.first?.filename ?? "文件"
+        return String(format: L10n.zmodemCompletedMultiFileFormat, firstName, count)
+    }
+
+    private static func presentDefaultZmodemOpenPanel(completion: @escaping ([URL]?) -> Void) {
+        guard NSApp != nil else {
+            completion(nil)
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.title = L10n.zmodemOpenPanelTitle
+        panel.prompt = L10n.zmodemOpenPanelPrompt
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.resolvesAliases = true
+
+        let handleResponse: (NSApplication.ModalResponse) -> Void = { response in
+            if response == .OK, !panel.urls.isEmpty {
+                completion(panel.urls)
+            } else {
+                completion(nil)
+            }
+        }
+
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+            panel.beginSheetModal(for: window, completionHandler: handleResponse)
+        } else {
+            handleResponse(panel.runModal())
+        }
     }
 
     public func handleOSC52WriteRequest(
@@ -212,11 +323,20 @@ public final class TerminalPaneItem: Identifiable, ObservableObject {
         ringBuffer.onOSC52WriteRequest = nil
         ringBuffer.onDesktopNotification = nil
         ringBuffer.onTriggerSendResponse = nil
+        ringBuffer.onTerminalQueryResponse = nil
         ringBuffer.isTriggerAutoResponseEnabled = nil
         ringBuffer.shellIntegration.onCommandCompleted = nil
         pendingOSC52Request = nil
         dropTransferNotice = nil
         dropTransferIsError = false
+        zmodemProgress = nil
+        onZmodemToast = nil
+        onZmodemSendFilePicker = nil
+        if let nativeSSH = sshClient as? NativeSSHSession {
+            nativeSSH.setZmodemProgressHandler(nil)
+            nativeSSH.setZmodemSendRequestHandler(nil)
+            nativeSSH.cancelZmodemTransfer()
+        }
         ringBuffer.finishStream()
         ringBuffer.clear()
         logger?.close()
@@ -263,6 +383,32 @@ public final class TerminalPaneItem: Identifiable, ObservableObject {
         ringBuffer.onOSC52WriteRequest = { [weak self] request in
             Task { @MainActor [weak self] in
                 self?.handleOSC52WriteRequest(request)
+            }
+        }
+        ringBuffer.onTerminalQueryResponse = { [weak self] response in
+            guard let data = response.data(using: .utf8) else { return }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    guard let self, !self.isTornDown else { return }
+                    self.sshClient.sendInputSync(data)
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isTornDown else { return }
+                    self.sshClient.sendInputSync(data)
+                }
+            }
+        }
+        if let nativeSSH = self.sshClient as? NativeSSHSession {
+            nativeSSH.setZmodemProgressHandler { [weak self] progress in
+                Task { @MainActor [weak self] in
+                    self?.handleZmodemProgress(progress)
+                }
+            }
+            nativeSSH.setZmodemSendRequestHandler { [weak self] header in
+                Task { @MainActor [weak self] in
+                    self?.handleZmodemSendRequested(header)
+                }
             }
         }
         self.sshClient.setOutputHandler { data in

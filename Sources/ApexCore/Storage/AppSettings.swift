@@ -111,6 +111,7 @@ public final class AppSettings: ObservableObject {
         static let sftpAutoSyncEnabled = "settings.sftp.autoSync"
         static let defaultDownloadDirectory = "settings.sftp.downloadDir"
         static let maxConcurrentTransfers = "settings.sftp.maxTransfers"
+        static let zmodemEnabled = "settings.terminal.zmodemEnabled"
         static let checkForUpdatesOnLaunch = "settings.updates.checkOnLaunch"
         static let isSessionLoggingEnabled = "settings.logging.enabled"
         static let sessionLogFormat = "settings.logging.format"
@@ -138,6 +139,23 @@ public final class AppSettings: ObservableObject {
     )
     public nonisolated static var isAutoShellIntegrationEnabledSync: Bool {
         autoShellIntegrationSyncLock.withLock { $0 }
+    }
+    private nonisolated static let zmodemEnabledSyncLock = OSAllocatedUnfairLock(
+        initialState: UserDefaults.standard.object(forKey: Keys.zmodemEnabled) != nil
+            ? UserDefaults.standard.bool(forKey: Keys.zmodemEnabled)
+            : true
+    )
+    public nonisolated static var isZmodemEnabledSync: Bool {
+        zmodemEnabledSyncLock.withLock { $0 }
+    }
+    private nonisolated static let defaultDownloadDirectorySyncLock = OSAllocatedUnfairLock(
+        initialState: UserDefaults.standard.string(forKey: Keys.defaultDownloadDirectory)
+            ?? (FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first?.path ?? "~/Downloads")
+    )
+    public nonisolated static var defaultDownloadDirectoryURLSync: URL {
+        let raw = defaultDownloadDirectorySyncLock.withLock { $0 }
+        let expanded = (raw as NSString).expandingTildeInPath
+        return URL(fileURLWithPath: expanded, isDirectory: true)
     }
     
     // MARK: - Notification
@@ -242,10 +260,22 @@ public final class AppSettings: ObservableObject {
         didSet { defaults.set(sftpAutoSyncEnabled, forKey: Keys.sftpAutoSyncEnabled) }
     }
     @Published public var defaultDownloadDirectory: String {
-        didSet { defaults.set(defaultDownloadDirectory, forKey: Keys.defaultDownloadDirectory) }
+        didSet {
+            let value = defaultDownloadDirectory
+            Self.defaultDownloadDirectorySyncLock.withLock { $0 = value }
+            defaults.set(value, forKey: Keys.defaultDownloadDirectory)
+        }
     }
     @Published public var maxConcurrentTransfers: Int {
         didSet { defaults.set(maxConcurrentTransfers, forKey: Keys.maxConcurrentTransfers) }
+    }
+    @Published public var zmodemEnabled: Bool {
+        didSet {
+            let value = zmodemEnabled
+            Self.zmodemEnabledSyncLock.withLock { $0 = value }
+            defaults.set(value, forKey: Keys.zmodemEnabled)
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        }
     }
     
     // Updates
@@ -391,7 +421,9 @@ public final class AppSettings: ObservableObject {
             ? defaults.bool(forKey: Keys.sftpAutoSyncEnabled)
             : true
             
-        self.defaultDownloadDirectory = defaults.string(forKey: Keys.defaultDownloadDirectory) ?? defaultDownloadPath
+        let resolvedDownloadDir = defaults.string(forKey: Keys.defaultDownloadDirectory) ?? defaultDownloadPath
+        self.defaultDownloadDirectory = resolvedDownloadDir
+        Self.defaultDownloadDirectorySyncLock.withLock { $0 = resolvedDownloadDir }
         
         self.isSessionLoggingEnabled = defaults.bool(forKey: Keys.isSessionLoggingEnabled)
         if let rawFormat = defaults.string(forKey: Keys.sessionLogFormat), let format = SessionLogFormat(rawValue: rawFormat) {
@@ -410,6 +442,12 @@ public final class AppSettings: ObservableObject {
             ? defaults.integer(forKey: Keys.maxConcurrentTransfers)
             : 3
         self.maxConcurrentTransfers = max(1, persistedTransfers)
+
+        let persistedZmodemEnabled = defaults.object(forKey: Keys.zmodemEnabled) != nil
+            ? defaults.bool(forKey: Keys.zmodemEnabled)
+            : true
+        self.zmodemEnabled = persistedZmodemEnabled
+        Self.zmodemEnabledSyncLock.withLock { $0 = persistedZmodemEnabled }
             
         self.checkForUpdatesOnLaunch = defaults.object(forKey: Keys.checkForUpdatesOnLaunch) != nil
             ? defaults.bool(forKey: Keys.checkForUpdatesOnLaunch)
@@ -475,6 +513,7 @@ public final class AppSettings: ObservableObject {
         sftpAutoSyncEnabled = true
         defaultDownloadDirectory = defaultDownloadPath
         maxConcurrentTransfers = 3
+        zmodemEnabled = true
         checkForUpdatesOnLaunch = true
         isSessionLoggingEnabled = false
         sessionLogFormat = .plainText

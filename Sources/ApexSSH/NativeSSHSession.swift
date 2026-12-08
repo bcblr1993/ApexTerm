@@ -110,6 +110,13 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     private var metricsHandler: (@Sendable (ServerMetricsSnapshot) -> Void)?
     private var directoryChangeHandler: (@Sendable (String) -> Void)?
     private var stateChangeHandler: (@Sendable (SSHConnectionState) -> Void)?
+    private var zmodemProgressHandler: (@Sendable (ZmodemTransferProgress) -> Void)?
+    private var zmodemSendRequestHandler: (@Sendable (ZmodemHeader) -> Void)?
+    private var zmodemSession: ZmodemTransferSession?
+    private var zmodemSessionDownloadDir: URL?
+    private var zmodemIdleFlushTimer: DispatchSourceTimer?
+    private var zmodemEnabledProvider: @Sendable () -> Bool = { AppSettings.isZmodemEnabledSync }
+    private var zmodemDownloadDirectoryProvider: @Sendable () -> URL = { AppSettings.defaultDownloadDirectoryURLSync }
     
     private var ptyMasterFd: Int32 = -1
     private var connectionLogFd: Int32 = -1
@@ -584,6 +591,150 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     
     public func setStateChangeHandler(_ handler: @Sendable @escaping (SSHConnectionState) -> Void) {
         stateLock.withLock { self.stateChangeHandler = handler }
+    }
+
+    public func setZmodemProgressHandler(_ handler: (@Sendable (ZmodemTransferProgress) -> Void)?) {
+        stateLock.withLock { self.zmodemProgressHandler = handler }
+    }
+
+    public func setZmodemSendRequestHandler(_ handler: (@Sendable (ZmodemHeader) -> Void)?) {
+        stateLock.withLock { self.zmodemSendRequestHandler = handler }
+    }
+
+    public func startZmodemUpload(files: [URL]) throws {
+        let zmodem = ensureZmodemSession()
+        try zmodem.startSending(files: files)
+    }
+
+    public func cancelZmodemTransfer() {
+        let zmodem = stateLock.withLock { self.zmodemSession }
+        zmodem?.cancel()
+    }
+
+    func configureZmodemForTesting(
+        isEnabled: @escaping @Sendable () -> Bool,
+        downloadDirectory: @escaping @Sendable () -> URL
+    ) {
+        let previous = stateLock.withLock { () -> ZmodemTransferSession? in
+            cancelZmodemIdleFlushTimerLocked()
+            zmodemEnabledProvider = isEnabled
+            zmodemDownloadDirectoryProvider = downloadDirectory
+            let prev = zmodemSession
+            zmodemSession = nil
+            zmodemSessionDownloadDir = nil
+            return prev
+        }
+        previous?.reset()
+    }
+
+    private func ensureZmodemSession() -> ZmodemTransferSession {
+        let targetDir = stateLock.withLock { zmodemDownloadDirectoryProvider }()
+        return stateLock.withLock {
+            if let existing = zmodemSession,
+               existing.isActive || existing.hasPendingDetectorBytes || zmodemSessionDownloadDir == targetDir {
+                return existing
+            }
+            let created = ZmodemTransferSession(
+                downloadDirectory: targetDir,
+                securityPolicy: .default,
+                onSendBytes: { [weak self] bytes in
+                    self?.sendInputSync(bytes)
+                },
+                onPassthroughBytes: nil,
+                onProgress: { [weak self] progress in
+                    let handler = self?.stateLock.withLock { self?.zmodemProgressHandler }
+                    handler?(progress)
+                },
+                onSendRequested: { [weak self] header in
+                    let handler = self?.stateLock.withLock { self?.zmodemSendRequestHandler }
+                    handler?(header)
+                }
+            )
+            zmodemSession = created
+            zmodemSessionDownloadDir = targetDir
+            return created
+        }
+    }
+
+    private func cancelZmodemIdleFlushTimerLocked() {
+        zmodemIdleFlushTimer?.cancel()
+        zmodemIdleFlushTimer = nil
+    }
+
+    private func scheduleZmodemIdleFlushTimer() {
+        let timer = DispatchSource.makeTimerSource(queue: inputQueue)
+        timer.schedule(deadline: .now() + .milliseconds(35))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let session: ZmodemTransferSession? = self.stateLock.withLock {
+                self.zmodemIdleFlushTimer = nil
+                return self.zmodemSession
+            }
+            guard let session, !session.isActive else { return }
+            let flushed = session.flushIdlePassthrough()
+            guard !flushed.isEmpty else { return }
+            let outHandler = self.stateLock.withLock { () -> (@Sendable (Data) -> Void)? in
+                self.alternateScreenTracker.consume(flushed)
+                return self.outputHandler
+            }
+            outHandler?(flushed)
+            self.parseOSC7DirectoryChange(data: flushed)
+        }
+        stateLock.withLock {
+            cancelZmodemIdleFlushTimerLocked()
+            zmodemIdleFlushTimer = timer
+        }
+        timer.resume()
+    }
+
+    private func resetZmodemOnTeardown() {
+        let session = stateLock.withLock { () -> ZmodemTransferSession? in
+            cancelZmodemIdleFlushTimerLocked()
+            return zmodemSession
+        }
+        session?.reset()
+    }
+
+    /// Processes incoming established-session PTY bytes for ZMODEM headers/transfers.
+    /// Maintains zero overhead and zero latency impact on normal output when idle and no ZMODEM marker byte is present.
+    func processIncomingPTYDataForZmodem(_ data: Data) -> Data {
+        guard !data.isEmpty else { return data }
+        let isEnabled = stateLock.withLock { zmodemEnabledProvider }()
+        if !isEnabled {
+            let existing = stateLock.withLock { () -> ZmodemTransferSession? in
+                cancelZmodemIdleFlushTimerLocked()
+                return zmodemSession
+            }
+            if let existing {
+                if existing.isActive {
+                    existing.cancel()
+                }
+                let flushed = existing.flushIdlePassthrough()
+                return flushed.isEmpty ? data : (flushed + data)
+            }
+            return data
+        }
+
+        let activeOrPending = stateLock.withLock { () -> Bool in
+            guard let s = zmodemSession else { return false }
+            return s.isActive || s.hasPendingDetectorBytes
+        }
+
+        if !activeOrPending,
+           !data.contains(ZmodemConstants.zpad),
+           !data.contains(ZmodemConstants.zdle) {
+            return data
+        }
+
+        let session = ensureZmodemSession()
+        let passthrough = session.consumeIncomingBytes(data)
+
+        if session.hasPendingDetectorBytes && !session.isActive {
+            scheduleZmodemIdleFlushTimer()
+        } else {
+            stateLock.withLock { cancelZmodemIdleFlushTimerLocked() }
+        }
+        return passthrough
     }
 
     private var currentResolvedPassword: String? {
@@ -1178,13 +1329,17 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                 let bytesRead = read(master, &buffer, buffer.count)
                 if bytesRead > 0 {
                     self.recordPTYActivity()
-                    let data = Data(buffer.prefix(bytesRead))
-                    let outHandler = self.stateLock.withLock { () -> (@Sendable (Data) -> Void)? in
-                        self.alternateScreenTracker.consume(data)
-                        return self.outputHandler
+                    let rawData = Data(buffer.prefix(bytesRead))
+                    let isEstablished = self.stateLock.withLock { self.isActiveAttemptEstablished }
+                    let data = isEstablished ? self.processIncomingPTYDataForZmodem(rawData) : rawData
+                    if !data.isEmpty {
+                        let outHandler = self.stateLock.withLock { () -> (@Sendable (Data) -> Void)? in
+                            self.alternateScreenTracker.consume(data)
+                            return self.outputHandler
+                        }
+                        outHandler?(data)
+                        self.parseOSC7DirectoryChange(data: data)
                     }
-                    outHandler?(data)
-                    self.parseOSC7DirectoryChange(data: data)
 
                     let promptAction: (kind: PTYPromptKind, secret: String?) = self.stateLock.withLock {
                         guard self.activeAttemptId == attemptId,
@@ -1193,7 +1348,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                               currentTracker.id == attemptId else {
                             return (.none, nil)
                         }
-                        let decoded = currentTracker.ptyPromptDecoder.decode(data)
+                        let decoded = currentTracker.ptyPromptDecoder.decode(rawData)
                         guard !decoded.isEmpty else { return (.none, nil) }
                         currentTracker.ptyPromptTail.append(decoded)
                         if currentTracker.ptyPromptTail.count > 1024 {
@@ -1345,6 +1500,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             }
             source.setCancelHandler { [weak self] in
                 if let self {
+                    self.resetZmodemOnTeardown()
                     self.endSessionActivityAssertion()
                     self.stateLock.withLock {
                         if self.ptyMasterFd == master { self.ptyMasterFd = -1 }
@@ -1926,6 +2082,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         }
 
         guard let bundle else { return }
+        resetZmodemOnTeardown()
         bundle.shellIntegrationTask?.cancel()
         bundle.fallbackTimer?.cancel()
         if let path = bundle.logPath {
@@ -2047,6 +2204,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             Self.stopCancelledProcess(monitorProc)
         }
         cancelPendingHandshakeOnDisconnect()
+        resetZmodemOnTeardown()
         self.connectionState = .disconnected
         endSessionActivityAssertion()
         let (pendingKeepAlive, pendingProbe, pendingShellIntegration) = stateLock.withLock {

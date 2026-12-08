@@ -9,7 +9,7 @@ Aether Native 系列的纯原生 SSH 终端与 SFTP 运维工作台。官网：[
 [![Platform](https://img.shields.io/badge/Platform-macOS%2014%2B-black?style=for-the-badge&logo=apple)](https://www.apple.com/macos/)
 [![Architecture](https://img.shields.io/badge/Arch-Apple%20Silicon%20(M--Series)-orange?style=for-the-badge&logo=apple)](https://www.apple.com/mac/)
 [![Language](https://img.shields.io/badge/Swift-6-F05138?style=for-the-badge&logo=swift)](https://swift.org)
-[![Rendering](https://img.shields.io/badge/Render-Metal%20%7C%20120Hz%20ProMotion-blue?style=for-the-badge)](https://developer.apple.com/metal/)
+[![Rendering](https://img.shields.io/badge/Render-CoreText%20%7C%20120Hz%20ProMotion-blue?style=for-the-badge)](https://developer.apple.com/documentation/coretext)
 [![License](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)](LICENSE)
 
 **专为 Apple Silicon 深度定制的下一代纯原生 SSH 远程运维工作台**
@@ -35,8 +35,9 @@ Aether Native 系列的纯原生 SSH 终端与 SFTP 运维工作台。官网：[
 
 ### 1. ⚡ 极致原生引擎与现代终端协议
 - **极速启动与超低内存**：纯原生 Apple Silicon 编译机器码，常驻内存约 **35MB**；
-- **防卡死环形缓冲与 120Hz 渲染**：零拷贝 `TerminalRingBuffer` 支持十万行级回滚与跨行光标回溯编辑，`cat` 大日志依然跟手；
+- **防卡死环形缓冲与 CoreText 120Hz 渲染**：零拷贝 `TerminalRingBuffer` 搭配 CoreText 120Hz 渲染引擎支持十万行级回滚与跨行光标回溯编辑，`cat` 大日志依然跟手；
 - **现代终端协议与交互增强**：
+  - **Kitty 键盘协议 & TUI 宽字符精确对齐**：支持 Kitty Keyboard Protocol 5 项标志位与主/备用屏隔离栈、`modifyOtherKeys` 兼容，以及 CJK / Variation Selector / ZWJ Emoji 宽字符与 TUI 框线零错位渲染；
   - **OSC 8 超链接与 `file:line[:col]` 智能跳转**：支持 `⌘+点击` 终端中的 OSC 8 链接与相对/绝对文件路径（自动解析当前工作目录并跳转定位行号）；
   - **OSC 133 命令块时间线与失败命令跳转**：提示符边界追踪、退出码与耗时徽章、命令块时间线弹窗及最近命令输出一键提取（`⌘⌥C`）；
   - **触发器引擎、正则查找与亮暗适配**：支持规则高亮、桌面通知与可选自动响应（默认关闭并带冷却防回声环保护），支持 `.*` 正则/`Aa` 大小写终端查找与 `SGR 2` 暗淡字效；
@@ -46,15 +47,15 @@ Aether Native 系列的纯原生 SSH 终端与 SFTP 运维工作台。官网：[
 ### 2. 📊 无侵入式实时监控、进程与容器运维
 - **零安装探针 (Agentless)**：远端无需部署守护进程，复用 SSH 轻量通道采集 CPU、内存、Swap、磁盘及网络吞吐；
 - **Swift Charts 动态仪表盘**：标题栏微型胶囊一键展开或钉住右侧分栏查看实时波形与历史曲线；
-- **进程、端口与容器/Systemd 运维**：内置 Top 进程检查器（支持核心进程保护与 SIGTERM/SIGKILL/SIGHUP）、监听端口扫描，以及无代理 **Docker / Podman 容器实时指标（CPU / 内存 / 网络 IO）** 与 **Systemd 服务日志 (`journalctl`)** 实时查看。
+- **进程、端口、容器与 Kubernetes 运维**：内置 Top 进程检查器（支持核心进程保护与 SIGTERM/SIGKILL/SIGHUP）、监听端口扫描，以及无代理 **Docker / Podman 容器实时指标（CPU / 内存 / 网络 IO）**、**Systemd 服务日志 (`journalctl`)** 与 **Kubernetes Pod 运维面板**（Context/Namespace 切换、Pod 日志流、`kubectl exec` 交互终端与系统命名空间护栏）。
 
 ### 3. 📁 高吞吐 SFTP、实时日志追踪与双栏文件对比
-- **终端 + SFTP 联动与实时 `tail -F`**：支持 **OSC 7 路径自动同步**、可点击交互路径面包屑、本地/远程双栏文件管理（`LocalDualPaneView`）、远端日志流式追踪面板（`RemoteLogTailSheet`，>1MB 日志免下载直看）、远端压缩打包/解压（`.tar.gz` / `.zip`）、`find`/`grep -F` 远端搜索与断点续传/SHA-256 校验；
+- **终端 + SFTP 联动与 ZMODEM (`rz` / `sz`) 内嵌传输**：支持 **OSC 7 路径自动同步**、可点击交互路径面包屑、本地/远程双栏文件管理（`LocalDualPaneView`）、远端日志流式追踪面板（`RemoteLogTailSheet`，>1MB 日志免下载直看）、远端压缩打包/解压（`.tar.gz` / `.zip`）、`find`/`grep -F` 远端搜索、断点续传/SHA-256 校验，以及原生 **ZMODEM (`rz` / `sz`) 终端直传**（自动防覆盖后缀、路径穿越拦截与 `NSOpenPanel` 多文件上传）；
 - **内置快速编辑与外部编辑器热同步**：内置语法高亮与编码/换行符切换编辑器（支持与远端版本双窗格 Diff 对比），同时支持用 **VS Code / Cursor / Zed / CotEditor** 等本机外部编辑器打开远程文件并实时监听保存自动回传。
 
 ### 4. 🌐 ControlMaster 连接复用池、多主机协同与环境安全围栏
 - **SSH ControlMaster 连接复用池 (`SSHControlMasterPool`)**：同主机、端口、密钥与跳板机链的多标签页、SFTP 传输、后台监控与批量任务自动复用已认证主通道，消除重复 2FA/密码握手；
-- **多主机分屏、广播围栏与批量模板**：支持 `1×2` / `2×1` / `1+2` / `2×2` 多窗格布局与无损放大（保留查找与滚动位置），支持按标签页勾选广播目标、`[PROD]` / `[STAGING]` / `[DEV]` 环境分级标签与生产环境高危二次确认，以及可复用批量运维命令模板；
+- **多主机分屏、白名单广播围栏与批量模板**：支持 `1×2` / `2×1` / `1+2` / `2×2` 多窗格布局与无损放大（保留查找与滚动位置），多终端广播栏默认隐藏并按显式白名单勾选目标分发，支持 `[PROD]` / `[STAGING]` / `[DEV]` 环境分级标签与生产环境高危二次确认，以及可复用批量运维命令模板；
 - **SSH 端口转发与隧道自动重连**：支持 Local (`-L`) / Remote (`-R`) / Dynamic SOCKS5 (`-D`) 隧道指数退避自愈重连、多跳 `ProxyJump (-J)`、Agent 转发 (`-A`)、压缩 (`-C`) 与自定义 `ProxyCommand`；
 - **iCloud v2 多设备同步与工作区快照**：支持基于墓碑传播与时间戳胜出的 **iCloud Cloud Vault v2** 同步及冲突差异预览（`iCloudConflictDiffSheet`），支持零凭据工作区快照保存/启动恢复，以及 AES-256-GCM 加密的 `.aetherpack` 分组分享包。
 

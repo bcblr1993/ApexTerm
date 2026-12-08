@@ -2,6 +2,50 @@
 
 本项目的版本记录严格遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 与 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/) 规范。
 
+## [v1.33.0] - 2026-12-08 (Build 2026120801)
+
+### ✨ 新增特性 (Features)
+- **ZMODEM (`rz` / `sz`) 原生协议编解码与 PTY 流传输 (`ZmodemProtocol`, `ZmodemTransferSession`, `NativeSSHSession`, `TerminalPaneItem`, `AppSettings`)**：
+  - 完整实现 ZMODEM 协议状态机与帧编解码（HEX / BIN16 / BIN32、`ZDLE` 转义、CRC-16-XMODEM / CRC-32 校验、`ZRPOS` 断点续传与损坏分片恢复）；
+  - 在 `NativeSSHSession` 接入零开销 `ZPAD`/`ZDLE` 快速路径流式探测与 35ms 空闲刷新定时器：`sz` 自动将远端文件保存至默认下载目录（强制执行路径穿越拦截、体积上限与 `(1)`/`(2)` 防覆盖后缀策略），`rz`（`ZRINIT`）弹出 `NSOpenPanel` 多文件上传并在取消时发送标准 `5×CAN + 5×BS` 中止序列；
+  - 工作区窗格新增实时 ZMODEM 传输进度条与取消横幅，设置面板 SFTP 标签页新增 `zmodemEnabled` 开关（默认开启）并纳入 `AppSettings.resetToDefaults()`。
+- **Kitty 键盘协议与 TUI 字符宽度对齐增强 (`KittyKeyboardProtocol`, `TerminalCharacterWidth`, `RingBuffer`, `TerminalViewBridge`)**：
+  - 实现 Kitty Keyboard Protocol 5 项增强标志位（`disambiguate` / `reportEvents` / `reportAlternates` / `reportAllKeys` / `reportText`）及主屏/备用屏隔离标志栈（支持 `CSI > flags u`、`CSI = flags ; mode u`、`CSI < count u`、`CSI ? u` 查询响应与 `RIS` 重置），同时兼容 `modifyOtherKeys` 并保留标志为 `0` 时的传统按键编码回退与 IME 组合输入；
+  - 强化 `TerminalCharacterWidth` 对 CJK 东亚宽字符、Variation Selector (`FE0E`/`FE0F`)、ZWJ Emoji 组合序列、组合附标及 Ambiguous 字符宽度的精确计算，彻底消除现代 TUI 框线错位。
+- **无代理 Kubernetes Pod 运维面板 (`KubernetesPodItem`, `KubernetesOperations`, `KubernetesOpsView`, `ProcessInspectorView`)**：
+  - 复用现有 SSH 通道无代理执行 `kubectl` 发现与集群状态采集（支持 Context / Namespace 切换、`custom-columns` 与标准 `-o wide` 输出解析，及无 `kubectl` / 无 `kubeconfig` 优雅降级）；
+  - 支持 Pod 多容器日志流实时查看（`kubectl logs`）、一键打开 `kubectl exec -it` 交互终端标签页、Pod 重启/删除，内置 `kube-system` 等系统命名空间保护护栏与严格标识符白名单防注入校验；
+  - 接入 `ProcessInspectorView` 独立 `Kubernetes` 检查器标签页。
+
+### ⚡️ 体验优化 (Improvements)
+- **`WorkspaceView` 与 `SFTPView` 大规模模块化重构 (`WorkspaceSupportingViews`, `WorkspaceTabAndPaneModels`, `WorkspaceView+Actions`, `SFTPDragAndPromiseSupport`, `SFTPSupportingViews`, `SFTPView+Operations`)**：
+  - 将原数千行巨型视图拆分为职责清晰的模型、辅助视图、扩展动作与拖拽 Promise 支持模块，显著提升编译隔离度与代码可维护性。
+- **多终端广播栏默认隐藏与显式白名单目标机制 (`BroadcastBar`, `WorkspaceView`, `ApexTermApp`, `V31CloudSyncAndWorkspaceTests`)**：
+  - 修复工作区新建或切换时广播栏默认展开的问题，改为默认隐藏按需开启；
+  - 广播发送范围由隐式全标签页分发改为显式白名单勾选目标标签页，大幅降低误向无关或生产环境终端批量发指令的风险。
+
+### 🐞 问题修复 (Bug Fixes)
+- **修复关于页面渲染引擎徽章文案失准 (`AboutView`)**：
+  - 将 `AboutView` 技术徽章由误标的 `Metal 120Hz` 修正为 `CoreText 120Hz`，与终端实际采用的 CoreText 120Hz 渲染引擎保持准确一致。
+- **修复交互式 PTY 测试在负载下的 `MAX_CANON` 与 `SIGTERM` 死锁 (`V32TerminalReflowAndShellTests`)**：
+  - 在 `runPTYCommand` 中等待交互式 Shell 输出提示符并进入非规范模式（`~ICANON`）后分块写入并排空回显，避免单行超过 macOS PTY `MAX_CANON`（1024 字节）被截断；清理子进程时以 `SIGHUP` + `SIGKILL` 替代被交互式 `bash` 忽略的 `SIGTERM`，消除 `waitpid` 挂起。
+
+### 🧪 质量门禁与性能对比 (Verification & Benchmarks)
+- **全量自动化测试与 Tart VM 真机链路验证 (`./scripts/test_vm_acceptance.sh`)**：
+  - `ApexSSHTests` **772 项**（含 6 项环境条件跳过：1 项 store-only 用例与 5 项公网集成用例）、**0 失败**，含 **Tart VM (`macos27`) 真实 SSH/SFTP/监控集成测试 10/10 全部通过**；
+  - `ApexCoreTests` **110 项全部通过**（0 失败），全量总计 **882 项** XCTest 零失败；
+  - `V33*` 专项门禁 **36/36 全部通过**（`V33ZmodemTests` 13 项、`V33KittyAndTUITests` 9 项、`V33KubernetesOpsTests` 8 项、`V33IntegrationTests` 6 项）；`V32*` 专项门禁 **27/27 全部通过**；`RG-08 ~ RG-17` 全绿；
+  - Python 门禁脚本测试（`scripts/tests`）**81/81 全部通过**；Swift 6 零警告零错误。
+- **8 大 Release 性能基准测试 (`FullPerformanceBenchmarkTests`, 8/8 通过)**：
+  - `[Benchmark 1]` RingBuffer 写入吞吐：`1,775,949 行/秒`（`179.53 MB/秒`，单行 `563.1 ns`）
+  - `[Benchmark 2]` ANSI / TrueColor 颜色解析：`430,673 spans/秒`（`2.322 μs/span`）
+  - `[Benchmark 3]` 内存水位与驻留集（RSS）：Release 峰值 `100.45 MB`（初始 `36.72 MB`，存储 `1,823,958` 字符，上限 `2,500,000`，符合 `≤ 250 MB` 门禁）
+  - `[Benchmark 4]` 16 线程并发写入吞吐：`2,115,981 writes/秒`
+  - `[Benchmark 5]` 64 核 Linux 无代理指标解析：`348,560 次/秒`（`2.87 μs/次`）
+  - `[Benchmark 6]` OpenSSH 500 主机集群解析：`147,387 hosts/秒`
+  - `[Benchmark 7]` SFTP 100 任务并发调度：`995 tasks/秒`
+  - `[Benchmark 8]` 终端物理按键直通延迟：`7.72 微秒 (μs)`（`129,527 keys/秒`）
+
 ## [v1.32.2] - 2026-12-03 (Build 2026120301)
 
 ### ⚡️ 体验优化 (Improvements)

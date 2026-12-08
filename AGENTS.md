@@ -169,6 +169,14 @@ swift test
      4. `V32TriggerAndURLSecurityTests`（5 项）：覆盖触发器 CRUD/预设/正则沙盒预览、会话新字段/批量模板/iCloud 增量同步与 `AppSettings`、`IncomingURLRouter` 注入拦截与锁屏延后路由、以及设置 6 标签页布局与 `L10n` 合规（`TC-V32-10 ~ 11`, `TC-V32-16 ~ 17`, `TC-V32-20`）。
    - 任何单项未通过立即熔断打包流水线。
 
+15. **v1.33.0 ZMODEM、Kitty 键盘协议、TUI 宽度与无代理 Kubernetes 运维门禁 (RG-17: v1.33.0 ZMODEM, Kitty Keyboard Protocol, TUI Width & Agentless Kubernetes Ops Gate - 每版必测)**：
+    - 每次发布新版本前，**必须无条件通过 `v1.33.0` 新增 4 大自动化测试套件（36 项测试）**：
+      1. `V33ZmodemTests`（13 项）：覆盖 CRC-16-XMODEM / CRC-32 向量校验、HEX / BIN16 / BIN32 帧编解码、`ZDLE` 全字节转义、分片字节边界探测与普通终端输出直通、内存环回多文件收发、`rz` 上传触发、`ZRPOS` 断点恢复、路径穿越拦截、大小上限、` (1)`/`(2)` 防覆盖后缀、`5×CAN + 5×BS` 取消恢复及畸形流容错；
+      2. `V33KittyAndTUITests`（9 项）：覆盖 Kitty 标志位掩码裁剪、主/备用屏栈隔离与 `RIS` 重置、`CSI` 分片序列重装配、5 项增强标志编码与 `flags == 0` 传统回退、`modifyOtherKeys` 优先级，以及 CJK / Variation Selector / ZWJ / 组合附标 / 框线 TUI 对齐；
+      3. `V33KubernetesOpsTests`（8 项）：覆盖 `custom-columns` / `-o wide` Pod 解析、Context 与 Namespace 解析、防注入白名单、多容器日志与 `kubectl exec` 构建、`kube-system` 受保护命名空间护栏、无 `kubectl` / 无 `kubeconfig` 降级及实时日志流与视图实例化；
+      4. `V33IntegrationTests`（6 项）：覆盖 `AppSettings.zmodemEnabled` 持久化与重置、`NativeSSHSession` ZMODEM 门控与防覆盖收发、`TerminalPaneItem` 进度/取消序列、`NativeTerminalView` Kitty 编码/回退与查询响应、`TerminalPaneItem` 查询响应回传及 `ProcessInspectorView` Kubernetes 标签页集成。
+    - 任何单项未通过立即熔断打包流水线。
+
 ---
 
 ## 🔏 五、构建、Apple 签名与安全公证规范 (Code Signing Standards)

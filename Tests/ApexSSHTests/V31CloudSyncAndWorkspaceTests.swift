@@ -633,4 +633,71 @@ final class V31CloudSyncAndWorkspaceTests: XCTestCase {
         // 7. SettingsView keeps >= 700pt width for 6 tabs
         XCTAssertGreaterThanOrEqual(SettingsView.contentWidth, 700)
     }
+
+    @MainActor
+    func testBroadcastIsStrictlyOptInByDefault() async throws {
+        // 1. BroadcastTargetItem defaults to unselected
+        let defaultItem = BroadcastTargetItem(tabID: UUID(), title: "host-a")
+        XCTAssertFalse(defaultItem.isSelected, "BroadcastTargetItem must default to unselected")
+
+        // 2. Connecting 2+ tabs leaves broadcast targets empty and count 0 until explicitly selected
+        let s1 = Session(name: "host-1", host: "10.8.8.71", username: "root")
+        let s2 = Session(name: "host-2", host: "10.8.8.68", username: "root")
+        let s3 = Session(name: "host-3", host: "10.8.8.69", username: "root")
+        let c1 = MockSSHSession(session: s1)
+        let c2 = MockSSHSession(session: s2)
+        let c3 = MockSSHSession(session: s3)
+        let t1 = TerminalTabItem(session: s1, sshClient: c1)
+        let t2 = TerminalTabItem(session: s2, sshClient: c2)
+        let t3 = TerminalTabItem(session: s3, sshClient: c3)
+        defer {
+            t1.tearDown()
+            t2.tearDown()
+            t3.tearDown()
+        }
+
+        try await c1.connect()
+        try await c2.connect()
+        try await c3.connect()
+        t1.panes[0].connectionState = .connected
+        t2.panes[0].connectionState = .connected
+        t3.panes[0].connectionState = .connected
+
+        let initialItems = WorkspaceView.makeBroadcastTargetItems(for: [t1, t2], selectedTabIDs: [])
+        XCTAssertEqual(initialItems.count, 2)
+        XCTAssertTrue(initialItems.allSatisfy { !$0.isSelected }, "Newly connected tabs must not be pre-selected for broadcast")
+        XCTAssertEqual(BroadcastBar.effectiveTargetCount(targetCount: 2, targetTabs: initialItems), 0)
+
+        // 3. Adding a new connected tab does not auto-join an existing selection
+        let itemsAfterNewTab = WorkspaceView.makeBroadcastTargetItems(for: [t1, t2, t3], selectedTabIDs: [t1.id])
+        XCTAssertEqual(itemsAfterNewTab.first(where: { $0.tabID == t1.id })?.isSelected, true)
+        XCTAssertEqual(itemsAfterNewTab.first(where: { $0.tabID == t2.id })?.isSelected, false)
+        XCTAssertEqual(itemsAfterNewTab.first(where: { $0.tabID == t3.id })?.isSelected, false)
+
+        // 4. Input dispatch when broadcast is inactive only sends to activePane
+        let payload = Data("ls\n".utf8)
+        WorkspaceView.dispatchInputPayload(
+            payload,
+            activePane: t1.panes[0],
+            activeTab: t1,
+            allTabs: [t1, t2],
+            isBroadcastActive: false,
+            selectedBroadcastTabIDs: []
+        )
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(c1.sentInputs, [payload])
+        XCTAssertTrue(c2.sentInputs.isEmpty)
+
+        // 5. Source-level opt-in guardrails in WorkspaceView
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let workspaceSource = try String(
+            contentsOf: root.appendingPathComponent("Sources/ApexUI/Workspace/WorkspaceView.swift"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(workspaceSource.contains("isBroadcastBarVisible = false"))
+        XCTAssertTrue(workspaceSource.contains("includedBroadcastTabIDs: Set<UUID> = []"))
+        XCTAssertFalse(workspaceSource.contains("excludedBroadcastTabIDs"))
+        XCTAssertTrue(workspaceSource.contains("if activeTabs.count > 1 && isBroadcastBarVisible"))
+    }
 }

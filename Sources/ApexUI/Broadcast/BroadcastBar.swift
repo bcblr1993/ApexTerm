@@ -15,7 +15,7 @@ public struct BroadcastTargetItem: Identifiable, Equatable, Sendable {
         tabID: UUID,
         title: String,
         environmentTier: EnvironmentTier? = nil,
-        isSelected: Bool = true
+        isSelected: Bool = false
     ) {
         self.tabID = tabID
         self.title = title
@@ -34,10 +34,12 @@ public struct BroadcastBar: View {
     public let onToggleTargetTab: ((UUID) -> Void)?
     public let onSelectAllTargets: (() -> Void)?
     public let onDeselectAllTargets: (() -> Void)?
+    public let onDismiss: (() -> Void)?
     public let onBroadcastSubmit: (String) -> Void
     
     @State private var broadcastText = ""
     @State private var isConfirmingEnable = false
+    @State private var isConfirmingSelectAllProd = false
     @State private var pendingProdTargetToEnable: BroadcastTargetItem? = nil
     
     public init(
@@ -48,6 +50,7 @@ public struct BroadcastBar: View {
         onToggleTargetTab: ((UUID) -> Void)? = nil,
         onSelectAllTargets: (() -> Void)? = nil,
         onDeselectAllTargets: (() -> Void)? = nil,
+        onDismiss: (() -> Void)? = nil,
         onBroadcastSubmit: @escaping (String) -> Void
     ) {
         self._isBroadcastActive = isBroadcastActive
@@ -57,6 +60,7 @@ public struct BroadcastBar: View {
         self.onToggleTargetTab = onToggleTargetTab
         self.onSelectAllTargets = onSelectAllTargets
         self.onDeselectAllTargets = onDeselectAllTargets
+        self.onDismiss = onDismiss
         self.onBroadcastSubmit = onBroadcastSubmit
     }
 
@@ -128,7 +132,7 @@ public struct BroadcastBar: View {
                     HStack(spacing: 4) {
                         Image(systemName: isBroadcastActive ? "exclamationmark.triangle.fill" : "antenna.radiowaves.left.and.right")
                             .foregroundStyle(isBroadcastActive ? activeToggleForeground : ApexStyle.secondary)
-                        Text(String(format: L10n.broadcastToTabs, resolvedTargetCount))
+                        Text(String(format: isBroadcastActive ? L10n.broadcastActiveFormat : L10n.broadcastEnableFormat, resolvedTargetCount))
                             .font(.system(size: 11, weight: .semibold))
                             .monospacedDigit()
                             .lineLimit(1)
@@ -172,6 +176,17 @@ public struct BroadcastBar: View {
                     .disabled(broadcastText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || resolvedTargetCount == 0)
                     .help("将当前命令发送至所有已选中的终端会话")
                     .accessibilityLabel("发送广播命令")
+                } else {
+                    Text(resolvedTargetCount == 0 ? L10n.broadcastSelectTargetsHint : L10n.broadcastReadyToEnableHint)
+                        .font(.system(size: 11))
+                        .foregroundStyle(ApexStyle.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                if let onDismiss {
+                    ApexIconButton(icon: "xmark", label: "关闭广播栏", size: 20, iconSize: 9, action: onDismiss)
                 }
             }
 
@@ -188,10 +203,16 @@ public struct BroadcastBar: View {
 
                         if targetTabs.count > 1 {
                             if let onSelectAllTargets {
-                                Button("全选") { onSelectAllTargets() }
-                                    .buttonStyle(.plain)
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundStyle(ApexStyle.accent)
+                                Button("全选") {
+                                    if isBroadcastActive && targetTabs.contains(where: { !$0.isSelected && $0.environmentTier == .prod }) {
+                                        isConfirmingSelectAllProd = true
+                                    } else {
+                                        onSelectAllTargets()
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(ApexStyle.accent)
                             }
                             if let onDeselectAllTargets {
                                 Button("全不选") { onDeselectAllTargets() }
@@ -248,6 +269,18 @@ public struct BroadcastBar: View {
             }
         } message: { item in
             Text("「\(item.title)」标记为生产环境 [PROD]。当前多终端广播模式处于激活状态，加入后广播命令将立即同步发送至该生产主机。")
+        }
+        .confirmationDialog(
+            "将所有标签页（含 [PROD] 生产主机）加入当前广播？",
+            isPresented: $isConfirmingSelectAllProd
+        ) {
+            Button("确认全选并加入广播目标", role: .destructive) {
+                onSelectAllTargets?()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            let prodNames = targetTabs.filter { !$0.isSelected && $0.environmentTier == .prod }.map(\.title).joined(separator: "、")
+            Text("未选中的标签页包含生产环境 [PROD] 主机（\(prodNames)）。当前广播模式已激活，全选后命令将立即同步发送至这些生产主机。")
         }
     }
 

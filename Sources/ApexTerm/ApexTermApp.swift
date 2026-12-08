@@ -708,6 +708,12 @@ struct ApexTermApp: App {
                 .keyboardShortcut("b", modifiers: [.command, .shift])
                 .disabled(lockManager.isLocked)
 
+                Button(L10n.menuToggleBroadcastBar) {
+                    guard !lockManager.isLocked else { return }
+                    NotificationCenter.default.post(name: WorkspaceView.toggleBroadcastBarNotification, object: nil)
+                }
+                .disabled(lockManager.isLocked || activeTabs.count < 2)
+
                 Button(L10n.menuCopyLastCommandOutput) {
                     guard !lockManager.isLocked else { return }
                     NotificationCenter.default.post(name: NSNotification.Name("TriggerCopyLastCommandOutput"), object: nil)

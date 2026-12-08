@@ -52,8 +52,13 @@ public enum L10n {
     public static let hideSFTPPanel = "隐藏 SFTP 文件面板"
     public static let showSFTPPanel = "显示 SFTP 文件面板"
     public static let broadcastToTabs = "向 %d 个终端广播"
-    public static let broadcastPlaceholder = "输入命令，将实时同步发送至所有已连接的会话..."
+    public static let broadcastPlaceholder = "输入命令，将实时同步发送至已勾选的目标会话..."
     public static let broadcastSend = "广播发送"
+    public static let broadcastBarButton = "广播"
+    public static let broadcastEnableFormat = "开启广播 (%d)"
+    public static let broadcastActiveFormat = "正在向 %d 个终端广播"
+    public static let broadcastSelectTargetsHint = "未开启 · 请先勾选目标标签页，再点击开启广播"
+    public static let broadcastReadyToEnableHint = "未开启 · 点击左侧按钮后才会向已选标签页广播"
     
     // 性能监控
     public static let cpuMetric = "CPU"
@@ -149,6 +154,7 @@ public enum L10n {
     public static let menuProcessInspector = "进程监视与容器运维..."
     public static let menuToggleSFTP = "显示 / 隐藏 SFTP 文件管理面板"
     public static let menuToggleQuickCommandBar = "显示 / 隐藏底部快捷命令栏"
+    public static let menuToggleBroadcastBar = "显示 / 隐藏多终端命令广播栏"
     public static let menuCopyLastCommandOutput = "复制上一条命令输出"
     public static let menuPreferences = "偏好设置..."
     public static let menuAbout = "关于 AetherTerm"

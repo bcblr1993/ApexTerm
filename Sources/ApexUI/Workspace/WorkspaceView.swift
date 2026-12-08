@@ -784,7 +784,8 @@ public struct WorkspaceView: View {
     @Binding public var selectedTabId: UUID?
     
     @State private var isBroadcastActive = false
-    @State private var excludedBroadcastTabIDs: Set<UUID> = []
+    @State private var isBroadcastBarVisible = false
+    @State private var includedBroadcastTabIDs: Set<UUID> = []
     @State private var isShowingSaveSnapshotAlert = false
     @State private var snapshotNameText = ""
     @AppStorage("workspace.filesSplitRatio") private var storedSplitRatio: Double = 0.70
@@ -831,6 +832,7 @@ public struct WorkspaceView: View {
     public static let clearTerminalScreenNotification = Notification.Name("ApexTermClearTerminalScreen")
     public static let requestCloseCurrentTabNotification = Notification.Name("ApexTermRequestCloseCurrentTab")
     public static let toggleSFTPNotification = Notification.Name("TriggerToggleSFTP")
+    public static let toggleBroadcastBarNotification = Notification.Name("TriggerToggleBroadcastBar")
     
     // Tab Rename
     @State private var tabToRename: TerminalTabItem?
@@ -896,6 +898,21 @@ public struct WorkspaceView: View {
             return p
         }
         return nil
+    }
+
+    public static func makeBroadcastTargetItems(
+        for tabs: [TerminalTabItem],
+        selectedTabIDs: Set<UUID>
+    ) -> [BroadcastTargetItem] {
+        tabs.compactMap { tab in
+            guard broadcastTargetPane(for: tab) != nil else { return nil }
+            return BroadcastTargetItem(
+                tabID: tab.id,
+                title: tab.displayTitle,
+                environmentTier: tab.session.environmentTier,
+                isSelected: selectedTabIDs.contains(tab.id)
+            )
+        }
     }
 
     public static func broadcastTargets(
@@ -1051,15 +1068,7 @@ public struct WorkspaceView: View {
     }
 
     private var broadcastTargetItems: [BroadcastTargetItem] {
-        activeTabs.compactMap { tab in
-            guard Self.broadcastTargetPane(for: tab) != nil else { return nil }
-            return BroadcastTargetItem(
-                tabID: tab.id,
-                title: tab.displayTitle,
-                environmentTier: tab.session.environmentTier,
-                isSelected: !excludedBroadcastTabIDs.contains(tab.id)
-            )
-        }
+        Self.makeBroadcastTargetItems(for: activeTabs, selectedTabIDs: includedBroadcastTabIDs)
     }
 
     private var selectedBroadcastTabIDs: Set<UUID> {
@@ -1258,12 +1267,17 @@ public struct WorkspaceView: View {
                             }
                         }
                     }
+
+                    if activeTabs.count > 1 {
+                        broadcastBarTogglePill
+                            .padding(.trailing, ApexStyle.s4)
+                    }
                 }
                 .frame(height: 38)
                 .background(ApexStyle.subtleSurface.opacity(0.55))
                 .overlay(alignment: .bottom) { Divider() }
 
-                if activeTabs.count > 1 {
+                if activeTabs.count > 1 && isBroadcastBarVisible {
                     let targetItems = broadcastTargetItems
                     let selectedIDs = BroadcastBar.selectedTargetIDs(from: targetItems)
                     let broadcastTargetCount = Self.broadcastTargetCount(in: activeTabs, selectedTabIDs: selectedIDs)
@@ -1274,20 +1288,28 @@ public struct WorkspaceView: View {
                         remoteTargetCount: broadcastRemoteCount,
                         targetTabs: targetItems,
                         onToggleTargetTab: { tabID in
-                            if excludedBroadcastTabIDs.contains(tabID) {
-                                excludedBroadcastTabIDs.remove(tabID)
+                            if includedBroadcastTabIDs.contains(tabID) {
+                                includedBroadcastTabIDs.remove(tabID)
                             } else {
-                                excludedBroadcastTabIDs.insert(tabID)
+                                includedBroadcastTabIDs.insert(tabID)
+                            }
+                            if isBroadcastActive && selectedBroadcastTabIDs.isEmpty {
+                                isBroadcastActive = false
                             }
                         },
                         onSelectAllTargets: {
-                            excludedBroadcastTabIDs.removeAll()
+                            includedBroadcastTabIDs = Set(broadcastTargetItems.map(\.tabID))
                         },
                         onDeselectAllTargets: {
-                            excludedBroadcastTabIDs = Set(activeTabs.map(\.id))
+                            includedBroadcastTabIDs.removeAll()
+                            isBroadcastActive = false
+                        },
+                        onDismiss: {
+                            dismissBroadcastBar()
                         },
                         onBroadcastSubmit: { cmd in
-                            guard let data = cmd.data(using: .utf8),
+                            guard !selectedBroadcastTabIDs.isEmpty,
+                                  let data = cmd.data(using: .utf8),
                                   let activeTab = currentTab,
                                   let activePane = activeTab.activePane ?? activeTab.panes.first else {
                                 return
@@ -1541,10 +1563,17 @@ public struct WorkspaceView: View {
         .onChange(of: activeTabs.map(\.id)) { _, ids in
             DesktopNotificationManager.shared.trackedActiveTabID = currentTab?.id
             let validIDs = Set(ids)
-            excludedBroadcastTabIDs = excludedBroadcastTabIDs.intersection(validIDs)
+            includedBroadcastTabIDs = includedBroadcastTabIDs.intersection(validIDs)
+            if isBroadcastActive && selectedBroadcastTabIDs.isEmpty {
+                isBroadcastActive = false
+            }
         }
         .onChange(of: activeTabs.count) { _, count in
-            if count < 2 { isBroadcastActive = false }
+            if count < 2 {
+                isBroadcastActive = false
+                isBroadcastBarVisible = false
+                includedBroadcastTabIDs.removeAll()
+            }
             if count == 0 { isProcessInspectorPresented = false }
         }
     }
@@ -1601,6 +1630,10 @@ public struct WorkspaceView: View {
         .onReceive(NotificationCenter.default.publisher(for: Self.toggleSFTPNotification)) { _ in
             guard !AppLockManager.shared.isLocked, currentTab != nil else { return }
             isSFTPVisible.toggle()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Self.toggleBroadcastBarNotification)) { _ in
+            guard !AppLockManager.shared.isLocked else { return }
+            toggleBroadcastBarVisibility()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("TriggerProcessInspector"))) { _ in
             guard !AppLockManager.shared.isLocked, currentTab != nil else { return }
@@ -1716,6 +1749,7 @@ public struct WorkspaceView: View {
                     : "确认开启广播（影响 \(remoteCount) 台远程主机）",
                 role: .destructive
             ) {
+                isBroadcastBarVisible = true
                 isBroadcastActive = true
             }
             Button("取消", role: .cancel) {}
@@ -2047,8 +2081,9 @@ public struct WorkspaceView: View {
         )
         isSFTPVisible = result.isSFTPVisible
         storedSplitRatio = result.filesSplitRatio
-        excludedBroadcastTabIDs.removeAll()
+        includedBroadcastTabIDs.removeAll()
         isBroadcastActive = false
+        isBroadcastBarVisible = false
         showHUDToast("已切换至工作区快照「\(snapshot.name)」（\(result.restoredCount) 个标签页）")
     }
 
@@ -2248,6 +2283,74 @@ public struct WorkspaceView: View {
         }
     }
 
+    @ViewBuilder
+    private var broadcastBarTogglePill: some View {
+        let selectedCount = selectedBroadcastTabIDs.count
+        Button(action: { toggleBroadcastBarVisibility() }) {
+            HStack(spacing: 4) {
+                Image(systemName: isBroadcastActive ? "exclamationmark.triangle.fill" : "antenna.radiowaves.left.and.right")
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text(isBroadcastActive ? "广播中 (\(selectedCount))" : L10n.broadcastBarButton)
+                    .font(.system(size: 11, weight: isBroadcastActive || isBroadcastBarVisible ? .semibold : .medium))
+                    .monospacedDigit()
+                    .lineLimit(1)
+            }
+            .foregroundStyle(
+                isBroadcastActive
+                    ? ApexStyle.error
+                    : (isBroadcastBarVisible ? ApexStyle.accent : ApexStyle.secondary)
+            )
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                Capsule()
+                    .fill(
+                        isBroadcastActive
+                            ? ApexStyle.error.opacity(0.14)
+                            : (isBroadcastBarVisible ? ApexStyle.accent.opacity(0.14) : ApexStyle.surface.opacity(0.65))
+                    )
+            )
+            .overlay(
+                Capsule()
+                    .stroke(
+                        isBroadcastActive
+                            ? ApexStyle.error.opacity(0.45)
+                            : (isBroadcastBarVisible ? ApexStyle.accent.opacity(0.45) : ApexStyle.border.opacity(0.6)),
+                        lineWidth: 0.75
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help(
+            isBroadcastActive
+                ? "关闭多终端广播并隐藏广播栏"
+                : (isBroadcastBarVisible ? "隐藏多终端广播栏" : "打开多终端广播栏（默认关闭，需手动勾选目标后开启）")
+        )
+        .accessibilityLabel(
+            isBroadcastActive
+                ? "多终端广播进行中，当前目标 \(selectedCount) 个会话，点击关闭并隐藏广播栏"
+                : (isBroadcastBarVisible ? "隐藏多终端命令广播栏" : "显示多终端命令广播栏")
+        )
+    }
+
+    private func dismissBroadcastBar() {
+        isBroadcastActive = false
+        isBroadcastBarVisible = false
+    }
+
+    private func toggleBroadcastBarVisibility() {
+        guard activeTabs.count > 1 else {
+            showHUDToast("至少打开 2 个终端标签页才可使用命令广播", isWarning: true)
+            return
+        }
+        if isBroadcastBarVisible {
+            dismissBroadcastBar()
+        } else {
+            isBroadcastBarVisible = true
+        }
+    }
+
     private func requestToggleBroadcast() {
         guard activeTabs.count > 1 else {
             showHUDToast("至少打开 2 个终端标签页才可启用命令广播", isWarning: true)
@@ -2257,11 +2360,12 @@ public struct WorkspaceView: View {
             isBroadcastActive = false
             return
         }
+        isBroadcastBarVisible = true
         let targetItems = broadcastTargetItems
         let selectedIDs = BroadcastBar.selectedTargetIDs(from: targetItems)
         let targetCount = Self.broadcastTargetCount(in: activeTabs, selectedTabIDs: selectedIDs)
         guard targetCount > 0 else {
-            showHUDToast("当前没有已选中的已连接终端会话可广播", isWarning: true)
+            showHUDToast("已打开广播栏，请先勾选目标标签页后再开启广播", isWarning: false)
             return
         }
         let remoteCount = Self.broadcastRemoteTargetCount(in: activeTabs, selectedTabIDs: selectedIDs)

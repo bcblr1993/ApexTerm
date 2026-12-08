@@ -177,9 +177,46 @@ public final class TerminalRingBuffer: @unchecked Sendable {
     private var _isApplicationCursorKeys: Bool = false
     private var _mouseTrackingMode = 0
     private var _isSGRMouseEnabled = false
+    private var primaryKittyKeyboard = KittyKeyboardState()
+    private var alternateKittyKeyboard = KittyKeyboardState()
+    private var _modifyOtherKeysMode: ModifyOtherKeysMode = .disabled
 
     public var mouseTrackingMode: Int { lock.lock(); defer { lock.unlock() }; return _mouseTrackingMode }
     public var isSGRMouseEnabled: Bool { lock.lock(); defer { lock.unlock() }; return _isSGRMouseEnabled }
+
+    /// Active screen's Kitty Keyboard Protocol flags (primary vs alternate screen isolated).
+    public var kittyKeyboardFlags: KittyKeyboardFlags {
+        lock.lock(); defer { lock.unlock() }
+        return screen != nil ? alternateKittyKeyboard.flags : primaryKittyKeyboard.flags
+    }
+
+    /// Active screen's Kitty Keyboard Protocol stack depth.
+    public var kittyKeyboardStackDepth: Int {
+        lock.lock(); defer { lock.unlock() }
+        return screen != nil ? alternateKittyKeyboard.stackDepth : primaryKittyKeyboard.stackDepth
+    }
+
+    /// Current xterm `modifyOtherKeys` (`CSI > 4 ; N m`) mode.
+    public var modifyOtherKeysMode: ModifyOtherKeysMode {
+        lock.lock(); defer { lock.unlock() }
+        return _modifyOtherKeysMode
+    }
+
+    /// Encodes a key input using the buffer's active Kitty keyboard flags, `modifyOtherKeys`, and cursor mode.
+    public func encodeKittyKey(_ input: KittyKeyInput, optionAsMeta: Bool = true) -> String? {
+        lock.lock()
+        let flags = screen != nil ? alternateKittyKeyboard.flags : primaryKittyKeyboard.flags
+        let mok = _modifyOtherKeysMode
+        let appCursor = _isApplicationCursorKeys
+        lock.unlock()
+        return KittyKeyboardEncoder.encode(
+            input,
+            flags: flags,
+            modifyOtherKeys: mok,
+            applicationCursorKeys: appCursor,
+            optionAsMeta: optionAsMeta
+        )
+    }
 
     public var screenRevision: Int64 {
         lock.lock(); defer { lock.unlock() }
@@ -248,6 +285,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
     public var onOSC52WriteRequest: (@Sendable (OSC52WriteRequest) -> Void)?
     public var onDesktopNotification: (@Sendable (_ title: String?, _ body: String) -> Void)?
     public var onTriggerSendResponse: (@Sendable (String) -> Void)?
+    public var onTerminalQueryResponse: (@Sendable (String) -> Void)?
     public var isTriggerAutoResponseEnabled: (@Sendable () -> Bool)?
 
     public func setTriggers(_ triggers: [Trigger]) {
@@ -482,6 +520,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         var osc52Requests: [OSC52WriteRequest] = []
         var desktopNotifications: [OSCDesktopNotification] = []
         var linesForTriggers: [String] = []
+        var queryResponses: [String] = []
         let allowAutoResponse = isTriggerAutoResponseEnabled?() ?? (onTriggerSendResponse != nil)
         lock.lock()
         defer {
@@ -502,7 +541,15 @@ public final class TerminalRingBuffer: @unchecked Sendable {
             let desktopNotificationHandler = onDesktopNotification
             var notificationsToDeliver = desktopNotifications
             let triggerResponseHandler = onTriggerSendResponse
+            let queryResponseHandler = onTerminalQueryResponse
+            let queryResponsesToDeliver = queryResponses
             lock.unlock()
+
+            if let queryResponseHandler, !queryResponsesToDeliver.isEmpty {
+                for response in queryResponsesToDeliver {
+                    queryResponseHandler(response)
+                }
+            }
 
             var triggerResponses: [String] = []
             if !linesForTriggers.isEmpty {
@@ -658,9 +705,11 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                     
                     let finalChar = fullText[j]
                     if csiParam.hasPrefix("?") {
-                        handleDECPrivateMode(finalChar: finalChar, param: csiParam)
+                        if !handleKittyOrModifyOtherKeysCSI(finalChar: finalChar, param: csiParam, hasIntermediates: hasIntermediates, queryResponses: &queryResponses) {
+                            handleDECPrivateMode(finalChar: finalChar, param: csiParam)
+                        }
                     } else if csiParam.hasPrefix(">") || csiParam.hasPrefix("<") || csiParam.hasPrefix("=") || hasIntermediates {
-                        // Private / extended CSI (modifyOtherKeys, Kitty keyboard, DECRQM, DECSCUSR) - ignore cleanly
+                        _ = handleKittyOrModifyOtherKeysCSI(finalChar: finalChar, param: csiParam, hasIntermediates: hasIntermediates, queryResponses: &queryResponses)
                     } else if screen != nil {
                         handleScreenCSI(finalChar: finalChar, param: csiParam)
                     } else if finalChar == "m" {
@@ -985,6 +1034,10 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                 var continuation = TerminalCell(char: " ")
                 continuation.isContinuation = true
                 cells[merged.index + 1] = continuation
+            } else if merged.newWidth < merged.oldWidth {
+                if merged.index + 1 < cells.count && cells[merged.index + 1].isContinuation {
+                    cells[merged.index + 1] = TerminalCell(char: " ")
+                }
             }
             cells[merged.index].char = merged.character
             return merged.newWidth - merged.oldWidth
@@ -1071,6 +1124,33 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         grid[screenRow] = row
         screen = grid
         _screenRevision += 1
+    }
+
+    private func handleKittyOrModifyOtherKeysCSI(
+        finalChar: Character,
+        param: String,
+        hasIntermediates: Bool,
+        queryResponses: inout [String]
+    ) -> Bool {
+        guard let command = KittyCSIParser.parse(finalChar: finalChar, param: param, hasIntermediates: hasIntermediates) else {
+            return false
+        }
+        switch command {
+        case .push(let flags):
+            if screen != nil { alternateKittyKeyboard.push(flags) } else { primaryKittyKeyboard.push(flags) }
+        case .pop(let count):
+            if screen != nil { alternateKittyKeyboard.pop(count: count) } else { primaryKittyKeyboard.pop(count: count) }
+        case .set(let flags, let mode):
+            if screen != nil { alternateKittyKeyboard.set(flags, mode: mode) } else { primaryKittyKeyboard.set(flags, mode: mode) }
+        case .query:
+            let response = screen != nil ? alternateKittyKeyboard.queryResponse() : primaryKittyKeyboard.queryResponse()
+            queryResponses.append(response)
+        case .setModifyOtherKeys(let mode):
+            _modifyOtherKeysMode = mode
+        case .queryModifyOtherKeys:
+            queryResponses.append("\u{1B}[>4;\(_modifyOtherKeysMode.rawValue)m")
+        }
+        return true
     }
 
     private func handleDECPrivateMode(finalChar: Character, param: String) {
@@ -1682,6 +1762,9 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         savedScreenPosition = nil
         _isCursorHidden = false; _isApplicationCursorKeys = false
         _isBracketedPasteEnabled = false; _mouseTrackingMode = 0; _isSGRMouseEnabled = false
+        primaryKittyKeyboard.reset()
+        alternateKittyKeyboard.reset()
+        _modifyOtherKeysMode = .disabled
         _isBellPending = false
         _isSynchronizedOutputActive = false
         _syncOutputStartedAt = nil

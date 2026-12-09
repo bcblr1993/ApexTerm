@@ -37,14 +37,14 @@
   - `V33*` 专项门禁 **36/36 全部通过**（`V33ZmodemTests` 13 项、`V33KittyAndTUITests` 9 项、`V33KubernetesOpsTests` 8 项、`V33IntegrationTests` 6 项）；`V32*` 专项门禁 **27/27 全部通过**；`RG-08 ~ RG-17` 全绿；
   - Python 门禁脚本测试（`scripts/tests`）**81/81 全部通过**；Swift 6 零警告零错误。
 - **8 大 Release 性能基准测试 (`FullPerformanceBenchmarkTests`, 8/8 通过)**：
-  - `[Benchmark 1]` RingBuffer 写入吞吐：`1,775,949 行/秒`（`179.53 MB/秒`，单行 `563.1 ns`）
-  - `[Benchmark 2]` ANSI / TrueColor 颜色解析：`430,673 spans/秒`（`2.322 μs/span`）
-  - `[Benchmark 3]` 内存水位与驻留集（RSS）：Release 峰值 `100.45 MB`（初始 `36.72 MB`，存储 `1,823,958` 字符，上限 `2,500,000`，符合 `≤ 250 MB` 门禁）
-  - `[Benchmark 4]` 16 线程并发写入吞吐：`2,115,981 writes/秒`
-  - `[Benchmark 5]` 64 核 Linux 无代理指标解析：`348,560 次/秒`（`2.87 μs/次`）
-  - `[Benchmark 6]` OpenSSH 500 主机集群解析：`147,387 hosts/秒`
-  - `[Benchmark 7]` SFTP 100 任务并发调度：`995 tasks/秒`
-  - `[Benchmark 8]` 终端物理按键直通延迟：`7.72 微秒 (μs)`（`129,527 keys/秒`）
+  - `[Benchmark 1]` RingBuffer 写入吞吐：`1,751,378 行/秒`（`177.05 MB/秒`，单行 `571.0 ns`）
+  - `[Benchmark 2]` ANSI / TrueColor 颜色解析：`418,760 spans/秒`（`2.388 μs/span`）
+  - `[Benchmark 3]` 内存水位与驻留集（RSS）：Release 峰值 `100.03 MB`（初始 `36.52 MB`，存储 `1,823,958` 字符，上限 `2,500,000`，符合 `≤ 250 MB` 门禁）
+  - `[Benchmark 4]` 16 线程并发写入吞吐：`1,822,731 writes/秒`
+  - `[Benchmark 5]` 64 核 Linux 无代理指标解析：`377,712 次/秒`（`2.65 μs/次`）
+  - `[Benchmark 6]` OpenSSH 500 主机集群解析：`144,617 hosts/秒`
+  - `[Benchmark 7]` SFTP 100 任务并发调度：`984 tasks/秒`
+  - `[Benchmark 8]` 终端物理按键直通延迟：`7.33 微秒 (μs)`（`136,370 keys/秒`）
 
 ## [v1.32.2] - 2026-12-03 (Build 2026120301)
 

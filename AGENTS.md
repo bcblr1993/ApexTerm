@@ -105,28 +105,10 @@ swift test
      2. `SSHKeyVaultTests`（含 TC-KEY-01 ~ TC-KEY-08）：覆盖集中式 Ed25519/RSA/ECDSA 密钥保险库、SHA256 公钥指纹计算、Keychain 隔离存储私钥与口令、一键免密部署脚本（umask 077/chmod 700/600）生成与防重复导入；
      3. `SessionAuditLoggingTests`（含 TC-LOG-01 ~ TC-LOG-08）：覆盖异步全量 PTY 流录制、ANSI 转义序列与控制符过滤、50MB 日志自动切割轮转、上一条执行命令输出精准提取（`⌘⌥C`）与边缘提示符识别。
    - 任何单项未通过立即熔断打包流水线。
-9. **iCloud 云端多设备同步与容灾门禁 (RG-11: iCloud Multi-Device Sync & Cloud Vault Gate - 每版必测)**：
-   - 每次发布新版本前，**必须无条件通过 `iCloudSyncTests`（含 TC-ICLOUD-01 ~ TC-ICLOUD-08）**：
-     1. `TC-ICLOUD-01`：会话、命令片段、触发器、SFTP 书签与 SSH 隧道全量 Payload 序列化与 ISO8601 Roundtrip 校验；
-     2. `TC-ICLOUD-02`：安全红线校验，断言绝无明文密码与私钥 PEM 泄露至云端（严格基于钥匙串引用隔离）；
-     3. `TC-ICLOUD-03`：首次初始化云端上传链路；
-     4. `TC-ICLOUD-04`：跨设备（Mac A 与 Mac B）智能双向无损合并（Smart Merge）；
-     5. `TC-ICLOUD-05`：本地覆盖云端（Force Upload）策略生效校验；
-     6. `TC-ICLOUD-06`：云端覆盖本地（Force Download）策略生效校验；
-     7. `TC-ICLOUD-07`：云端损坏文件容灾防御与原子备份（`cloud_vault.backup.json`）回滚断言；
-     8. `TC-ICLOUD-08`：同步状态流转（idle -> syncing -> success/error）与响应式反馈。
-   - 任何单项未通过立即熔断打包流水线。
-10. **OpenSSH 证书文件认证与自动发现门禁 (RG-12: SSH Certificate Authentication Gate - 每版必测)**：
-   - 每次发布新版本前，**必须无条件通过 `SSHCertificateAuthenticationTests`（含 TC-CERT-01 ~ TC-CERT-08）**：
-     1. `TC-CERT-01`：证书认证会话模型序列化、JSON Roundtrip 编码解码与字段访问器校验；
-     2. `TC-CERT-02`：OpenSSH 命令行 `-i <keyPath>` 与 `-o CertificateFile=<certPath>` 认证参数构建；
-     3. `TC-CERT-03`：OpenSSH 配置文件 `~/.ssh/config` 中 `CertificateFile` 指令解析与会话转换；
-     4. `TC-CERT-04`：SSH 隧道（Local/Remote/Dynamic SOCKS5）带证书认证的进程构建验证；
-     5. `TC-CERT-05`：iCloud 云端同步零捆绑与脱敏校验（私钥 PEM 阻断脱敏，证书路径与凭证引用保全）；
-     6. `TC-CERT-06`：证书文件智能就近自动发现算法（`<key>-cert.pub` 自动绑定与回退）；
-     7. `TC-CERT-07`：OpenSSH 证书格式解析与类型元数据断言（Ed25519/RSA/ECDSA 证书识别与普通公钥防误认）；
-     8. `TC-CERT-08`：旧版本历史无证书会话的向下无缝兼容。
-   - 任何单项未通过立即熔断打包流水线。
+9. **iCloud 云端多设备同步与容灾门禁 (RG-11: iCloud Sync Gate)**：
+   - 须通过 `iCloudSyncTests`（`TC-ICLOUD-01 ~ 08`）：Payload 序列化 Roundtrip、零明文凭据脱敏、首次上传、Smart Merge、Force Upload/Download、损坏文件备份回滚及状态流转。
+10. **OpenSSH 证书文件认证与自动发现门禁 (RG-12: SSH Certificate Auth Gate)**：
+   - 须通过 `SSHCertificateAuthenticationTests`（`TC-CERT-01 ~ 08`）：证书会话模型 Roundtrip、`-i`/`-o CertificateFile` 构建、`~/.ssh/config` 解析、隧道证书构建、iCloud 脱敏、`*-cert.pub` 自动发现、证书类型识别与历史兼容。
 
 11. **全量代码审查回归门禁 (RG-13: Code Review Regression Gate - 每版必测)**：
    - 每次发布新版本前，**必须无条件通过 `CodeReviewRegressionTests`（含 TC-REV-01 ~ TC-REV-20）**：
@@ -169,13 +151,12 @@ swift test
      4. `V32TriggerAndURLSecurityTests`（5 项）：覆盖触发器 CRUD/预设/正则沙盒预览、会话新字段/批量模板/iCloud 增量同步与 `AppSettings`、`IncomingURLRouter` 注入拦截与锁屏延后路由、以及设置 6 标签页布局与 `L10n` 合规（`TC-V32-10 ~ 11`, `TC-V32-16 ~ 17`, `TC-V32-20`）。
    - 任何单项未通过立即熔断打包流水线。
 
-15. **v1.33.0 ZMODEM、Kitty 键盘协议、TUI 宽度与无代理 Kubernetes 运维门禁 (RG-17: v1.33.0 ZMODEM, Kitty Keyboard Protocol, TUI Width & Agentless Kubernetes Ops Gate - 每版必测)**：
-    - 每次发布新版本前，**必须无条件通过 `v1.33.0` 新增 4 大自动化测试套件（36 项测试）**：
-      1. `V33ZmodemTests`（13 项）：覆盖 CRC-16-XMODEM / CRC-32 向量校验、HEX / BIN16 / BIN32 帧编解码、`ZDLE` 全字节转义、分片字节边界探测与普通终端输出直通、内存环回多文件收发、`rz` 上传触发、`ZRPOS` 断点恢复、路径穿越拦截、大小上限、` (1)`/`(2)` 防覆盖后缀、`5×CAN + 5×BS` 取消恢复及畸形流容错；
-      2. `V33KittyAndTUITests`（9 项）：覆盖 Kitty 标志位掩码裁剪、主/备用屏栈隔离与 `RIS` 重置、`CSI` 分片序列重装配、5 项增强标志编码与 `flags == 0` 传统回退、`modifyOtherKeys` 优先级，以及 CJK / Variation Selector / ZWJ / 组合附标 / 框线 TUI 对齐；
-      3. `V33KubernetesOpsTests`（8 项）：覆盖 `custom-columns` / `-o wide` Pod 解析、Context 与 Namespace 解析、防注入白名单、多容器日志与 `kubectl exec` 构建、`kube-system` 受保护命名空间护栏、无 `kubectl` / 无 `kubeconfig` 降级及实时日志流与视图实例化；
-      4. `V33IntegrationTests`（6 项）：覆盖 `AppSettings.zmodemEnabled` 持久化与重置、`NativeSSHSession` ZMODEM 门控与防覆盖收发、`TerminalPaneItem` 进度/取消序列、`NativeTerminalView` Kitty 编码/回退与查询响应、`TerminalPaneItem` 查询响应回传及 `ProcessInspectorView` Kubernetes 标签页集成。
-    - 任何单项未通过立即熔断打包流水线。
+15. **v1.33.0 ZMODEM、Kitty 键盘协议、TUI 宽度与 Kubernetes 运维门禁 (RG-17 - 每版必测)**：
+    - 须通过 `V33*` 4 大测试套件（36 项）：
+      1. `V33ZmodemTests`（13 项）：CRC-16/32、HEX/BIN16/BIN32 编解码、`ZDLE` 转义、分片探测、环回收发、`rz`/`ZRPOS` 续传、路径穿越拦截、大小上限、防覆盖后缀、`5×CAN+5×BS` 取消及畸形流容错；
+      2. `V33KittyAndTUITests`（9 项）：Kitty 标志掩码、主/备屏栈隔离与 `RIS`、`CSI` 重装配、5 项增强编码与 `flags==0` 回退、`modifyOtherKeys` 优先级，及 CJK/VS/ZWJ/组合附标/TUI 框线对齐；
+      3. `V33KubernetesOpsTests`（8 项）：`custom-columns`/`-o wide` 解析、Context/Namespace 解析、防注入白名单、多容器日志/`kubectl exec`、`kube-system` 护栏、无 `kubectl`/`kubeconfig` 降级及实时日志流/视图；
+      4. `V33IntegrationTests`（6 项）：`AppSettings.zmodemEnabled` 持久化/重置、`NativeSSHSession` ZMODEM 门控与防覆盖收发、`TerminalPaneItem` 进度/取消、`NativeTerminalView` Kitty 编码与查询响应回传及 `ProcessInspectorView` Kubernetes 标签页。
 
 ---
 

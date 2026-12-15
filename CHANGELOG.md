@@ -2,6 +2,59 @@
 
 本项目的版本记录严格遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 与 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/) 规范。
 
+## [v1.34.0] - 2026-12-15 (Build 2026121501)
+
+### ✨ 新增特性 (Features)
+- **自定义会话分组管理与多端同步 (`SessionFolder`, `FolderManagerSheet`, `SessionStore`, `SidebarView`, `CommandPaletteModalView`, `iCloudSyncManager`)**：
+  - 新增持久化会话分组元数据模型（`SessionFolder`），支持创建、重命名、合并、删除（可选择「仅删除分组并将主机移入常用会话」或「连同主机及关联隧道一并删除」）、自定义图标与强调色、拖拽排序及一键清理空分组；
+  - 侧边栏分组右键菜单、主机拖拽跨组移动与「分组管理」独立弹窗全量打通，新增命令面板「管理会话分组 / 新建会话分组」动作与 `L10n` 双语本地化文案；
+  - 扩展 `iCloudSyncPayload` v2 同步结构以向后兼容地同步分组图标、配色与排序（附带重名冲突去重与 UUID 墓碑传播，杜绝多设备复活震荡），同步触发器 `groupFilter` 在分组重命名/合并时自动联动更新。
+
+### ⚡️ 体验优化 (Improvements)
+- **消除本机运行期主线程卡顿与 SwiftUI 布局告警 (`KeychainStore`, `SessionEditModal`, `SSHKeyVaultSettingsView`, `SFTPView`, `WorkspaceSupportingViews`)**：
+  - 为 `KeychainStore` 引入独立后台串行 I/O 队列（`saveAsync`/`deleteAsync` 与后台化 `get`），将会话保存/克隆/删除及私钥读取迁出 `@MainActor`，彻底消除 macOS `com.apple.runtime-issues:Security` 主线程阻塞性能诊断告警；
+  - 为紧凑旋转指示器补充 `.fixedSize()` 布局边界，消除 macOS SwiftUI `AppKitProgressView` 最小/最大尺寸约束 Fault；
+  - 将 `SFTPView` 连接状态监听收敛为 `connectionState == .connected` 布尔跳变，消除握手阶段 `onChange(of: SSHConnectionState)` 同帧多次更新 Fault；
+  - 优化终端 CJK 输入法组合态 `attributedSubstring(forProposedRange:)` 为按需局部切片（消除 250 万字符 `textStorage` 全量深拷贝），优化 `DirectoryChangeStreamParser` 为索引游标线性扫描与 `KeywordHighlighter` 仅对高亮规则执行正则，限制终端查找高亮上限 5000 条防止大日志卡顿。
+- **降低常驻内存占用与资源泄漏 (`WorkspaceTabAndPaneModels`, `WorkspaceView`, `SFTPDragAndPromiseSupport`, `RingBuffer`)**：
+  - `TerminalTabItem.fallbackRingBuffer` 改为懒加载（避免每标签页冗余预分配双份 10k–50k 行缓冲区），关闭主分屏时同步切换 `sshClient` 释放已断连客户端；
+  - 修复终端文件拖拽上传 `onResult` 强引用已关闭窗格/标签页、`SFTPOutlineViewDragDropBridge.dismantleNSView` 未释放会话与回调，以及 `CSI 2/3 J` 清屏未释放回滚字符串内存的问题。
+
+### 🐞 问题修复 (Bug Fixes)
+- **安全与凭据保护加固 (`iCloudSyncManager`, `SessionBundleExporter`, `SessionLogger`, `KnownHostsManager`, `SFTPRemoteOperations`, `SSHKeyVaultSettingsView`, `TerminalViewBridge`)**：
+  - 修复 `iCloudSyncManager.sanitizeForCloud` 未清洗 `.privateKey`/`.certificate` 旧版明文口令与 `certPath` PEM 的泄漏隐患；
+  - 修复 `.aetherpack` 导入在无保险库管理器回退路径下将明文私钥 PEM 写入 `sessions.json` 的问题（改为安全写入 `vault.priv.<UUID>` 钥匙串引用），加固 OpenSSH Config 导出防换行注入；
+  - 修复 `SessionLogRedactor` 跨 PTY 分片可能绕过 PEM/Bearer 脱敏及共享 `DateFormatter` 并发安全隐患；
+  - 加固 `SFTPRemoteOperations.removeDirectoryCommand` 护栏，彻底拦截 `~/`、`//`、`/.`、`./`、`$HOME` 等别名路径绕过；
+  - 修复 `SSHKeyVaultSettingsView` 导出加密备份点击「随机口令」后口令不可见导致备份永久锁死的问题（自动明文展示并通过 `SensitivePasteboardHelper` 限时复制）；
+  - 修复 `TerminalViewBridge` 嵌套 `\e[200~`/`\e[201~` 及 C1 `\u{009B}` 的 Bracketed Paste 注入绕过；
+  - 修复 `KnownHostsManager` 跨线程读写竞态、支持移除 OpenSSH `|1|salt|hash` 哈希冲突条目并保护 `@revoked`/`@cert-authority` 安全标记。
+- **终端引擎、SSH 进程与 ZMODEM 稳定性修复 (`RingBuffer`, `TerminalViewBridge`, `ShellIntegrationTracker`, `ZmodemTransferSession`, `RemoteLogTailStreamer`, `SSHControlMasterPool`, `NativeSSHSession`, `LocalTerminalSession`, `TransferManager`, `ExternalEditSessionManager`)**：
+  - 将 `TerminalRingBuffer` 6 个回调属性纳入锁保护，新增原子 `consumeRenderSnapshot` 消除 `NativeTerminalView.refresh()` 渲染 TOCTOU 丢行/重行，钳制恶意 CSI 计数防 OOM/整数溢出与备用屏退出后 `CSI X` 范围崩溃，将 `OSC 133` 完成回调移出锁外防死锁，补齐 `NSLayoutManager` glyph 边界保护、SGR 58 下划线色解析与普通屏鼠标坐标偏移修正；
+  - 修复 `ZmodemStreamDetector` 面对连续 `*` 字符横幅的 `O(N³)` 阻塞及大文件上传持锁全量缓存在内存的问题（收敛至 64 KB 有界流式窗口 + `O_CLOEXEC|O_NOFOLLOW`）；
+  - 重构 `RemoteLogTailStreamer` 以 `DispatchSource` + `terminationHandler` 异步等待替代 `waitUntilExit()`，彻底消除 Swift 协作线程池耗尽与启动/取消竞态；
+  - 修复 `SSHControlMasterPool` 释放竞态与主线程 300ms 阻塞、PTY `slave` FD 泄漏及 `SIGKILL` 僵尸进程、`NativeSSHSession` 连接租约错释与快退 EOF 泄漏、`LocalTerminalSession.executeCommandWithResult` 丢失真实退出码/stderr 与 `ExternalEditSessionManager` 并发上传竞态。
+- **更新器、侧边栏与工作区体验修复 (`UpdateManager`, `SidebarView`, `SessionEditModal`, `SSHConfigParser`, `ApexTermApp`, `KubernetesOpsView`, `LocalDualPaneView`, `AuditLogViewerSheet`, `WindowStateView`)**：
+  - 修复 `UpdateManager` 更新脚本在 `umask 077` 下使用 `cp -R` 将 `/Applications/AetherTerm.app` 权限剥离为 `0700` 的问题（改为 `(umask 022 && cp -RpP ...)`），并补齐重入保护与下载文件名路径穿越校验；
+  - 修复侧边栏在激活搜索或智能筛选时删除分组漏计隐藏 `[PROD]` 主机、大小写不一致导致主机消失、编辑会话或重导入 `~/.ssh/config` 丢失置顶/环境分级/tmux 恢复配置的问题；
+  - 修复分屏头 `×` 按钮绕过 TUI 关闭保护、`WorkspaceView` 未实时监听连接态变更、`ApexTermApp` URL 路由与退出清理重复执行、`KubernetesOpsView` 2×–3× 重复 SSH 拉取、`LocalDualPaneView` 重绘重复实例化会话及 `AuditLogViewerSheet` 过滤后预览错位问题。
+
+### 🧪 质量门禁与性能对比 (Verification & Benchmarks)
+- **全量自动化测试与 Tart VM 真机链路验证 (`./scripts/test_vm_acceptance.sh`)**：
+  - `ApexSSHTests` **792 项**（含 6 项环境条件跳过：1 项 store-only 用例与 5 项公网集成用例）、**0 失败**，含 **Tart VM (`macos27`) 真实 SSH/SFTP/监控集成测试 10/10 全部通过**；
+  - `ApexCoreTests` **110 项全部通过**（0 失败），全量总计 **902 项** XCTest 零失败；
+  - 新增 `V34FolderManagementTests`（8/8 通过）与 `AuditHardeningRegressionTests`（12/12 通过）；`RG-08 ~ RG-17` 全部门禁全绿；
+  - Python 门禁脚本测试（`scripts/tests`）**81/81 全部通过**；Swift 6 零警告零错误。
+- **8 大 Release 性能基准测试 (`FullPerformanceBenchmarkTests`, 8/8 通过)**：
+  - `[Benchmark 1]` RingBuffer 写入吞吐：`1,782,974 行/秒`（`180.24 MB/秒`，单行 `560.9 ns`）
+  - `[Benchmark 2]` ANSI / TrueColor 颜色解析：`417,816 spans/秒`（`2.393 μs/span`）
+  - `[Benchmark 3]` 内存水位与驻留集（RSS）：Release 峰值 `99.66 MB`（初始 `36.53 MB`，存储 `1,823,958` 字符，上限 `2,500,000`，符合 `≤ 250 MB` 门禁）
+  - `[Benchmark 4]` 16 线程并发写入吞吐：`1,598,487 writes/秒`
+  - `[Benchmark 5]` 64 核 Linux 无代理指标解析：`365,501 次/秒`（`2.74 μs/次`）
+  - `[Benchmark 6]` OpenSSH 500 主机集群解析：`154,024 hosts/秒`
+  - `[Benchmark 7]` SFTP 100 任务并发调度：`1,077 tasks/秒`
+  - `[Benchmark 8]` 终端物理按键直通延迟：`6.97 微秒 (μs)`（`143,517 keys/秒`）
+
 ## [v1.33.0] - 2026-12-08 (Build 2026120801)
 
 ### ✨ 新增特性 (Features)

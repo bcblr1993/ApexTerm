@@ -57,7 +57,7 @@ Aether Native 系列的纯原生 SSH 终端与 SFTP 运维工作台。官网：[
 - **SSH ControlMaster 连接复用池 (`SSHControlMasterPool`)**：同主机、端口、密钥与跳板机链的多标签页、SFTP 传输、后台监控与批量任务自动复用已认证主通道，消除重复 2FA/密码握手；
 - **多主机分屏、白名单广播围栏与批量模板**：支持 `1×2` / `2×1` / `1+2` / `2×2` 多窗格布局与无损放大（保留查找与滚动位置），多终端广播栏默认隐藏并按显式白名单勾选目标分发，支持 `[PROD]` / `[STAGING]` / `[DEV]` 环境分级标签与生产环境高危二次确认，以及可复用批量运维命令模板；
 - **SSH 端口转发与隧道自动重连**：支持 Local (`-L`) / Remote (`-R`) / Dynamic SOCKS5 (`-D`) 隧道指数退避自愈重连、多跳 `ProxyJump (-J)`、Agent 转发 (`-A`)、压缩 (`-C`) 与自定义 `ProxyCommand`；
-- **iCloud v2 多设备同步与工作区快照**：支持基于墓碑传播与时间戳胜出的 **iCloud Cloud Vault v2** 同步及冲突差异预览（`iCloudConflictDiffSheet`），支持零凭据工作区快照保存/启动恢复，以及 AES-256-GCM 加密的 `.aetherpack` 分组分享包。
+- **iCloud v2 多设备同步、自定义分组管理与工作区快照**：支持自定义会话分组管理（新建/重命名/合并/删除、图标与强调色定制、拖拽排序及空分组清理）、基于墓碑传播与时间戳胜出的 **iCloud Cloud Vault v2** 同步及冲突差异预览（`iCloudConflictDiffSheet`），支持零凭据工作区快照保存/启动恢复，以及 AES-256-GCM 加密的 `.aetherpack` 分组分享包。
 
 ### 5. 🛡️ Touch ID 应用锁、加密密钥保险库与审计脱敏
 - **Touch ID / 系统密码应用锁**：支持 `⌘⇧L` 一键锁定、闲置自动锁定与切至后台自动锁定，锁定后使用 `.ultraThinMaterial` 毛玻璃遮罩彻底隐藏终端、SFTP 与凭据内容；

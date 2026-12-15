@@ -50,6 +50,7 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
     }
     
     private let stateLock = NSLock()
+    private var pendingAsyncWrites: Int = 0
     private var storedConnectionState: SSHConnectionState = .disconnected
     public private(set) var connectionState: SSHConnectionState {
         get { stateLock.withLock { storedConnectionState } }
@@ -742,19 +743,21 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
         if !reaped {
             _ = kill(-pid, SIGKILL)
             _ = kill(pid, SIGKILL)
-            _ = waitpid(pid, &status, WNOHANG)
+            var bgStatus: Int32 = 0
+            while waitpid(pid, &bgStatus, 0) == -1 && errno == EINTR {}
         }
     }
     
     public func terminatePTYProcess() {
-        let (timer, procSource, readSrc, pid, fd) = stateLock.withLock {
-            () -> (Task<Void, Never>?, DispatchSourceProcess?, DispatchSourceRead?, pid_t, Int32) in
+        let (timer, procSource, readSrc, pid, fd, tempDir) = stateLock.withLock {
+            () -> (Task<Void, Never>?, DispatchSourceProcess?, DispatchSourceRead?, pid_t, Int32, URL?) in
             let t = metricsTimer; metricsTimer = nil
             let pSrc = processSource; processSource = nil
             let rSrc = readSource; readSource = nil
             let child = childPid; childPid = -1
             let master = ptyMasterFd; ptyMasterFd = -1
-            return (t, pSrc, rSrc, child, master)
+            let dir = shellIntegrationTempDir; shellIntegrationTempDir = nil
+            return (t, pSrc, rSrc, child, master, dir)
         }
         timer?.cancel()
         procSource?.cancel()
@@ -767,10 +770,12 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
         if pid > 0 {
             queue.async {
                 Self.reapAndKillIfNeeded(pid: pid)
-                self.cleanupShellIntegrationTempDir()
+                if let tempDir {
+                    try? FileManager.default.removeItem(at: tempDir)
+                }
             }
-        } else {
-            cleanupShellIntegrationTempDir()
+        } else if let tempDir {
+            try? FileManager.default.removeItem(at: tempDir)
         }
     }
 
@@ -826,7 +831,10 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
             if w == 0 || (w == -1 && errno == EINTR) {
                 _ = kill(-pid, SIGKILL)
                 _ = kill(pid, SIGKILL)
-                _ = waitpid(pid, &status, WNOHANG)
+                DispatchQueue.global(qos: .utility).async {
+                    var bgStatus: Int32 = 0
+                    while waitpid(pid, &bgStatus, 0) == -1 && errno == EINTR {}
+                }
             }
         }
         if let tempDir {
@@ -840,16 +848,28 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
     
     public func sendInputSync(_ data: Data) {
         guard !data.isEmpty else { return }
-        let descriptor = stateLock.withLock { () -> Int32 in
-            ptyMasterFd >= 0 ? dup(ptyMasterFd) : -1
+        let (descriptor, useAsync): (Int32, Bool) = stateLock.withLock {
+            guard ptyMasterFd >= 0 else { return (-1, false) }
+            let fd = fcntl(ptyMasterFd, F_DUPFD_CLOEXEC, 0)
+            guard fd >= 0 else { return (-1, false) }
+            if data.count <= 512 && pendingAsyncWrites == 0 {
+                return (fd, false)
+            }
+            pendingAsyncWrites += 1
+            return (fd, true)
         }
         guard descriptor >= 0 else { return }
-        if data.count <= 512 {
+        if !useAsync {
             defer { close(descriptor) }
             NativeSSHSession.writePTYInput(data, to: descriptor)
         } else {
             inputQueue.async {
-                defer { close(descriptor) }
+                defer {
+                    close(descriptor)
+                    self.stateLock.withLock {
+                        self.pendingAsyncWrites = max(0, self.pendingAsyncWrites - 1)
+                    }
+                }
                 NativeSSHSession.writePTYInput(data, to: descriptor)
             }
         }
@@ -860,7 +880,7 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
         let validRows = max(3, rows)
         let (fd, pid) = stateLock.withLock { () -> (Int32, pid_t) in
             currentDimensions = (validCols, validRows)
-            return (ptyMasterFd >= 0 ? dup(ptyMasterFd) : -1, childPid)
+            return (ptyMasterFd >= 0 ? fcntl(ptyMasterFd, F_DUPFD_CLOEXEC, 0) : -1, childPid)
         }
         guard fd != -1 else { return }
         defer { close(fd) }
@@ -1050,28 +1070,84 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
         }
     }
     
-    /// Executes a one-shot command locally
-    public func executeCommand(_ command: String) async throws -> String {
-        return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/bin/sh")
-                process.arguments = ["-c", command]
-                let pipe = Pipe()
-                process.standardInput = FileHandle.nullDevice
-                process.standardOutput = pipe
-                process.standardError = FileHandle.nullDevice
-                do {
-                    try process.run()
-                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                    process.waitUntilExit()
-                    let output = String(data: data, encoding: .utf8) ?? ""
-                    continuation.resume(returning: output)
-                } catch {
-                    continuation.resume(returning: "")
+    /// Executes a one-shot command locally with real exit code, stderr capture, output cap, and cancellation support.
+    public func executeCommandWithResult(_ command: String) async throws -> SSHCommandResult {
+        try await withTaskCancellationHandler {
+            let processBox = OSAllocatedUnfairLock<Process?>(initialState: nil)
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        if Task.isCancelled {
+                            continuation.resume(throwing: CancellationError())
+                            return
+                        }
+                        let startedAt = Date()
+                        let process = Process()
+                        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+                        process.arguments = ["-c", command]
+                        let outPipe = Pipe()
+                        let errPipe = Pipe()
+                        process.standardInput = FileHandle.nullDevice
+                        process.standardOutput = outPipe
+                        process.standardError = errPipe
+                        processBox.withLock { $0 = process }
+                        do {
+                            try process.run()
+                            try? outPipe.fileHandleForWriting.close()
+                            try? errPipe.fileHandleForWriting.close()
+                            let maxBytes = 512 * 1024
+                            let outBox = OSAllocatedUnfairLock(initialState: Data())
+                            let errBox = OSAllocatedUnfairLock(initialState: Data())
+                            let group = DispatchGroup()
+                            group.enter()
+                            DispatchQueue.global(qos: .userInitiated).async {
+                                defer { group.leave() }
+                                var collected = Data()
+                                while collected.count < maxBytes {
+                                    let chunk = (try? outPipe.fileHandleForReading.read(upToCount: min(16_384, maxBytes - collected.count))) ?? Data()
+                                    if chunk.isEmpty { break }
+                                    collected.append(chunk)
+                                }
+                                try? outPipe.fileHandleForReading.close()
+                                let finalOut = collected
+                                outBox.withLock { $0 = finalOut }
+                            }
+                            group.enter()
+                            DispatchQueue.global(qos: .userInitiated).async {
+                                defer { group.leave() }
+                                var collected = Data()
+                                while collected.count < maxBytes {
+                                    let chunk = (try? errPipe.fileHandleForReading.read(upToCount: min(16_384, maxBytes - collected.count))) ?? Data()
+                                    if chunk.isEmpty { break }
+                                    collected.append(chunk)
+                                }
+                                try? errPipe.fileHandleForReading.close()
+                                let finalErr = collected
+                                errBox.withLock { $0 = finalErr }
+                            }
+                            process.waitUntilExit()
+                            group.wait()
+                            let stdout = String(decoding: outBox.withLock { $0 }, as: UTF8.self)
+                            let stderr = String(decoding: errBox.withLock { $0 }, as: UTF8.self)
+                            let durationMs = max(0.0, Date().timeIntervalSince(startedAt) * 1000.0)
+                            continuation.resume(returning: SSHCommandResult(stdout: stdout, stderr: stderr, exitCode: process.terminationStatus, durationMs: durationMs))
+                        } catch {
+                            continuation.resume(throwing: error)
+                        }
+                    }
+                }
+            } onCancel: {
+                if let proc = processBox.withLock({ $0 }), proc.isRunning {
+                    proc.terminate()
                 }
             }
-        }
+        } onCancel: {}
+    }
+
+    /// Executes a one-shot command locally
+    public func executeCommand(_ command: String) async throws -> String {
+        let result = try await executeCommandWithResult(command)
+        return result.stdout
     }
 
     public func testConnection() async -> SSHTestConnectionResult {

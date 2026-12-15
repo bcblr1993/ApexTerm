@@ -63,6 +63,8 @@ public struct SSHKeyVaultSettingsView: View {
     @State private var showingBackupExportSheet: Bool = false
     @State private var backupExportPassphrase: String = ""
     @State private var backupExportConfirm: String = ""
+    @State private var showBackupPassphrase: Bool = false
+    @State private var backupExportPassphraseCopiedHint: String?
     @State private var backupExportError: String?
     @State private var isAuthorizingBackupAction: Bool = false
 
@@ -551,7 +553,7 @@ public struct SSHKeyVaultSettingsView: View {
 
             let pem: String
             do {
-                pem = try KeychainStore.shared.getSync(key: key.keychainPrivateKeyRef)
+                pem = try await KeychainStore.shared.get(key: key.keychainPrivateKeyRef)
             } catch {
                 showToast("读取钥匙串私钥失败：\(error.localizedDescription)")
                 return
@@ -642,17 +644,49 @@ public struct SSHKeyVaultSettingsView: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    SecureField("设置备份加密口令", text: $backupExportPassphrase)
-                        .textFieldStyle(.roundedBorder)
+                HStack(spacing: 6) {
+                    Group {
+                        if showBackupPassphrase {
+                            TextField("设置备份加密口令", text: $backupExportPassphrase)
+                        } else {
+                            SecureField("设置备份加密口令", text: $backupExportPassphrase)
+                        }
+                    }
+                    .textFieldStyle(.roundedBorder)
+                    Button {
+                        showBackupPassphrase.toggle()
+                    } label: {
+                        Image(systemName: showBackupPassphrase ? "eye.slash" : "eye")
+                            .font(.system(size: 12))
+                            .foregroundStyle(ApexStyle.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(showBackupPassphrase ? "隐藏口令" : "显示口令")
+                    .accessibilityLabel(showBackupPassphrase ? "隐藏备份口令" : "显示备份口令")
+
                     ApexActionButton("随机口令", icon: "wand.and.stars", tint: ApexStyle.secondary, size: .small) {
                         let generated = SharePackCrypto.generateReadablePassphrase()
                         backupExportPassphrase = generated
                         backupExportConfirm = generated
+                        showBackupPassphrase = true
+                        SensitivePasteboardHelper.shared.copySecret(generated)
+                        backupExportPassphraseCopiedHint = "已生成随机口令并复制到剪贴板，请妥善保存（30 秒后自动清空剪贴板）"
                     }
                 }
-                SecureField("再次确认备份口令", text: $backupExportConfirm)
-                    .textFieldStyle(.roundedBorder)
+                Group {
+                    if showBackupPassphrase {
+                        TextField("再次确认备份口令", text: $backupExportConfirm)
+                    } else {
+                        SecureField("再次确认备份口令", text: $backupExportConfirm)
+                    }
+                }
+                .textFieldStyle(.roundedBorder)
+
+                if let hint = backupExportPassphraseCopiedHint {
+                    Text(hint)
+                        .font(.caption)
+                        .foregroundStyle(ApexStyle.success)
+                }
             }
 
             if let backupExportError {

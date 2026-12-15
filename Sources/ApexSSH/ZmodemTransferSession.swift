@@ -183,10 +183,42 @@ public struct ZmodemStreamDetector: Sendable {
                 }
             }
 
-            // 3. Check for ZPAD ('*') header start.
+            // 3. Check for ZPAD ('*') header start (linear-time run-skipping to avoid O(N^3) on '*' banners).
             if bytes[index] == ZmodemConstants.zpad {
+                var runEnd = index + 1
+                while runEnd < bytes.count && bytes[runEnd] == ZmodemConstants.zpad {
+                    runEnd += 1
+                }
+                if runEnd == bytes.count {
+                    // Trailing '*' run at end of chunk: only hold at most 2 ZPADs for cross-packet framing.
+                    let holdCount = min(2, runEnd - index)
+                    let flushEnd = runEnd - holdCount
+                    if flushEnd > index {
+                        passthrough.append(contentsOf: bytes[index..<flushEnd])
+                    }
+                    let holdFrom = Self.rzBannerStartIndex(in: passthrough)
+                    let heldBanner = passthrough[holdFrom...]
+                    passthrough = passthrough[..<holdFrom]
+                    var held = Data(heldBanner)
+                    held.append(contentsOf: bytes[flushEnd..<runEnd])
+                    pending = held
+                    return ScanResult(passthroughData: passthrough, detectedTrigger: nil, remainingZmodemData: Data())
+                }
+                if bytes[runEnd] != ZmodemConstants.zdle {
+                    // Ordinary '*' run (e.g. CLI banner or SQL border) not followed by ZDLE: pass through in O(1).
+                    passthrough.append(contentsOf: bytes[index..<runEnd])
+                    index = runEnd
+                    continue
+                }
+
+                // Only the last 1-2 ZPADs before ZDLE can start a valid ZMODEM header.
+                let probeStart = max(index, runEnd - 2)
+                if probeStart > index {
+                    passthrough.append(contentsOf: bytes[index..<probeStart])
+                }
+
                 var probe = ZmodemFrameDecoder()
-                var probeOffset = index
+                var probeOffset = probeStart
                 var matchedHeader: ZmodemHeader?
                 var failedProbe = false
                 var incompleteAtEnd = true
@@ -208,8 +240,8 @@ public struct ZmodemStreamDetector: Sendable {
                         break
                     }
 
-                    // If decoder returned to idle without emitting a header, this '*' was ordinary text.
-                    if !Self.decoderLooksActive(slice: Array(bytes[index..<probeOffset])) {
+                    // If decoder returned to idle without emitting a header, this sequence was ordinary text.
+                    if !Self.decoderLooksActive(slice: Array(bytes[probeStart..<probeOffset])) {
                         failedProbe = true
                         incompleteAtEnd = false
                         break
@@ -221,7 +253,7 @@ public struct ZmodemStreamDetector: Sendable {
                     let trigger: ZmodemTriggerEvent = header.type == .zrqinit
                         ? .receiveReady(header)
                         : .sendRequested(header)
-                    let remaining = Data(bytes[index...])
+                    let remaining = Data(bytes[probeStart...])
                     pending.removeAll(keepingCapacity: false)
                     return ScanResult(
                         passthroughData: passthrough,
@@ -230,15 +262,19 @@ public struct ZmodemStreamDetector: Sendable {
                     )
                 }
 
-                if incompleteAtEnd && !failedProbe && (bytes.count - index) <= maxHoldBytes {
+                if incompleteAtEnd && !failedProbe && (bytes.count - probeStart) <= maxHoldBytes {
                     let holdFrom = Self.rzBannerStartIndex(in: passthrough)
                     let heldBanner = passthrough[holdFrom...]
                     passthrough = passthrough[..<holdFrom]
                     var held = Data(heldBanner)
-                    held.append(contentsOf: bytes[index...])
+                    held.append(contentsOf: bytes[probeStart...])
                     pending = held
                     return ScanResult(passthroughData: passthrough, detectedTrigger: nil, remainingZmodemData: Data())
                 }
+
+                passthrough.append(contentsOf: bytes[probeStart..<runEnd])
+                index = runEnd
+                continue
             }
 
             passthrough.append(bytes[index])
@@ -1341,7 +1377,9 @@ public final class ZmodemTransferSession: Sendable {
             let encoding: ZmodemFrameEncoding = ctx.useCRC32 ? .bin32 : .bin16
             let zfileHeader = ZmodemHeader(encoding: encoding, type: .zfile, p0: 0, p1: 0, p2: 0, p3: 0)
             let remainingFiles = ctx.files.count - ctx.currentIndex
-            let remainingBytes = ctx.totalBytesAllFiles - ctx.totalBytesSentBeforeCurrent
+            let remainingBytes = ctx.totalBytesAllFiles >= ctx.totalBytesSentBeforeCurrent
+                ? (ctx.totalBytesAllFiles - ctx.totalBytesSentBeforeCurrent)
+                : 0
             let info = ZmodemFileInfo(
                 rawFilename: url.lastPathComponent,
                 fileSize: fileSize,
@@ -1416,15 +1454,18 @@ public final class ZmodemTransferSession: Sendable {
                 position: UInt32(truncatingIfNeeded: offset)
             ).encode()
 
+            // Bound in-flight ZDATA bursts even when peer advertises bufferSize == 0 (streaming)
+            // so large uploads never buffer entire files in RAM or overflow PTY write backpressure.
+            let maxStreamingWindow: UInt64 = 65_536
             let windowLimit: UInt64 = ctx.remoteBufferSize > 0
-                ? UInt64(ctx.remoteBufferSize)
-                : UInt64.max
+                ? min(UInt64(ctx.remoteBufferSize), maxStreamingWindow)
+                : maxStreamingWindow
             var sentInWindow: UInt64 = 0
             var hitWindowBoundary = false
 
             while ctx.currentOffset < ctx.currentFileSize {
                 let remainingInFile = ctx.currentFileSize - ctx.currentOffset
-                let remainingInWindow = windowLimit == UInt64.max ? UInt64(chunkSize) : (windowLimit - sentInWindow)
+                let remainingInWindow = windowLimit - sentInWindow
                 let readCount = Int(min(UInt64(chunkSize), min(remainingInFile, remainingInWindow)))
                 guard readCount > 0 else {
                     hitWindowBoundary = true
@@ -1440,7 +1481,7 @@ public final class ZmodemTransferSession: Sendable {
                 sentInWindow += UInt64(chunk.count)
 
                 let isEOF = ctx.currentOffset >= ctx.currentFileSize
-                let isWindowEnd = windowLimit != UInt64.max && sentInWindow >= windowLimit && !isEOF
+                let isWindowEnd = sentInWindow >= windowLimit && !isEOF
                 let subpacketEnd: ZmodemSubpacketEnd
                 if isEOF {
                     subpacketEnd = .zcrce
@@ -1592,8 +1633,8 @@ public final class ZmodemTransferSession: Sendable {
 
     private static func openExclusiveFileForWrite(at url: URL, allowOverwrite: Bool) throws -> FileHandle {
         let flags: Int32 = allowOverwrite
-            ? (O_WRONLY | O_CREAT | O_TRUNC)
-            : (O_WRONLY | O_CREAT | O_EXCL)
+            ? (O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW)
+            : (O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW)
         let fd = open(url.path, flags, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
         guard fd >= 0 else {
             let reason = String(cString: strerror(errno))

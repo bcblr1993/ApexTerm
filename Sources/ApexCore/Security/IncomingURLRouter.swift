@@ -349,8 +349,9 @@ public final class IncomingURLRouter: ObservableObject {
             return .failure(.missingHost)
         }
 
-        let username = params["user"] ?? params["username"]
-        if let username, !username.isEmpty {
+        let rawUsername = params["user"] ?? params["username"]
+        let username: String? = (rawUsername?.isEmpty == false) ? rawUsername : nil
+        if let username {
             guard isValidUsername(username) else {
                 return .failure(.invalidDestination)
             }

@@ -264,14 +264,28 @@ private final class ApexTermAppDelegate: NSObject, NSApplicationDelegate, UNUser
         return true
     }
 
+    private var lastHandledURL: (url: URL, at: Date)?
+
+    func shouldHandleIncomingURL(_ url: URL, now: Date = Date()) -> Bool {
+        if let last = lastHandledURL,
+           last.url == url,
+           now.timeIntervalSince(last.at) < 1.0 {
+            return false
+        }
+        lastHandledURL = (url, now)
+        return true
+    }
+
     func application(_ application: NSApplication, open urls: [URL]) {
         if let targetURL = urls.first(where: { SessionBundleExporter.isSupportedShareFileURL($0) }) {
+            guard shouldHandleIncomingURL(targetURL) else { return }
             enqueueOrDispatchShareImport(url: targetURL)
             reopenMainWindow?()
             NSApp.activate(ignoringOtherApps: true)
             return
         }
         if let routeURL = urls.first(where: { IncomingURLRouter.isSupportedURL($0) }) {
+            guard shouldHandleIncomingURL(routeURL) else { return }
             if IncomingURLRouter.shared.handle(url: routeURL, sessionStore: SessionStore.shared) {
                 reopenMainWindow?()
                 NSApp.activate(ignoringOtherApps: true)
@@ -299,6 +313,7 @@ struct ApexTermApp: App {
     @State private var isShortcutsPresented = false
     @State private var isNewSessionPresented = false
     @State private var hasAttemptedSnapshotRestore = false
+    @State private var hasPerformedTerminationCleanup = false
     
     var body: some Scene {
         WindowGroup(id: "main") {
@@ -404,6 +419,7 @@ struct ApexTermApp: App {
                 }
             }
             .onOpenURL { url in
+                guard appDelegate.shouldHandleIncomingURL(url) else { return }
                 if SessionBundleExporter.isSupportedShareFileURL(url) {
                     appDelegate.enqueueOrDispatchShareImport(url: url)
                     showMainWindow()
@@ -788,6 +804,8 @@ struct ApexTermApp: App {
     }
 
     private func performBeforeTerminateCleanup() {
+        guard !hasPerformedTerminationCleanup else { return }
+        hasPerformedTerminationCleanup = true
         persistLastWorkspaceSnapshot()
         SSHControlMasterPool.shared.closeAll()
         SSHTunnelManager.shared.stopAll()

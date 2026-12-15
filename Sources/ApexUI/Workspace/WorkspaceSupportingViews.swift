@@ -171,6 +171,7 @@ public struct WorkspaceMainAreaWithMetricsDock: View {
     let activeTabs: [TerminalTabItem]
     let isBroadcastActive: Bool
     var selectedBroadcastTabIDs: Set<UUID>? = nil
+    var onRequestClosePane: ((UUID) -> Void)? = nil
     @Binding var isSFTPVisible: Bool
     @Binding var splitRatio: CGFloat
     @Binding var splitDragStartRatio: CGFloat?
@@ -203,6 +204,7 @@ public struct WorkspaceMainAreaWithMetricsDock: View {
                     activeTabs: activeTabs,
                     isBroadcastActive: isBroadcastActive,
                     selectedBroadcastTabIDs: selectedBroadcastTabIDs,
+                    onRequestClosePane: onRequestClosePane,
                     isSFTPVisible: $isSFTPVisible,
                     splitRatio: $splitRatio,
                     splitDragStartRatio: $splitDragStartRatio,
@@ -1041,6 +1043,7 @@ struct ConnectionStatusView: View {
             if case .connecting = pane.connectionState {
                 ProgressView()
                     .controlSize(.mini)
+                    .fixedSize()
                     .scaleEffect(0.75)
                     .frame(width: 9, height: 9)
             } else {
@@ -1131,6 +1134,7 @@ struct TabButton: View {
                 if case .connecting = tab.connectionState {
                     ProgressView()
                         .controlSize(.mini)
+                        .fixedSize()
                         .scaleEffect(0.65)
                         .frame(width: 8, height: 8)
                 } else {

@@ -7,6 +7,7 @@ public final class KeychainStore: @unchecked Sendable {
     public static let shared = KeychainStore()
     
     private let serviceName = "com.apexterm.ssh.credentials"
+    private static let ioQueue = DispatchQueue(label: "com.apexterm.keychain.io", qos: .userInitiated)
     
     public init() {}
 
@@ -111,19 +112,44 @@ public final class KeychainStore: @unchecked Sendable {
         return secret
     }
 
-    /// Retrieve password or private key with optional Touch ID biometric challenge
+    /// Asynchronously saves a secret off the main thread to avoid macOS Security main-thread stalls.
+    @discardableResult
+    public func saveAsync(key: String, secret: String) async throws -> String {
+        try await withCheckedThrowingContinuation { continuation in
+            Self.ioQueue.async {
+                do {
+                    let saved = try self.save(key: key, secret: secret)
+                    continuation.resume(returning: saved)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// Retrieve password or private key off the main thread with optional Touch ID biometric challenge
     public func get(key: String, promptTouchID: Bool = false, promptReason: String = "Authenticate to access SSH credentials") async throws -> String {
         if promptTouchID {
             let context = LAContext()
             var authError: NSError?
-            if context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError) {
-                let success = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: promptReason)
-                if !success {
-                    throw KeychainError.biometricAuthenticationFailed
+            guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError) else {
+                throw KeychainError.biometricAuthenticationFailed
+            }
+            let success = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: promptReason)
+            if !success {
+                throw KeychainError.biometricAuthenticationFailed
+            }
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            Self.ioQueue.async {
+                do {
+                    let value = try self.getSync(key: key)
+                    continuation.resume(returning: value)
+                } catch {
+                    continuation.resume(throwing: error)
                 }
             }
         }
-        return try getSync(key: key)
     }
     
     /// Delete a secret
@@ -131,6 +157,20 @@ public final class KeychainStore: @unchecked Sendable {
         let status = SecItemDelete(matchQuery(key) as CFDictionary)
         if status != errSecSuccess && status != errSecItemNotFound {
             throw KeychainError.deleteFailed(status)
+        }
+    }
+
+    /// Asynchronously deletes a secret off the main thread.
+    public func deleteAsync(key: String) async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            Self.ioQueue.async {
+                do {
+                    try self.delete(key: key)
+                    continuation.resume(returning: ())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
         }
     }
 }

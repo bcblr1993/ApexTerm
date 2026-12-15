@@ -39,6 +39,7 @@ public final class iCloudSyncManager: ObservableObject {
         var knownTriggerIDs: Set<UUID> = []
         var knownTunnelIDs: Set<UUID> = []
         var knownBatchTemplateIDs: Set<UUID> = []
+        var knownFolderIDs: Set<UUID> = []
         var knownBookmarkPaths: Set<String> = []
         var itemHashes: [UUID: String] = [:]
         var itemUpdatedAt: [UUID: Date] = [:]
@@ -54,6 +55,7 @@ public final class iCloudSyncManager: ObservableObject {
             knownTriggerIDs = try container.decodeIfPresent(Set<UUID>.self, forKey: .knownTriggerIDs) ?? []
             knownTunnelIDs = try container.decodeIfPresent(Set<UUID>.self, forKey: .knownTunnelIDs) ?? []
             knownBatchTemplateIDs = try container.decodeIfPresent(Set<UUID>.self, forKey: .knownBatchTemplateIDs) ?? []
+            knownFolderIDs = try container.decodeIfPresent(Set<UUID>.self, forKey: .knownFolderIDs) ?? []
             knownBookmarkPaths = try container.decodeIfPresent(Set<String>.self, forKey: .knownBookmarkPaths) ?? []
             itemHashes = try container.decodeIfPresent([UUID: String].self, forKey: .itemHashes) ?? [:]
             itemUpdatedAt = try container.decodeIfPresent([UUID: Date].self, forKey: .itemUpdatedAt) ?? [:]
@@ -145,19 +147,22 @@ public final class iCloudSyncManager: ObservableObject {
                     s.authMethod = .password(keychainRef: "")
                 }
             case .privateKey(let keychainRef, let passphraseRef):
-                // If keychainRef accidentally contains raw private key PEM markers, redact it to a safe reference
-                if keychainRef.contains("PRIVATE KEY") {
-                    s.authMethod = .privateKey(keychainRef: "redacted_key_ref", passphraseRef: passphraseRef)
-                } else {
-                    s.authMethod = .privateKey(keychainRef: keychainRef, passphraseRef: passphraseRef)
+                // Strip any raw private key PEM material and any non-managed legacy plaintext passphrase.
+                let safeKeyRef = keychainRef.contains("PRIVATE KEY") ? "redacted_key_ref" : keychainRef
+                let safePassRef: String? = passphraseRef.flatMap { raw in
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return KeychainStore.isManagedReference(trimmed) ? trimmed : nil
                 }
+                s.authMethod = .privateKey(keychainRef: safeKeyRef, passphraseRef: safePassRef)
             case .certificate(let keychainRef, let certPath, let passphraseRef):
-                // If keychainRef accidentally contains raw private key PEM markers, redact it to a safe reference
-                if keychainRef.contains("PRIVATE KEY") {
-                    s.authMethod = .certificate(keychainRef: "redacted_key_ref", certificatePath: certPath, passphraseRef: passphraseRef)
-                } else {
-                    s.authMethod = .certificate(keychainRef: keychainRef, certificatePath: certPath, passphraseRef: passphraseRef)
+                // Strip raw private key PEM material and any non-managed legacy plaintext passphrase.
+                let safeKeyRef = keychainRef.contains("PRIVATE KEY") ? "redacted_key_ref" : keychainRef
+                let safeCertPath = certPath.contains("PRIVATE KEY") ? "redacted_cert_ref" : certPath
+                let safePassRef: String? = passphraseRef.flatMap { raw in
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return KeychainStore.isManagedReference(trimmed) ? trimmed : nil
                 }
+                s.authMethod = .certificate(keychainRef: safeKeyRef, certificatePath: safeCertPath, passphraseRef: safePassRef)
             default:
                 break
             }
@@ -180,6 +185,7 @@ public final class iCloudSyncManager: ObservableObject {
         baselineState.knownTriggerIDs.remove(id)
         baselineState.knownTunnelIDs.remove(id)
         baselineState.knownBatchTemplateIDs.remove(id)
+        baselineState.knownFolderIDs.remove(id)
         saveBaselineState()
     }
 
@@ -331,6 +337,7 @@ public final class iCloudSyncManager: ObservableObject {
         bookmarkManager.replaceCustomBookmarks(remotePayload.bookmarks)
         tunnelManager.replaceAllTunnels(remotePayload.tunnels)
         batchTemplateStore.replaceCustomTemplates(remotePayload.batchCommandTemplates)
+        sessionStore.replaceAllFolderRecords(remotePayload.folders ?? [])
 
         commitSyncedBaseline(
             payload: remotePayload,
@@ -369,6 +376,7 @@ public final class iCloudSyncManager: ObservableObject {
         bookmarkManager.replaceCustomBookmarks(outcome.mergedPayload.bookmarks)
         tunnelManager.replaceAllTunnels(outcome.mergedPayload.tunnels)
         batchTemplateStore.replaceCustomTemplates(outcome.mergedPayload.batchCommandTemplates)
+        sessionStore.replaceAllFolderRecords(outcome.mergedPayload.folders ?? [])
         
         // Write combined payload back to cloud off-MainActor
         let sanitized = Self.sanitizeForCloud(payload: outcome.mergedPayload)
@@ -630,15 +638,55 @@ public final class iCloudSyncManager: ObservableObject {
             sort: { $0.name < $1.name }
         )
 
+        // 7. Folders (UUID merge + case-insensitive normalized name deduplication)
+        var folderMerge = mergeUUIDEntities(
+            localItems: local.folders ?? [],
+            remoteItems: remote.folders ?? [],
+            localTimestamp: { max($0.updatedAt, local.itemUpdatedAt?[$0.id] ?? .distantPast) },
+            remoteTimestamp: { max($0.updatedAt, remote.itemUpdatedAt?[$0.id] ?? .distantPast) },
+            localTombstones: localTombstones,
+            remoteTombstones: remoteTombstones,
+            sort: {
+                if $0.sortOrder != $1.sortOrder { return $0.sortOrder < $1.sortOrder }
+                return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+            }
+        )
+        var dedupedFolders: [SessionFolder] = []
+        for folder in folderMerge.merged {
+            let clean = SessionFolder.normalizedName(folder.name)
+            guard !clean.isEmpty else {
+                folderMerge.itemTimestamps.removeValue(forKey: folder.id)
+                continue
+            }
+            if let existingIdx = dedupedFolders.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame }) {
+                if folder.updatedAt > dedupedFolders[existingIdx].updatedAt {
+                    let dropped = dedupedFolders[existingIdx]
+                    folderMerge.itemTimestamps.removeValue(forKey: dropped.id)
+                    folderMerge.survivingTombstones[dropped.id] = max(folderMerge.survivingTombstones[dropped.id] ?? .distantPast, now)
+                    var copy = folder
+                    copy.name = clean
+                    dedupedFolders[existingIdx] = copy
+                } else {
+                    folderMerge.itemTimestamps.removeValue(forKey: folder.id)
+                    folderMerge.survivingTombstones[folder.id] = max(folderMerge.survivingTombstones[folder.id] ?? .distantPast, now)
+                }
+            } else {
+                var copy = folder
+                copy.name = clean
+                dedupedFolders.append(copy)
+            }
+        }
+        folderMerge.merged = dedupedFolders
+
         var combinedItemUpdatedAt: [UUID: Date] = [:]
-        for dict in [sessionMerge.itemTimestamps, snippetMerge.itemTimestamps, tunnelMerge.itemTimestamps, triggerMerge.itemTimestamps, batchTemplateMerge.itemTimestamps] {
+        for dict in [sessionMerge.itemTimestamps, snippetMerge.itemTimestamps, tunnelMerge.itemTimestamps, triggerMerge.itemTimestamps, batchTemplateMerge.itemTimestamps, folderMerge.itemTimestamps] {
             for (k, v) in dict {
                 combinedItemUpdatedAt[k] = max(combinedItemUpdatedAt[k] ?? .distantPast, v)
             }
         }
 
         var combinedTombstones: [UUID: Date] = [:]
-        for dict in [sessionMerge.survivingTombstones, snippetMerge.survivingTombstones, tunnelMerge.survivingTombstones, triggerMerge.survivingTombstones, batchTemplateMerge.survivingTombstones] {
+        for dict in [sessionMerge.survivingTombstones, snippetMerge.survivingTombstones, tunnelMerge.survivingTombstones, triggerMerge.survivingTombstones, batchTemplateMerge.survivingTombstones, folderMerge.survivingTombstones] {
             for (k, v) in dict {
                 combinedTombstones[k] = max(combinedTombstones[k] ?? .distantPast, v)
             }
@@ -658,6 +706,7 @@ public final class iCloudSyncManager: ObservableObject {
             bookmarks: finalBookmarks,
             tunnels: tunnelMerge.merged,
             batchCommandTemplates: batchTemplateMerge.merged,
+            folders: folderMerge.merged.isEmpty ? nil : folderMerge.merged,
             deletedTombstones: combinedTombstones.isEmpty ? nil : combinedTombstones,
             itemUpdatedAt: combinedItemUpdatedAt.isEmpty ? nil : combinedItemUpdatedAt,
             deletedBookmarkPaths: survivingBookmarkTombstones.isEmpty ? nil : survivingBookmarkTombstones
@@ -737,6 +786,18 @@ public final class iCloudSyncManager: ObservableObject {
                     title: tpl.name,
                     subtitle: tpl.command,
                     localTimestamp: tpl.updatedAt ?? local.itemUpdatedAt?[tpl.id]
+                ))
+            }
+            for folder in local.folders ?? [] {
+                added.append(iCloudSyncDiffItem(
+                    id: "folder-\(folder.id.uuidString)",
+                    entityId: folder.id,
+                    domain: .folder,
+                    kind: .added,
+                    source: .local,
+                    title: folder.name,
+                    subtitle: "排序 #\(folder.sortOrder + 1)",
+                    localTimestamp: folder.updatedAt
                 ))
             }
             return iCloudSyncDiff(added: added)
@@ -906,6 +967,15 @@ public final class iCloudSyncManager: ObservableObject {
             localTimeOf: { $0.updatedAt ?? local.itemUpdatedAt?[$0.id] },
             remoteTimeOf: { $0.updatedAt ?? remote.itemUpdatedAt?[$0.id] }
         )
+        diffUUIDDomain(
+            domain: .folder,
+            localItems: local.folders ?? [],
+            remoteItems: remote.folders ?? [],
+            titleOf: \.name,
+            subtitleOf: { "排序 #\($0.sortOrder + 1)" },
+            localTimeOf: { max($0.updatedAt, local.itemUpdatedAt?[$0.id] ?? .distantPast) },
+            remoteTimeOf: { max($0.updatedAt, remote.itemUpdatedAt?[$0.id] ?? .distantPast) }
+        )
 
         // Bookmarks diff by path
         let localBMMap = Dictionary(local.bookmarks.filter { !$0.isPreset }.map { ($0.path, $0) }, uniquingKeysWith: { f, _ in f })
@@ -956,12 +1026,14 @@ public final class iCloudSyncManager: ObservableObject {
         let currentBookmarks = bookmarkManager.customBookmarks.filter { !$0.isPreset }
         let currentTunnels = tunnelManager.tunnels
         let currentBatchTemplates = batchTemplateStore.customTemplates
+        let currentFolders = sessionStore.folderRecords
 
         let currentSessionIDs = Set(currentSessions.map(\.id))
         let currentSnippetIDs = Set(currentSnippets.map(\.id))
         let currentTriggerIDs = Set(currentTriggers.map(\.id))
         let currentTunnelIDs = Set(currentTunnels.map(\.id))
         let currentBatchTemplateIDs = Set(currentBatchTemplates.map(\.id))
+        let currentFolderIDs = Set(currentFolders.map(\.id))
         let currentBookmarkPaths = Set(currentBookmarks.map(\.path))
 
         // Detect deletions compared to previously synced baseline
@@ -978,6 +1050,9 @@ public final class iCloudSyncManager: ObservableObject {
             working.deletedTombstones[oldId] = max(working.deletedTombstones[oldId] ?? .distantPast, now)
         }
         for oldId in working.knownBatchTemplateIDs where !currentBatchTemplateIDs.contains(oldId) {
+            working.deletedTombstones[oldId] = max(working.deletedTombstones[oldId] ?? .distantPast, now)
+        }
+        for oldId in working.knownFolderIDs where !currentFolderIDs.contains(oldId) {
             working.deletedTombstones[oldId] = max(working.deletedTombstones[oldId] ?? .distantPast, now)
         }
         for oldPath in working.knownBookmarkPaths where !currentBookmarkPaths.contains(oldPath) {
@@ -1033,6 +1108,17 @@ public final class iCloudSyncManager: ObservableObject {
             }
             if commitBaselineMutations { working.itemHashes[tpl.id] = hash }
         }
+        for folder in currentFolders {
+            let hash = itemDigest(folder)
+            itemTimestamps[folder.id] = max(itemTimestamps[folder.id] ?? .distantPast, folder.updatedAt)
+            if working.deletedTombstones[folder.id] != nil,
+               let ts = itemTimestamps[folder.id],
+               let tomb = working.deletedTombstones[folder.id],
+               ts > tomb {
+                working.deletedTombstones.removeValue(forKey: folder.id)
+            }
+            if commitBaselineMutations { working.itemHashes[folder.id] = hash }
+        }
 
         if commitBaselineMutations {
             working.itemUpdatedAt = itemTimestamps
@@ -1052,6 +1138,7 @@ public final class iCloudSyncManager: ObservableObject {
             bookmarks: currentBookmarks,
             tunnels: currentTunnels,
             batchCommandTemplates: currentBatchTemplates,
+            folders: currentFolders.isEmpty ? nil : currentFolders,
             deletedTombstones: working.deletedTombstones.isEmpty ? nil : working.deletedTombstones,
             itemUpdatedAt: itemTimestamps.isEmpty ? nil : itemTimestamps,
             deletedBookmarkPaths: working.deletedBookmarkPaths.isEmpty ? nil : working.deletedBookmarkPaths
@@ -1070,6 +1157,7 @@ public final class iCloudSyncManager: ObservableObject {
         baselineState.knownTriggerIDs = Set(payload.triggers.map(\.id))
         baselineState.knownTunnelIDs = Set(payload.tunnels.map(\.id))
         baselineState.knownBatchTemplateIDs = Set(payload.batchCommandTemplates.filter { !$0.isBuiltIn }.map(\.id))
+        baselineState.knownFolderIDs = Set((payload.folders ?? []).map(\.id))
         baselineState.knownBookmarkPaths = Set(payload.bookmarks.filter { !$0.isPreset }.map(\.path))
         baselineState.itemUpdatedAt = itemUpdatedAt
         baselineState.deletedTombstones = tombstones
@@ -1081,6 +1169,7 @@ public final class iCloudSyncManager: ObservableObject {
         for trig in sessionStore.triggers { hashes[trig.id] = itemDigest(trig) }
         for tun in tunnelManager.tunnels { hashes[tun.id] = itemDigest(tun) }
         for tpl in batchTemplateStore.customTemplates { hashes[tpl.id] = itemDigest(tpl) }
+        for folder in sessionStore.folderRecords { hashes[folder.id] = itemDigest(folder) }
         baselineState.itemHashes = hashes
         saveBaselineState()
     }

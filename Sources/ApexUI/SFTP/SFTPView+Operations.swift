@@ -707,6 +707,7 @@ extension SFTPView {
             if isSearchingRemote {
                 ProgressView()
                     .controlSize(.mini)
+                    .fixedSize()
                     .scaleEffect(0.75)
                     .frame(width: 16, height: 16)
                 if compact {

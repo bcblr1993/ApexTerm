@@ -7,6 +7,7 @@ public struct SessionEditModal: View {
     @ObservedObject private var themeSettings = AppSettings.shared
     public let initialSession: Session?
     public let isCloning: Bool
+    public let initialFolder: String?
     public let onSave: (Session) -> Void
     
     @Environment(\.dismiss) private var dismiss
@@ -45,6 +46,7 @@ public struct SessionEditModal: View {
     @State private var startupCommand: String = ""
     @State private var environmentVariablesText: String = ""
     @State private var saveError: String?
+    @State private var isSaving: Bool = false
     @State private var isTestingConnection: Bool = false
     @State private var testAttemptId: UUID = UUID()
     @State private var testResult: SSHTestConnectionResult?
@@ -117,7 +119,7 @@ public struct SessionEditModal: View {
     /// Reuses an existing group's spelling when the typed name only differs by case or padding,
     /// so "prod " and "Prod" do not split one group into two sidebar entries.
     public static func canonicalFolder(_ input: String, existing: [String]) -> String {
-        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = SessionFolder.normalizedName(input)
         guard !trimmed.isEmpty else { return L10n.generalFolder }
         return existing.first { $0.caseInsensitiveCompare(trimmed) == .orderedSame } ?? trimmed
     }
@@ -362,9 +364,15 @@ public struct SessionEditModal: View {
         }
     }
     
-    public init(session: Session?, isCloning: Bool = false, onSave: @escaping (Session) -> Void) {
+    public init(
+        session: Session?,
+        isCloning: Bool = false,
+        initialFolder: String? = nil,
+        onSave: @escaping (Session) -> Void
+    ) {
         self.initialSession = session
         self.isCloning = isCloning
+        self.initialFolder = initialFolder
         self.onSave = onSave
     }
     
@@ -1200,6 +1208,12 @@ public struct SessionEditModal: View {
     
     private func loadInitialSessionData() {
         guard let s = initialSession else {
+            if let initialFolder {
+                let clean = SessionFolder.normalizedName(initialFolder)
+                if !clean.isEmpty {
+                    folder = clean
+                }
+            }
             didFinishLoadingInitialSecret = true
             didFinishLoadingInitialPassphrase = true
             didLoadInitialSecretValue = false
@@ -1338,78 +1352,132 @@ public struct SessionEditModal: View {
         }
 
         let sessionId = isCloning ? UUID() : (initialSession?.id ?? UUID())
-        let authMethod: SSHAuthMethod
 
-        if isCloning {
-            do {
-                authMethod = try Self.cloneAuthMethodForSave(
-                    authType: authType,
-                    sessionId: sessionId,
-                    typedPassword: password,
-                    typedPassphrase: passphrase,
-                    privateKeyPath: privateKeyPath,
-                    certificatePath: certificatePath,
-                    sourceAuthMethod: initialSession?.authMethod,
-                    didFinishLoadingSecret: didFinishLoadingInitialSecret,
-                    didFinishLoadingPassphrase: didFinishLoadingInitialPassphrase,
-                    secretReader: { try? KeychainStore.shared.getSync(key: $0) },
-                    secretWriter: { try KeychainStore.shared.save(key: $0, secret: $1) }
-                )
-            } catch {
-                saveError = (authType == .password ? "密码保存失败：" : "口令保存失败：") + error.localizedDescription
-                return
-            }
-        } else {
-            do {
-                authMethod = try Self.editAuthMethodForSave(
-                    authType: authType,
-                    sessionId: sessionId,
-                    typedPassword: password,
-                    typedPassphrase: passphrase,
-                    privateKeyPath: privateKeyPath,
-                    certificatePath: certificatePath,
-                    sourceAuthMethod: initialSession?.authMethod,
-                    didFinishLoadingSecret: didFinishLoadingInitialSecret,
-                    didLoadInitialSecretValue: didLoadInitialSecretValue,
-                    didFinishLoadingPassphrase: didFinishLoadingInitialPassphrase,
-                    didLoadInitialPassphraseValue: didLoadInitialPassphraseValue,
-                    secretWriter: { try KeychainStore.shared.save(key: $0, secret: $1) }
-                )
-            } catch {
-                saveError = (authType == .password ? "密码保存失败：" : "口令保存失败：") + error.localizedDescription
-                return
+        guard !isSaving else { return }
+        isSaving = true
+
+        let capturedIsCloning = isCloning
+        let capturedAuthType = authType
+        let capturedPassword = password
+        let capturedPassphrase = passphrase
+        let capturedPrivateKeyPath = privateKeyPath
+        let capturedCertificatePath = certificatePath
+        let capturedSourceAuth = initialSession?.authMethod
+        let capturedDidFinishSecret = didFinishLoadingInitialSecret
+        let capturedDidLoadSecret = didLoadInitialSecretValue
+        let capturedDidFinishPass = didFinishLoadingInitialPassphrase
+        let capturedDidLoadPass = didLoadInitialPassphraseValue
+
+        let capturedName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? host.trimmingCharacters(in: .whitespaces)
+            : name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let capturedHost = host.trimmingCharacters(in: .whitespaces)
+        let capturedPort = Int(port.trimmingCharacters(in: .whitespaces)) ?? 22
+        let capturedUsername = username.trimmingCharacters(in: .whitespaces).isEmpty ? "root" : username.trimmingCharacters(in: .whitespaces)
+        let existingFolderPool = SidebarView.orderedFolderNames(
+            sessions: SessionStore.shared.sessions,
+            folderRecords: SessionStore.shared.folderRecords,
+            extraFolders: SessionStore.shared.folders
+        )
+        let capturedFolder = Self.canonicalFolder(folder, existing: existingFolderPool)
+        let capturedTags = Self.parseTags(tags)
+        let capturedColorHex = colorHex
+        let capturedEnvTier = environmentTier
+        let capturedJumpChain = jumpServerChain
+        let capturedForwardAgent = forwardAgent
+        let capturedCompression = compression
+        let capturedProxyCmd = trimmedProxyCmd.isEmpty ? nil : trimmedProxyCmd
+        let capturedMonitor = agentlessMonitor
+        let capturedAutoSync = sftpAutoSync
+        let capturedKeepAlive = keepAliveInterval
+        let capturedTerminalType = terminalType
+        let capturedInitDir = trimmedInitDir.isEmpty ? nil : trimmedInitDir
+        let capturedStartupCmd = trimmedStartupCmd.isEmpty ? nil : trimmedStartupCmd
+        let capturedEnvVars = parsedEnv.variables
+        let capturedPinned = capturedIsCloning ? false : (initialSession?.isPinned ?? false)
+        let capturedShellInt = initialSession?.shellIntegrationEnabled
+        let capturedTmuxName = initialSession?.tmuxSessionName
+        let capturedCreatedAt = capturedIsCloning ? Date() : (initialSession?.createdAt ?? Date())
+        let capturedLastConnectedAt = capturedIsCloning ? nil : initialSession?.lastConnectedAt
+
+        // Perform Keychain I/O off the main thread to avoid macOS Security Performance Diagnostics stalls.
+        Task {
+            let authResult: Result<SSHAuthMethod, Error> = await Task.detached(priority: .userInitiated) {
+                Result {
+                    if capturedIsCloning {
+                        return try Self.cloneAuthMethodForSave(
+                            authType: capturedAuthType,
+                            sessionId: sessionId,
+                            typedPassword: capturedPassword,
+                            typedPassphrase: capturedPassphrase,
+                            privateKeyPath: capturedPrivateKeyPath,
+                            certificatePath: capturedCertificatePath,
+                            sourceAuthMethod: capturedSourceAuth,
+                            didFinishLoadingSecret: capturedDidFinishSecret,
+                            didFinishLoadingPassphrase: capturedDidFinishPass,
+                            secretReader: { try? KeychainStore.shared.getSync(key: $0) },
+                            secretWriter: { try KeychainStore.shared.save(key: $0, secret: $1) }
+                        )
+                    } else {
+                        return try Self.editAuthMethodForSave(
+                            authType: capturedAuthType,
+                            sessionId: sessionId,
+                            typedPassword: capturedPassword,
+                            typedPassphrase: capturedPassphrase,
+                            privateKeyPath: capturedPrivateKeyPath,
+                            certificatePath: capturedCertificatePath,
+                            sourceAuthMethod: capturedSourceAuth,
+                            didFinishLoadingSecret: capturedDidFinishSecret,
+                            didLoadInitialSecretValue: capturedDidLoadSecret,
+                            didFinishLoadingPassphrase: capturedDidFinishPass,
+                            didLoadInitialPassphraseValue: capturedDidLoadPass,
+                            secretWriter: { try KeychainStore.shared.save(key: $0, secret: $1) }
+                        )
+                    }
+                }
+            }.value
+
+            await MainActor.run {
+                isSaving = false
+                switch authResult {
+                case .failure(let error):
+                    saveError = (capturedAuthType == .password ? "密码保存失败：" : "口令保存失败：") + error.localizedDescription
+                case .success(let resolvedAuth):
+                    let newSession = Session(
+                        id: sessionId,
+                        name: capturedName,
+                        host: capturedHost,
+                        port: capturedPort,
+                        username: capturedUsername,
+                        authMethod: resolvedAuth,
+                        folder: capturedFolder,
+                        tags: capturedTags,
+                        colorHex: capturedColorHex,
+                        environmentTier: capturedEnvTier,
+                        isPinned: capturedPinned,
+                        jumpServerId: capturedJumpChain.first,
+                        jumpServerChain: capturedJumpChain,
+                        forwardAgent: capturedForwardAgent,
+                        compression: capturedCompression,
+                        proxyCommand: capturedProxyCmd,
+                        agentlessMonitorEnabled: capturedMonitor,
+                        sftpAutoSyncEnabled: capturedAutoSync,
+                        keepAliveIntervalSeconds: capturedKeepAlive,
+                        terminalType: capturedTerminalType,
+                        initialWorkingDirectory: capturedInitDir,
+                        startupCommand: capturedStartupCmd,
+                        environmentVariables: capturedEnvVars,
+                        shellIntegrationEnabled: capturedShellInt,
+                        tmuxSessionName: capturedTmuxName,
+                        createdAt: capturedCreatedAt,
+                        lastConnectedAt: capturedLastConnectedAt,
+                        updatedAt: Date()
+                    )
+                    onSave(newSession)
+                    dismiss()
+                }
             }
         }
-
-        let newSession = Session(
-            id: sessionId,
-            name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? host.trimmingCharacters(in: .whitespaces) : name.trimmingCharacters(in: .whitespacesAndNewlines),
-            host: host.trimmingCharacters(in: .whitespaces),
-            port: Int(port.trimmingCharacters(in: .whitespaces)) ?? 22,
-            username: username.trimmingCharacters(in: .whitespaces).isEmpty ? "root" : username.trimmingCharacters(in: .whitespaces),
-            authMethod: authMethod,
-            folder: Self.canonicalFolder(folder, existing: Self.existingFolders(sessions: SessionStore.shared.sessions, extraFolders: SessionStore.shared.folders)),
-            tags: Self.parseTags(tags),
-            colorHex: colorHex,
-            environmentTier: environmentTier,
-            jumpServerId: jumpServerChain.first,
-            jumpServerChain: jumpServerChain,
-            forwardAgent: forwardAgent,
-            compression: compression,
-            proxyCommand: trimmedProxyCmd.isEmpty ? nil : trimmedProxyCmd,
-            agentlessMonitorEnabled: agentlessMonitor,
-            sftpAutoSyncEnabled: sftpAutoSync,
-            keepAliveIntervalSeconds: keepAliveInterval,
-            terminalType: terminalType,
-            initialWorkingDirectory: trimmedInitDir.isEmpty ? nil : trimmedInitDir,
-            startupCommand: trimmedStartupCmd.isEmpty ? nil : trimmedStartupCmd,
-            environmentVariables: parsedEnv.variables,
-            createdAt: isCloning ? Date() : (initialSession?.createdAt ?? Date()),
-            lastConnectedAt: isCloning ? nil : initialSession?.lastConnectedAt,
-            updatedAt: Date()
-        )
-        onSave(newSession)
-        dismiss()
     }
 
     /// Finds the SSHKeyIdentity ID whose `keychainPrivateKeyRef` matches `path`.

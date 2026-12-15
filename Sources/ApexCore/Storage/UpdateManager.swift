@@ -252,6 +252,7 @@ public final class UpdateManager: ObservableObject {
             status = .failed("更新由 App Store 管理，请在 App Store 查看。")
             return
         }
+        guard !isDownloading else { return }
         let rel = release ?? latestRelease
         guard let rel = rel else {
             self.status = .failed("未找到可更新的发布信息")
@@ -479,7 +480,7 @@ public final class UpdateManager: ObservableObject {
             rmdir "$BACKUP" 2>/dev/null || true
         }
         trap rollback EXIT
-        cp -R "$STAGING" "$WORK/AetherTerm.app" || exit 1
+        (umask 022 && cp -RpP "$STAGING" "$WORK/AetherTerm.app") || exit 1
         # Refuse to overwrite an unrelated application at the branded destination.
         if [ -e "$TARGET" ]; then
             ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$TARGET/Contents/Info.plist") || exit 1
@@ -953,7 +954,9 @@ private final class DownloadCoordinator: NSObject, URLSessionDownloadDelegate, @
             .appendingPathComponent("ApexTermDownload_\(UUID().uuidString)")
         do {
             try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-            let dest = tempDir.appendingPathComponent(suggestedFilename)
+            let rawName = URL(fileURLWithPath: suggestedFilename).lastPathComponent
+            let safeName = (rawName.isEmpty || rawName == "." || rawName == "..") ? "update.archive" : rawName
+            let dest = tempDir.appendingPathComponent(safeName)
             if FileManager.default.fileExists(atPath: dest.path) {
                 try FileManager.default.removeItem(at: dest)
             }

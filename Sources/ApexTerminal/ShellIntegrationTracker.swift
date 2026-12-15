@@ -180,7 +180,26 @@ public final class ShellIntegrationTracker: @unchecked Sendable {
         timestamp: Date = Date(),
         fallbackCommandLineText: String? = nil
     ) {
-        guard let event = Self.parseOSCPayload(payload) else { return }
+        let deferred = handleOSCPayloadDeferred(
+            payload,
+            currentLineIndex: currentLineIndex,
+            activeLineText: activeLineText,
+            timestamp: timestamp,
+            fallbackCommandLineText: fallbackCommandLineText
+        )
+        deferred?()
+    }
+
+    /// Processes a raw OSC payload and returns any command-completion callback so callers holding an outer lock
+    /// (such as `TerminalRingBuffer`) can invoke it strictly after releasing their lock.
+    internal func handleOSCPayloadDeferred(
+        _ payload: String,
+        currentLineIndex: Int,
+        activeLineText: String? = nil,
+        timestamp: Date = Date(),
+        fallbackCommandLineText: String? = nil
+    ) -> (@Sendable () -> Void)? {
+        guard let event = Self.parseOSCPayload(payload) else { return nil }
         var completedRecord: CommandExecutionRecord?
         var completionCallback: (@Sendable (CommandExecutionRecord) -> Void)?
         lock.lock()
@@ -288,9 +307,10 @@ public final class ShellIntegrationTracker: @unchecked Sendable {
         }
         lock.unlock()
 
-        if let completedRecord {
-            completionCallback?(completedRecord)
+        if let completedRecord, let completionCallback {
+            return { completionCallback(completedRecord) }
         }
+        return nil
     }
 
     private func appendRecordLocked(_ record: CommandExecutionRecord) {

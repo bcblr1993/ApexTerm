@@ -127,6 +127,8 @@ public struct SSHConfigHost: Identifiable, Sendable, Equatable, Hashable {
             folder: preservedFolder,
             tags: mergedTags,
             colorHex: existing.colorHex,
+            environmentTier: existing.environmentTier,
+            isPinned: existing.isPinned,
             jumpServerId: existing.jumpServerId,
             jumpServerChain: existing.effectiveJumpServerChain,
             forwardAgent: explicitForwardAgent ?? (forwardAgent ? true : existing.forwardAgent),
@@ -139,8 +141,11 @@ public struct SSHConfigHost: Identifiable, Sendable, Equatable, Hashable {
             initialWorkingDirectory: existing.initialWorkingDirectory,
             startupCommand: existing.startupCommand,
             environmentVariables: existing.environmentVariables,
+            shellIntegrationEnabled: existing.shellIntegrationEnabled,
+            tmuxSessionName: existing.tmuxSessionName,
             createdAt: existing.createdAt,
-            lastConnectedAt: existing.lastConnectedAt
+            lastConnectedAt: existing.lastConnectedAt,
+            updatedAt: Date()
         )
     }
 }

@@ -845,9 +845,19 @@ public final class NativeTerminalView: NSTextView {
                 normalModeSnapshot = nil
                 clearFind()
                 textStorage?.setAttributedString(NSAttributedString())
-                if let oldBuffer = oldValue, didAttachQueryResponseHook {
-                    oldBuffer.onTerminalQueryResponse = nil
-                    didAttachQueryResponseHook = false
+                if let oldBuffer = oldValue {
+                    if didAttachQueryResponseHook {
+                        oldBuffer.onTerminalQueryResponse = nil
+                        didAttachQueryResponseHook = false
+                    }
+                    if didAttachTriggerResponseHook {
+                        oldBuffer.onTriggerSendResponse = nil
+                        didAttachTriggerResponseHook = false
+                    }
+                    if didAttachAutoResponseFlagHook {
+                        oldBuffer.isTriggerAutoResponseEnabled = nil
+                        didAttachAutoResponseFlagHook = false
+                    }
                 }
                 if let buffer = ringBuffer {
                     attachTriggerHooks(to: buffer)
@@ -883,6 +893,8 @@ public final class NativeTerminalView: NSTextView {
     private var pendingDimensions: (cols: Int, rows: Int)?
     private var lastPromptNavigationLine: Int? = nil
     private var didAttachQueryResponseHook: Bool = false
+    private var didAttachTriggerResponseHook: Bool = false
+    private var didAttachAutoResponseFlagHook: Bool = false
     private let autoResponseLock = NSLock()
     nonisolated(unsafe) private var _cachedTriggerAutoResponseEnabled: Bool = false
     
@@ -900,19 +912,19 @@ public final class NativeTerminalView: NSTextView {
     private func attachTriggerHooks(to buffer: TerminalRingBuffer) {
         syncTriggerAutoResponseFlag()
         buffer.setTriggers(activeTriggers)
-        buffer.isTriggerAutoResponseEnabled = { [weak self] in
-            if Thread.isMainThread {
-                return MainActor.assumeIsolated {
-                    NativeTerminalView.isTriggerAutoResponseEnabled()
+        if buffer.isTriggerAutoResponseEnabled == nil {
+            didAttachAutoResponseFlagHook = true
+            buffer.isTriggerAutoResponseEnabled = {
+                if Thread.isMainThread {
+                    return MainActor.assumeIsolated {
+                        NativeTerminalView.isTriggerAutoResponseEnabled()
+                    }
                 }
+                return AppSettings.isTriggerAutoResponseEnabledSync
             }
-            guard let self else { return false }
-            self.autoResponseLock.lock()
-            let enabled = self._cachedTriggerAutoResponseEnabled
-            self.autoResponseLock.unlock()
-            return enabled
         }
         if buffer.onTriggerSendResponse == nil {
+            didAttachTriggerResponseHook = true
             buffer.onTriggerSendResponse = { [weak self] responseText in
                 if Thread.isMainThread {
                     MainActor.assumeIsolated {
@@ -1142,6 +1154,11 @@ public final class NativeTerminalView: NSTextView {
            let clipView = self.enclosingScrollView?.contentView {
             layoutManager.ensureLayout(forCharacterRange: NSRange(location: charOffset, length: 1))
             let glyphIndex = layoutManager.glyphIndexForCharacter(at: charOffset)
+            guard layoutManager.numberOfGlyphs > 0, glyphIndex < layoutManager.numberOfGlyphs else {
+                self.scrollRangeToVisible(NSRange(location: charOffset, length: 1))
+                lastPromptNavigationLine = targetLine
+                return true
+            }
             let fragRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
             let maxY = max(0, self.frame.height - clipView.bounds.height)
             let targetY = min(maxY, max(0, fragRect.minY + textContainerInset.height - 6))
@@ -1176,7 +1193,9 @@ public final class NativeTerminalView: NSTextView {
         let visibleCount = max(0, renderedCommittedLineLengths.count - renderedLineHead)
         let oldestLine = Int(lastCommittedIndex) - visibleCount
         let point = NSPoint(x: 0, y: max(0, clipView.bounds.origin.y - textContainerInset.height + 8))
+        guard layoutManager.numberOfGlyphs > 0 else { return Int(lastCommittedIndex) }
         let glyphIdx = layoutManager.glyphIndex(for: point, in: textContainer)
+        guard glyphIdx < layoutManager.numberOfGlyphs else { return Int(lastCommittedIndex) }
         let charIdx = layoutManager.characterIndexForGlyph(at: glyphIdx)
         var running = 0
         for offset in 0..<visibleCount {
@@ -1269,7 +1288,9 @@ public final class NativeTerminalView: NSTextView {
               let layoutManager = self.layoutManager,
               let textContainer = self.textContainer else { return nil }
         let containerPoint = NSPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
+        guard layoutManager.numberOfGlyphs > 0 else { return nil }
         let glyphIndex = layoutManager.glyphIndex(for: containerPoint, in: textContainer)
+        guard glyphIndex < layoutManager.numberOfGlyphs else { return nil }
         let charIndex = layoutManager.characterIndexForGlyph(at: glyphIndex)
         guard charIndex < storage.length else { return nil }
         let visibleCount = max(0, renderedCommittedLineLengths.count - renderedLineHead)
@@ -1686,9 +1707,19 @@ public final class NativeTerminalView: NSTextView {
             NotificationCenter.default.removeObserver(settingsObserver)
             self.settingsObserver = nil
         }
-        if let oldBuffer = ringBuffer, didAttachQueryResponseHook {
-            oldBuffer.onTerminalQueryResponse = nil
-            didAttachQueryResponseHook = false
+        if let oldBuffer = ringBuffer {
+            if didAttachQueryResponseHook {
+                oldBuffer.onTerminalQueryResponse = nil
+                didAttachQueryResponseHook = false
+            }
+            if didAttachTriggerResponseHook {
+                oldBuffer.onTriggerSendResponse = nil
+                didAttachTriggerResponseHook = false
+            }
+            if didAttachAutoResponseFlagHook {
+                oldBuffer.isTriggerAutoResponseEnabled = nil
+                didAttachAutoResponseFlagHook = false
+            }
         }
         ringBuffer?.onUpdate = nil
         ringBuffer = nil
@@ -1766,10 +1797,16 @@ public final class NativeTerminalView: NSTextView {
         
         if cursorCharIndex < length {
             let glyph = layoutManager.glyphIndexForCharacter(at: cursorCharIndex)
-            let charRect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: textContainer)
-            x = origin.x + charRect.minX
-            y = origin.y + charRect.minY
-            h = charRect.height > 0 ? charRect.height : lineHeight
+            if layoutManager.numberOfGlyphs > 0, glyph < layoutManager.numberOfGlyphs {
+                let charRect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: textContainer)
+                x = origin.x + charRect.minX
+                y = origin.y + charRect.minY
+                h = charRect.height > 0 ? charRect.height : lineHeight
+            } else {
+                x = origin.x
+                y = origin.y
+                h = lineHeight
+            }
         } else {
             let lastChar = (storage.string as NSString).substring(with: NSRange(location: length - 1, length: 1))
             if lastChar == "\n" || lastChar == "\r" {
@@ -1780,17 +1817,29 @@ public final class NativeTerminalView: NSTextView {
                     h = extraRect.height
                 } else {
                     let glyph = layoutManager.glyphIndexForCharacter(at: length - 1)
-                    let lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
-                    x = origin.x
-                    y = origin.y + lineRect.maxY
-                    h = lineHeight
+                    if layoutManager.numberOfGlyphs > 0, glyph < layoutManager.numberOfGlyphs {
+                        let lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+                        x = origin.x
+                        y = origin.y + lineRect.maxY
+                        h = lineHeight
+                    } else {
+                        x = origin.x
+                        y = origin.y
+                        h = lineHeight
+                    }
                 }
             } else {
                 let lastGlyph = layoutManager.glyphIndexForCharacter(at: length - 1)
-                let charRect = layoutManager.boundingRect(forGlyphRange: NSRange(location: lastGlyph, length: 1), in: textContainer)
-                x = origin.x + charRect.maxX
-                y = origin.y + charRect.minY
-                h = charRect.height > 0 ? charRect.height : lineHeight
+                if layoutManager.numberOfGlyphs > 0, lastGlyph < layoutManager.numberOfGlyphs {
+                    let charRect = layoutManager.boundingRect(forGlyphRange: NSRange(location: lastGlyph, length: 1), in: textContainer)
+                    x = origin.x + charRect.maxX
+                    y = origin.y + charRect.minY
+                    h = charRect.height > 0 ? charRect.height : lineHeight
+                } else {
+                    x = origin.x
+                    y = origin.y
+                    h = lineHeight
+                }
             }
         }
         
@@ -1869,6 +1918,7 @@ public final class NativeTerminalView: NSTextView {
         for record in records where record.promptStartLine >= minVisibleLine && record.promptStartLine <= maxVisibleLine {
             guard let charOffset = offsetMap[record.promptStartLine], charOffset < storage.length else { continue }
             let glyphIndex = layoutManager.glyphIndexForCharacter(at: charOffset)
+            guard layoutManager.numberOfGlyphs > 0, glyphIndex < layoutManager.numberOfGlyphs else { continue }
             let fragRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
             let indicatorColor: NSColor
             if let exitCode = record.exitCode {
@@ -2009,13 +2059,17 @@ public final class NativeTerminalView: NSTextView {
         
         let string = storage.string as NSString
         let totalLength = string.length
+        let maxMatches = 5000
         if isRegex {
             let options: NSRegularExpression.Options = caseSensitive ? [] : [.caseInsensitive]
             do {
                 let regex = try NSRegularExpression(pattern: query, options: options)
-                let results = regex.matches(in: storage.string, options: [], range: NSRange(location: 0, length: totalLength))
-                for result in results where result.range.length > 0 {
-                    currentMatches.append(result.range)
+                regex.enumerateMatches(in: storage.string, options: [], range: NSRange(location: 0, length: totalLength)) { result, _, stop in
+                    guard let range = result?.range, range.length > 0 else { return }
+                    currentMatches.append(range)
+                    if currentMatches.count >= maxMatches {
+                        stop.pointee = true
+                    }
                 }
             } catch {
                 isFindRegexInvalid = true
@@ -2024,7 +2078,7 @@ public final class NativeTerminalView: NSTextView {
         } else {
             let options: NSString.CompareOptions = caseSensitive ? [] : .caseInsensitive
             var searchRange = NSRange(location: 0, length: totalLength)
-            while searchRange.location < totalLength {
+            while searchRange.location < totalLength && currentMatches.count < maxMatches {
                 searchRange.length = totalLength - searchRange.location
                 let found = string.range(of: trimmed, options: options, range: searchRange)
                 if found.location != NSNotFound {
@@ -2240,7 +2294,9 @@ public final class NativeTerminalView: NSTextView {
               let layoutManager = self.layoutManager,
               let textContainer = self.textContainer else { return nil }
         let containerPoint = NSPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
+        guard layoutManager.numberOfGlyphs > 0 else { return nil }
         let glyphIndex = layoutManager.glyphIndex(for: containerPoint, in: textContainer)
+        guard glyphIndex < layoutManager.numberOfGlyphs else { return nil }
         let charIndex = layoutManager.characterIndexForGlyph(at: glyphIndex)
         guard charIndex < storage.length else { return nil }
 
@@ -2393,8 +2449,15 @@ public final class NativeTerminalView: NSTextView {
         let width = max(6, ("M" as NSString).size(withAttributes: [.font: font]).width)
         let height = max(12, layoutManager?.defaultLineHeight(for: font) ?? 16)
         let dimensions = buffer.dimensions
-        let column = min(dimensions.columns, max(1, Int(floor((point.x - textContainerOrigin.x) / width)) + 1))
-        let row = min(dimensions.rows, max(1, Int(floor((point.y - textContainerOrigin.y) / height)) + 1))
+        let viewportOriginY: CGFloat = buffer.isInAlternateScreen
+            ? 0
+            : (enclosingScrollView?.contentView.bounds.origin.y ?? 0)
+        let rawCol = floor((point.x - textContainerOrigin.x) / width)
+        let rawRow = floor((point.y - viewportOriginY - textContainerOrigin.y) / height)
+        let colInt = rawCol.isFinite ? Int(min(Double(dimensions.columns), max(0.0, rawCol))) + 1 : 1
+        let rowInt = rawRow.isFinite ? Int(min(Double(dimensions.rows), max(0.0, rawRow))) + 1 : 1
+        let column = min(dimensions.columns, max(1, colInt))
+        let row = min(dimensions.rows, max(1, rowInt))
         let modifiers = (event.modifierFlags.contains(.option) ? 8 : 0) + (event.modifierFlags.contains(.control) ? 16 : 0)
         let code = button + modifiers
         if buffer.isSGRMouseEnabled {
@@ -2631,9 +2694,6 @@ public final class NativeTerminalView: NSTextView {
         if !isPromptNavShortcut {
             lastPromptNavigationLine = nil
         }
-        if ringBuffer?.isInAlternateScreen != true {
-            self.isPinnedToBottom = true
-        }
         
         // Preserve the system full-screen shortcut while terminal input has focus.
         if shortcutModifiers == [.command, .control],
@@ -2701,6 +2761,10 @@ public final class NativeTerminalView: NSTextView {
             // Unhandled application shortcuts must never become Vim editing commands.
             super.keyDown(with: event)
             return
+        }
+
+        if ringBuffer?.isInAlternateScreen != true {
+            self.isPinnedToBottom = true
         }
 
         // 0.5 Kitty Keyboard Protocol & xterm modifyOtherKeys encoding (when active on current screen)
@@ -2869,26 +2933,17 @@ public final class NativeTerminalView: NSTextView {
     ) -> KittyKeyInput? {
         let mods = Self.kittyModifiers(from: event.modifierFlags)
         if let specialKey = KittyKey.fromMacKeyCode(event.keyCode) {
-            let assocText: String?
-            if eventType != .release,
-               !event.modifierFlags.contains(.control),
-               !event.modifierFlags.contains(.option),
-               let chars = event.characters,
-               !chars.isEmpty {
-                assocText = chars
-            } else {
-                assocText = nil
-            }
             return KittyKeyInput(
                 key: specialKey,
                 modifiers: mods,
                 eventType: eventType,
-                associatedText: assocText
+                associatedText: nil
             )
         }
 
+        let unshiftedChars = event.characters(byApplyingModifiers: []) ?? event.charactersIgnoringModifiers
         let baseScalarValue: UInt32?
-        if let scalar = event.charactersIgnoringModifiers?.unicodeScalars.first {
+        if let scalar = unshiftedChars?.unicodeScalars.first {
             baseScalarValue = scalar.value
         } else if event.keyCode == 49 {
             baseScalarValue = 0x20
@@ -3024,10 +3079,16 @@ public final class NativeTerminalView: NSTextView {
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         let toSend: String
         if ringBuffer?.isBracketedPasteEnabled == true {
-            let pasteContent = normalized
-                .replacingOccurrences(of: "\n", with: "\r")
-                .replacingOccurrences(of: "\u{1B}[201~", with: "")
-                .replacingOccurrences(of: "\u{1B}[200~", with: "")
+            var pasteContent = normalized.replacingOccurrences(of: "\n", with: "\r")
+            let forbiddenSequences = ["\u{1B}[201~", "\u{1B}[200~", "\u{009B}201~", "\u{009B}200~"]
+            var changed = true
+            while changed {
+                changed = false
+                for seq in forbiddenSequences where pasteContent.contains(seq) {
+                    pasteContent = pasteContent.replacingOccurrences(of: seq, with: "")
+                    changed = true
+                }
+            }
             toSend = "\u{1B}[200~" + pasteContent + "\u{1B}[201~"
         } else {
             toSend = normalized.replacingOccurrences(of: "\n", with: "\r")
@@ -3396,12 +3457,30 @@ public final class NativeTerminalView: NSTextView {
             return super.attributedSubstring(forProposedRange: range, actualRange: actualRange)
         }
         guard range.location != NSNotFound else { return nil }
-        let virtualText = NSMutableAttributedString(attributedString: textStorage ?? NSAttributedString(string: ""))
-        virtualText.append(NSAttributedString(string: currentMarkedText))
-        guard range.location <= virtualText.length else { return nil }
-        let available = NSRange(location: range.location, length: min(range.length, virtualText.length - range.location))
+        let storageLen = textStorage?.length ?? 0
+        let markedNS = currentMarkedText as NSString
+        let markedLen = markedNS.length
+        let totalLen = storageLen + markedLen
+        guard range.location <= totalLen else { return nil }
+        let clampedLen = min(range.length, totalLen - range.location)
+        let available = NSRange(location: range.location, length: clampedLen)
         actualRange?.pointee = available
-        return virtualText.attributedSubstring(from: available)
+        guard clampedLen > 0 else { return NSAttributedString() }
+
+        let result = NSMutableAttributedString()
+        if available.location < storageLen, let storage = textStorage {
+            let partLen = min(available.length, storageLen - available.location)
+            result.append(storage.attributedSubstring(from: NSRange(location: available.location, length: partLen)))
+        }
+        let endLoc = available.location + available.length
+        if endLoc > storageLen {
+            let markedStart = max(0, available.location - storageLen)
+            let markedSliceLen = min(markedLen - markedStart, endLoc - max(available.location, storageLen))
+            if markedSliceLen > 0 {
+                result.append(NSAttributedString(string: markedNS.substring(with: NSRange(location: markedStart, length: markedSliceLen))))
+            }
+        }
+        return result
     }
 
     override public func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
@@ -3651,7 +3730,16 @@ public final class NativeTerminalView: NSTextView {
             guard let buffer = ringBuffer else { return }
             handleBellIfNeeded()
 
-            if buffer.isSynchronizedOutputActive {
+            let exitedAlternateScreen = isRenderingAlternateScreen || (renderedScreenRows != nil)
+            let renderSnap = buffer.consumeRenderSnapshot(
+                since: lastCommittedIndex,
+                renderedCommittedCount: max(0, renderedCommittedLineLengths.count - renderedLineHead),
+                exitedAlternateScreen: exitedAlternateScreen,
+                snapshotLastCommitted: normalModeSnapshot?.lastCommittedIndex,
+                snapshotClearEpoch: normalModeSnapshot?.normalClearEpoch
+            )
+
+            if renderSnap.isSynchronizedOutputActive {
                 if syncWatchdogTask == nil {
                     syncWatchdogTask = Task { @MainActor [weak self] in
                         try? await Task.sleep(for: .milliseconds(125))
@@ -3665,7 +3753,7 @@ public final class NativeTerminalView: NSTextView {
             syncWatchdogTask?.cancel()
             syncWatchdogTask = nil
 
-            if let screenLines = buffer.screenLines {
+            if let screenLines = renderSnap.screenLines {
                 if !isRenderingAlternateScreen {
                     isRenderingAlternateScreen = true
                     if normalModeSnapshot == nil, let storage = textStorage {
@@ -3679,7 +3767,7 @@ public final class NativeTerminalView: NSTextView {
                             activeLineStartLocation: activeLineStartLocation,
                             wasPinnedToBottom: isPinnedToBottom,
                             scrollOrigin: enclosingScrollView?.contentView.bounds.origin ?? .zero,
-                            normalClearEpoch: buffer.normalClearEpoch
+                            normalClearEpoch: renderSnap.normalClearEpoch
                         )
                     }
                     if !currentMatches.isEmpty {
@@ -3721,7 +3809,7 @@ public final class NativeTerminalView: NSTextView {
                     renderedScreenLines = screenLines
                 }
                 activeLineStartLocation = self.textStorage?.length ?? 0
-                lastCommittedIndex = buffer.totalCommittedCount
+                lastCommittedIndex = renderSnap.totalCommittedCount
                 isPinnedToBottom = false
                 self.frame.origin = .zero
                 if let clipView = self.enclosingScrollView?.contentView {
@@ -3736,23 +3824,18 @@ public final class NativeTerminalView: NSTextView {
                 return
             }
 
-            let exitedAlternateScreen = isRenderingAlternateScreen || (renderedScreenRows != nil)
             isRenderingAlternateScreen = false
             renderedScreenRows = nil
             renderedScreenLines = nil
-            let currentTotal = buffer.totalCommittedCount
-            let bufferCleared = buffer.consumeClearFlag()
-            let rewindWatermark = buffer.consumeRewindCommittedIndex()
+            let currentTotal = renderSnap.totalCommittedCount
+            let bufferCleared = renderSnap.bufferCleared
+            let rewindWatermark = renderSnap.rewindWatermark
+            let active = renderSnap.activeLine
 
-            var restoredNormalSnapshot = false
             if exitedAlternateScreen {
-                if let snap = normalModeSnapshot,
-                   snap.normalClearEpoch == buffer.normalClearEpoch,
-                   currentTotal >= snap.lastCommittedIndex,
-                   (currentTotal - snap.lastCommittedIndex) <= Int64(buffer.maxLines) {
+                if renderSnap.willRestoreSnapshot, let snap = normalModeSnapshot {
                     normalModeSnapshot = nil
                     normalSnapshotCacheHits += 1
-                    restoredNormalSnapshot = true
                     CATransaction.begin()
                     CATransaction.setDisableActions(true)
                     textStorage?.beginEditing()
@@ -3769,8 +3852,7 @@ public final class NativeTerminalView: NSTextView {
                         clearFind()
                         (enclosingScrollView as? NativeTerminalScrollView)?.searchBarOverlay.updateMatchLabel()
                     }
-                    let activeNow = buffer.currentActiveLine
-                    if currentTotal == lastCommittedIndex && activeNow == renderedActiveLine {
+                    if currentTotal == lastCommittedIndex && active == renderedActiveLine {
                         if snap.wasPinnedToBottom {
                             scrollToBottom(forceLayout: true)
                         } else if let clipView = enclosingScrollView?.contentView {
@@ -3790,11 +3872,8 @@ public final class NativeTerminalView: NSTextView {
 
             let rewindTarget = min(currentTotal, rewindWatermark ?? currentTotal)
             let rewoundLines = (!bufferCleared && rewindTarget < lastCommittedIndex) ? Int(lastCommittedIndex - rewindTarget) : 0
-            let canIncrementalRewind = !exitedAlternateScreen && rewoundLines > 0 && rewoundLines <= (renderedCommittedLineLengths.count - renderedLineHead)
-            let isCleared = restoredNormalSnapshot
-                ? false
-                : (exitedAlternateScreen || bufferCleared || (rewindTarget < lastCommittedIndex && !canIncrementalRewind))
-            let active = buffer.currentActiveLine
+            let canIncrementalRewind = renderSnap.canIncrementalRewind && rewoundLines > 0
+            let isCleared = renderSnap.isCleared
             if (exitedAlternateScreen || isCleared) && !currentMatches.isEmpty {
                 clearFind()
                 (enclosingScrollView as? NativeTerminalScrollView)?.searchBarOverlay.updateMatchLabel()
@@ -3841,32 +3920,28 @@ public final class NativeTerminalView: NSTextView {
                 activeLineStartLocation = storage.length
             }
 
-            // 3. Append newly committed lines using tailLines
+            // 3. Append newly committed lines atomically captured in the snapshot
             let hasNewCommittedLines = (currentTotal > lastCommittedIndex)
             if hasNewCommittedLines {
-                let delta = Int(currentTotal - lastCommittedIndex)
                 lastCommittedIndex = currentTotal
-                if delta > 0 {
-                    let countToFetch = min(delta, buffer.maxLines)
-                    let newLines = buffer.tailLines(count: countToFetch)
-                    if !newLines.isEmpty {
-                        let joined = newLines.joined(separator: "\n") + "\n"
-                        let attr = formatANSI(joined)
-                        self.textStorage?.append(attr)
-                        var lineUTF16Len = 0
-                        for codeUnit in attr.string.utf16 {
-                            lineUTF16Len += 1
-                            if codeUnit == 0x0A {
-                                renderedCommittedLineLengths.append(lineUTF16Len)
-                                lineUTF16Len = 0
-                            }
+                let newLines = renderSnap.deltaLines
+                if !newLines.isEmpty {
+                    let joined = newLines.joined(separator: "\n") + "\n"
+                    let attr = formatANSI(joined)
+                    self.textStorage?.append(attr)
+                    var lineUTF16Len = 0
+                    for codeUnit in attr.string.utf16 {
+                        lineUTF16Len += 1
+                        if codeUnit == 0x0A {
+                            renderedCommittedLineLengths.append(lineUTF16Len)
+                            lineUTF16Len = 0
                         }
                     }
                 }
 
                 // Evict complete rendered lines along with the buffer and keep UTF-16 boundaries intact.
                 if let storage = textStorage {
-                    let lineLimit = buffer.maxLines
+                    let lineLimit = renderSnap.maxLines
                     let characterLimit = storage.length > 2_500_000 ? 1_500_000 : Int.max
                     var removedCharacters = 0
                     while renderedLineHead < renderedCommittedLineLengths.count &&

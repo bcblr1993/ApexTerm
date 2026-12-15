@@ -160,7 +160,7 @@ final class SSHCertificateAuthenticationTests: XCTestCase {
     func testICloudSyncSanitizationWithCertificate() {
         let safeKeyPath = "key_vault_ed25519_ref"
         let certPath = "/Users/dev/.ssh/id_ed25519-cert.pub"
-        let passRef = "pass_ref_1"
+        let passRef = "passphrase_\(UUID().uuidString)"
         
         let safeSession = Session(
             name: "Cloud Session",
@@ -169,12 +169,12 @@ final class SSHCertificateAuthenticationTests: XCTestCase {
             authMethod: .certificate(keychainRef: safeKeyPath, certificatePath: certPath, passphraseRef: passRef)
         )
         
-        // Session with accidental raw PEM in keychainRef (must be redacted)
+        // Session with accidental raw PEM in keychainRef (must be redacted) and legacy plaintext passphrase (must be stripped)
         let unsafeSession = Session(
             name: "Unsafe Session",
             host: "leaked.host",
             username: "admin",
-            authMethod: .certificate(keychainRef: "-----BEGIN OPENSSH PRIVATE KEY-----...", certificatePath: certPath, passphraseRef: passRef)
+            authMethod: .certificate(keychainRef: "-----BEGIN OPENSSH PRIVATE KEY-----...", certificatePath: certPath, passphraseRef: "legacy-plaintext-pass")
         )
         
         let payload = iCloudSyncPayload(sessions: [safeSession, unsafeSession])
@@ -183,14 +183,14 @@ final class SSHCertificateAuthenticationTests: XCTestCase {
         XCTAssertEqual(sanitized.sessions.count, 2)
         XCTAssertEqual(sanitized.sessions[0].authMethod, safeSession.authMethod)
         
-        // Unsafe session private key PEM must be redacted to safe ref, while certPath is preserved
+        // Unsafe session private key PEM must be redacted to safe ref, legacy plaintext passphrase stripped, while certPath is preserved
         guard case .certificate(let redactedKeyRef, let preservedCert, let pass) = sanitized.sessions[1].authMethod else {
             XCTFail("Must remain .certificate authMethod")
             return
         }
         XCTAssertEqual(redactedKeyRef, "redacted_key_ref")
         XCTAssertEqual(preservedCert, certPath)
-        XCTAssertEqual(pass, passRef)
+        XCTAssertNil(pass, "Legacy plaintext passphrase must never leak into iCloud payload")
     }
     
     // MARK: - TC-CERT-06: Certificate File Auto-Discovery Helper

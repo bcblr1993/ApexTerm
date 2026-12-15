@@ -11,6 +11,7 @@ struct TransferActivitySymbol: View {
         if isActive && !reduceMotion {
             ProgressView()
                 .controlSize(.mini)
+                .fixedSize()
                 .scaleEffect(0.75)
                 .frame(width: 12, height: 12)
                 .tint(ApexStyle.accent)

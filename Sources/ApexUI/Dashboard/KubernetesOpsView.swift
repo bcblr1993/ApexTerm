@@ -25,6 +25,7 @@ public struct KubernetesOpsView: View {
     @State private var pendingPodAction: (pod: KubernetesPodItem, kind: PodMutationKind)? = nil
     @State private var showPodActionConfirm: Bool = false
     @State private var loadTask: Task<Void, Never>? = nil
+    @State private var isSyncingSelection: Bool = false
 
     private enum PodMutationKind: String {
         case restart
@@ -142,7 +143,7 @@ public struct KubernetesOpsView: View {
                 .frame(maxWidth: 210)
                 .disabled(contexts.isEmpty || isLoading)
                 .onChange(of: selectedContext) { _, newValue in
-                    guard !newValue.isEmpty else { return }
+                    guard !isSyncingSelection, !newValue.isEmpty else { return }
                     reloadForContextChange()
                 }
             }
@@ -163,6 +164,7 @@ public struct KubernetesOpsView: View {
                 .frame(maxWidth: 180)
                 .disabled(isLoading || unavailableReason != nil)
                 .onChange(of: selectedNamespace) { _, _ in
+                    guard !isSyncingSelection else { return }
                     refreshPodsOnly()
                 }
             }
@@ -406,6 +408,8 @@ public struct KubernetesOpsView: View {
 
             await MainActor.run {
                 guard !Task.isCancelled else { return }
+                self.isSyncingSelection = true
+                defer { self.isSyncingSelection = false }
                 self.discovery = result
                 self.contexts = result.contexts
                 if !chosenContext.isEmpty && self.selectedContext != chosenContext {
@@ -448,6 +452,8 @@ public struct KubernetesOpsView: View {
 
             await MainActor.run {
                 guard !Task.isCancelled else { return }
+                self.isSyncingSelection = true
+                defer { self.isSyncingSelection = false }
                 self.namespaces = nsResult.namespaces
                 self.selectedNamespace = effectiveNS
                 self.pods = podsResult.pods

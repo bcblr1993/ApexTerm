@@ -167,6 +167,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
     private var screen: [[TerminalCell]]? = nil
     private var screenRows = 35
     private var screenColumns = 120
+    private var normalBufferColumns = 120
     private var screenRow = 0
     private var screenColumn = 0
     private var scrollTop = 0
@@ -272,21 +273,182 @@ public final class TerminalRingBuffer: @unchecked Sendable {
             _screenRevision += 1
             needsUpdate = true
         } else if oldCols != newCols {
+            normalBufferColumns = newCols
             if reflowNormalBufferLocked(from: oldCols, to: newCols) {
                 needsUpdate = true
             }
         }
-        let updateHandler = onUpdate
+        let updateHandler = _onUpdate
         lock.unlock()
         if needsUpdate { updateHandler?() }
     }
     
-    public var onUpdate: (@Sendable () -> Void)?
-    public var onOSC52WriteRequest: (@Sendable (OSC52WriteRequest) -> Void)?
-    public var onDesktopNotification: (@Sendable (_ title: String?, _ body: String) -> Void)?
-    public var onTriggerSendResponse: (@Sendable (String) -> Void)?
-    public var onTerminalQueryResponse: (@Sendable (String) -> Void)?
-    public var isTriggerAutoResponseEnabled: (@Sendable () -> Bool)?
+    private var _onUpdate: (@Sendable () -> Void)?
+    private var _onOSC52WriteRequest: (@Sendable (OSC52WriteRequest) -> Void)?
+    private var _onDesktopNotification: (@Sendable (_ title: String?, _ body: String) -> Void)?
+    private var _onTriggerSendResponse: (@Sendable (String) -> Void)?
+    private var _onTerminalQueryResponse: (@Sendable (String) -> Void)?
+    private var _isTriggerAutoResponseEnabled: (@Sendable () -> Bool)?
+
+    public var onUpdate: (@Sendable () -> Void)? {
+        get { lock.withLock { _onUpdate } }
+        set { lock.withLock { _onUpdate = newValue } }
+    }
+    public var onOSC52WriteRequest: (@Sendable (OSC52WriteRequest) -> Void)? {
+        get { lock.withLock { _onOSC52WriteRequest } }
+        set { lock.withLock { _onOSC52WriteRequest = newValue } }
+    }
+    public var onDesktopNotification: (@Sendable (_ title: String?, _ body: String) -> Void)? {
+        get { lock.withLock { _onDesktopNotification } }
+        set { lock.withLock { _onDesktopNotification = newValue } }
+    }
+    public var onTriggerSendResponse: (@Sendable (String) -> Void)? {
+        get { lock.withLock { _onTriggerSendResponse } }
+        set { lock.withLock { _onTriggerSendResponse = newValue } }
+    }
+    public var onTerminalQueryResponse: (@Sendable (String) -> Void)? {
+        get { lock.withLock { _onTerminalQueryResponse } }
+        set { lock.withLock { _onTerminalQueryResponse = newValue } }
+    }
+    public var isTriggerAutoResponseEnabled: (@Sendable () -> Bool)? {
+        get { lock.withLock { _isTriggerAutoResponseEnabled } }
+        set { lock.withLock { _isTriggerAutoResponseEnabled = newValue } }
+    }
+
+    public static let maxUnclosedCSIChars: Int = 4096
+
+    public struct RenderSnapshot: Sendable {
+        public let isSynchronizedOutputActive: Bool
+        public let screenLines: [String]?
+        public let totalCommittedCount: Int64
+        public let normalClearEpoch: Int64
+        public let bufferCleared: Bool
+        public let rewindWatermark: Int64?
+        public let activeLine: String
+        public let maxLines: Int
+        public let willRestoreSnapshot: Bool
+        public let canIncrementalRewind: Bool
+        public let isCleared: Bool
+        public let deltaLines: [String]
+    }
+
+    /// Atomically snapshots all render state under a single lock so the UI never observes
+    /// torn `totalCommittedCount` / `tailLines` / `isClearPending` transitions.
+    public func consumeRenderSnapshot(
+        since lastCommittedIndex: Int64,
+        renderedCommittedCount: Int,
+        exitedAlternateScreen: Bool,
+        snapshotLastCommitted: Int64?,
+        snapshotClearEpoch: Int64?
+    ) -> RenderSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let syncActive = _isSynchronizedOutputActive
+        if syncActive, let started = _syncOutputStartedAt,
+           ContinuousClock.now - started >= Self.synchronizedOutputWatchdogTimeout {
+            _isSynchronizedOutputActive = false
+            _syncOutputStartedAt = nil
+        }
+        if _isSynchronizedOutputActive {
+            return RenderSnapshot(
+                isSynchronizedOutputActive: true,
+                screenLines: nil,
+                totalCommittedCount: _totalCommittedCount,
+                normalClearEpoch: _normalClearEpoch,
+                bufferCleared: false,
+                rewindWatermark: nil,
+                activeLine: "",
+                maxLines: historyLimit,
+                willRestoreSnapshot: false,
+                canIncrementalRewind: false,
+                isCleared: false,
+                deltaLines: []
+            )
+        }
+
+        if let grid = screen {
+            return RenderSnapshot(
+                isSynchronizedOutputActive: _isSynchronizedOutputActive,
+                screenLines: grid.map { renderCellsToString($0) },
+                totalCommittedCount: _totalCommittedCount,
+                normalClearEpoch: _normalClearEpoch,
+                bufferCleared: false,
+                rewindWatermark: nil,
+                activeLine: "",
+                maxLines: historyLimit,
+                willRestoreSnapshot: false,
+                canIncrementalRewind: false,
+                isCleared: false,
+                deltaLines: []
+            )
+        }
+
+        let currentTotal = _totalCommittedCount
+        let clearEpoch = _normalClearEpoch
+        let bufferCleared = _isClearPending
+        _isClearPending = false
+        let rewindWatermark = _minRewoundCommittedCount
+        _minRewoundCommittedCount = nil
+        let active = activeRenderedLines().joined(separator: "\n")
+
+        let willRestoreSnapshot: Bool
+        if exitedAlternateScreen,
+           let snapLast = snapshotLastCommitted,
+           let snapEpoch = snapshotClearEpoch,
+           snapEpoch == clearEpoch,
+           currentTotal >= snapLast,
+           (currentTotal - snapLast) <= Int64(historyLimit) {
+            willRestoreSnapshot = true
+        } else {
+            willRestoreSnapshot = false
+        }
+
+        let baseCommitted = willRestoreSnapshot ? (snapshotLastCommitted ?? lastCommittedIndex) : lastCommittedIndex
+        let rewindTarget = min(currentTotal, rewindWatermark ?? currentTotal)
+        let rewoundLines = (!bufferCleared && rewindTarget < baseCommitted) ? Int(baseCommitted - rewindTarget) : 0
+        let canIncrementalRewind = !exitedAlternateScreen && rewoundLines > 0 && rewoundLines <= renderedCommittedCount
+        let isCleared = willRestoreSnapshot
+            ? false
+            : (exitedAlternateScreen || bufferCleared || (rewindTarget < baseCommitted && !canIncrementalRewind))
+
+        let effectiveStart: Int64
+        if isCleared {
+            effectiveStart = 0
+        } else if canIncrementalRewind {
+            effectiveStart = rewindTarget
+        } else {
+            effectiveStart = baseCommitted
+        }
+
+        var deltaLines: [String] = []
+        if currentTotal > effectiveStart {
+            let delta = Int(min(currentTotal - effectiveStart, Int64(historyLimit)))
+            let actual = min(delta, count)
+            if actual > 0 {
+                deltaLines.reserveCapacity(actual)
+                let startOffset = count - actual
+                for i in startOffset..<count {
+                    deltaLines.append(buffer[(head + i) % historyLimit])
+                }
+            }
+        }
+
+        return RenderSnapshot(
+            isSynchronizedOutputActive: _isSynchronizedOutputActive,
+            screenLines: nil,
+            totalCommittedCount: currentTotal,
+            normalClearEpoch: clearEpoch,
+            bufferCleared: bufferCleared,
+            rewindWatermark: rewindWatermark,
+            activeLine: active,
+            maxLines: historyLimit,
+            willRestoreSnapshot: willRestoreSnapshot,
+            canIncrementalRewind: canIncrementalRewind,
+            isCleared: isCleared,
+            deltaLines: deltaLines
+        )
+    }
 
     public func setTriggers(_ triggers: [Trigger]) {
         triggerEvaluator.setTriggers(triggers)
@@ -328,7 +490,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         _normalContentRevision += 1
         _normalClearEpoch += 1
         _isClearPending = true
-        let update = onUpdate
+        let update = _onUpdate
         lock.unlock()
         update?()
     }
@@ -521,8 +683,10 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         var desktopNotifications: [OSCDesktopNotification] = []
         var linesForTriggers: [String] = []
         var queryResponses: [String] = []
-        let allowAutoResponse = isTriggerAutoResponseEnabled?() ?? (onTriggerSendResponse != nil)
+        var deferredShellCompletions: [@Sendable () -> Void] = []
         lock.lock()
+        let autoResponseGate = _isTriggerAutoResponseEnabled
+        let hasResponseHandler = (_onTriggerSendResponse != nil)
         defer {
             if hasActionTriggers && screen == nil {
                 if !pendingTriggerRawLines.isEmpty {
@@ -535,15 +699,22 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                     lastEvaluatedActiveTriggerLine = activeText
                 }
             }
-            let updateHandler = onUpdate
-            let osc52Handler = onOSC52WriteRequest
+            let updateHandler = _onUpdate
+            let osc52Handler = _onOSC52WriteRequest
             let requestsToDeliver = osc52Requests
-            let desktopNotificationHandler = onDesktopNotification
+            let desktopNotificationHandler = _onDesktopNotification
             var notificationsToDeliver = desktopNotifications
-            let triggerResponseHandler = onTriggerSendResponse
-            let queryResponseHandler = onTerminalQueryResponse
+            let triggerResponseHandler = _onTriggerSendResponse
+            let queryResponseHandler = _onTerminalQueryResponse
             let queryResponsesToDeliver = queryResponses
+            let completionsToDeliver = deferredShellCompletions
             lock.unlock()
+
+            for completion in completionsToDeliver {
+                completion()
+            }
+
+            let allowAutoResponse = autoResponseGate?() ?? hasResponseHandler
 
             if let queryResponseHandler, !queryResponsesToDeliver.isEmpty {
                 for response in queryResponsesToDeliver {
@@ -696,7 +867,10 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                     }
                     if !foundFinal {
                         if j == fullText.endIndex {
-                            pendingSequence = String(fullText[escapeStart...])
+                            let candidate = String(fullText[escapeStart...])
+                            if candidate.count <= Self.maxUnclosedCSIChars {
+                                pendingSequence = candidate
+                            }
                             break
                         }
                         i = j
@@ -791,6 +965,10 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                         pendingSequence = String(fullText[escapeStart...])
                         break
                     }
+                    if oscAbortedByNewESC {
+                        i = j
+                        continue
+                    }
                     let oscPayload = String(fullText[payloadStart..<payloadEnd])
                     if oscPayload.hasPrefix("52;") {
                         if let request = OSC52Parser.parse(payload: String(oscPayload.dropFirst(3))) {
@@ -816,14 +994,16 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                                 fallbackLine = buffer[(head + (cmdLine - oldestLifetime)) % historyLimit]
                             }
                         }
-                        shellIntegration.handleOSCPayload(
+                        if let completion = shellIntegration.handleOSCPayloadDeferred(
                             oscPayload,
                             currentLineIndex: Int(_totalCommittedCount),
                             activeLineText: currentActive,
                             fallbackCommandLineText: fallbackLine
-                        )
+                        ) {
+                            deferredShellCompletions.append(completion)
+                        }
                     }
-                    i = oscAbortedByNewESC ? j : fullText.index(after: j)
+                    i = fullText.index(after: j)
                     continue
                 } else if "()*+-./%# ".contains(nextChar) {
                     // Charset designation has a third byte; it can arrive in another PTY packet.
@@ -1190,6 +1370,11 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                     }
                     _screenRevision += 1
                     if wasInAltScreen {
+                        if normalBufferColumns != screenColumns {
+                            _ = reflowNormalBufferLocked(from: normalBufferColumns, to: screenColumns)
+                            normalBufferColumns = screenColumns
+                        }
+                        cursorCol = min(cursorCol, max(0, screenColumns - 1))
                         _isClearPending = true
                     }
                 }
@@ -1229,7 +1414,11 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                 screen = updated
             }
         }
-        let values = param.split(separator: ";", omittingEmptySubsequences: false).map { Int($0) ?? 0 }
+        let maxCount = max(screenColumns, screenRows, 65_535)
+        let values = param.split(separator: ";", omittingEmptySubsequences: false).map { raw -> Int in
+            guard let parsed = Int(raw) else { return 0 }
+            return min(max(0, parsed), maxCount)
+        }
         let first = values.first ?? 0
         let amount = max(1, first)
         switch finalChar {
@@ -1423,6 +1612,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                 _totalCommittedCount = 0
                 _normalClearEpoch += 1
                 _minRewoundCommittedCount = nil
+                buffer = [String](repeating: "", count: historyLimit)
                 softWrappedFlags = [Bool](repeating: false, count: historyLimit)
                 activeLine = ""
                 activeLineCols = 0
@@ -1466,23 +1656,23 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                 }
             }
         case "C": // Cursor Forward (Right)
-            let n = max(1, Int(param) ?? 1)
+            let n = min(max(1, Int(param) ?? 1), max(screenColumns, 65_535))
             cursorCol = min(max(0, screenColumns - 1), cursorCol + n)
         case "D": // Cursor Backward (Left)
-            let n = max(1, Int(param) ?? 1)
+            let n = min(max(1, Int(param) ?? 1), max(screenColumns, 65_535))
             cursorCol = max(0, cursorCol - n)
         case "A": // Cursor Up
-            moveNormalCursorUp(max(1, Int(param) ?? 1))
+            moveNormalCursorUp(min(max(1, Int(param) ?? 1), max(screenRows, historyLimit)))
         case "B": // Cursor Down
-            moveNormalCursorDown(max(1, Int(param) ?? 1))
+            moveNormalCursorDown(min(max(1, Int(param) ?? 1), max(screenRows, historyLimit)))
         case "E": // Cursor Next Line
-            moveNormalCursorDown(max(1, Int(param) ?? 1))
+            moveNormalCursorDown(min(max(1, Int(param) ?? 1), max(screenRows, historyLimit)))
             cursorCol = 0
         case "F": // Cursor Previous Line
-            moveNormalCursorUp(max(1, Int(param) ?? 1))
+            moveNormalCursorUp(min(max(1, Int(param) ?? 1), max(screenRows, historyLimit)))
             cursorCol = 0
         case "G": // Cursor Horizontal Absolute
-            let col = max(1, Int(param) ?? 1)
+            let col = min(max(1, Int(param) ?? 1), max(screenColumns, 65_535))
             cursorCol = min(max(0, screenColumns - 1), max(0, col - 1))
         case "H", "f": // Cursor Position
             if param.contains(";") {
@@ -1495,29 +1685,35 @@ public final class TerminalRingBuffer: @unchecked Sendable {
             }
         case "@": // Insert Character (ICH)
             _normalContentRevision += 1
-            let n = max(1, Int(param) ?? 1)
-            if cursorCol > activeCells.count {
-                let pad = cursorCol - activeCells.count
+            let n = min(max(1, Int(param) ?? 1), screenColumns)
+            let safeCursor = min(max(0, cursorCol), screenColumns)
+            if safeCursor > activeCells.count {
+                let pad = safeCursor - activeCells.count
                 activeCells.append(contentsOf: repeatElement(TerminalCell(char: " ", fgHex: nil, isBold: false), count: pad))
             }
             let blanks = Array(repeating: styledEraseCell(), count: n)
-            activeCells.insert(contentsOf: blanks, at: min(cursorCol, activeCells.count))
+            activeCells.insert(contentsOf: blanks, at: min(safeCursor, activeCells.count))
+            if activeCells.count > screenColumns {
+                activeCells = Array(activeCells.prefix(screenColumns))
+            }
         case "P": // Delete Character (DCH)
             _normalContentRevision += 1
-            let n = max(1, Int(param) ?? 1)
+            let n = min(max(1, Int(param) ?? 1), max(screenColumns, activeCells.count))
             if cursorCol < activeCells.count {
                 let toRemove = min(n, activeCells.count - cursorCol)
                 activeCells.removeSubrange(cursorCol..<(cursorCol + toRemove))
             }
         case "X": // Erase Character (ECH, with Back-Color Erase support)
             _normalContentRevision += 1
-            let n = max(1, Int(param) ?? 1)
+            let n = min(max(1, Int(param) ?? 1), screenColumns)
             if hasBackgroundEraseColor {
                 let end = min(screenColumns, cursorCol + n)
-                while activeCells.count < end { activeCells.append(TerminalCell(char: " ")) }
-                for k in cursorCol..<end {
-                    clearGlyph(in: &activeCells, at: k)
-                    activeCells[k] = styledEraseCell()
+                if cursorCol < end {
+                    while activeCells.count < end { activeCells.append(TerminalCell(char: " ")) }
+                    for k in cursorCol..<end {
+                        clearGlyph(in: &activeCells, at: k)
+                        activeCells[k] = styledEraseCell()
+                    }
                 }
             } else if cursorCol < activeCells.count {
                 let toErase = min(n, activeCells.count - cursorCol)
@@ -1653,7 +1849,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         } else {
             linesToCheck = []
         }
-        let updateHandler = onUpdate
+        let updateHandler = _onUpdate
         lock.unlock()
 
         deliverTriggers(for: linesToCheck, allowAutoResponse: allowAutoResponse)
@@ -1691,7 +1887,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         } else {
             linesToCheck = []
         }
-        let updateHandler = onUpdate
+        let updateHandler = _onUpdate
         lock.unlock()
 
         deliverTriggers(for: linesToCheck, allowAutoResponse: allowAutoResponse)
@@ -1805,7 +2001,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         pendingTriggerRawLines.removeAll(keepingCapacity: false)
         lastEvaluatedActiveTriggerLine = ""
         shellIntegration.reset()
-        let updateHandler = onUpdate
+        let updateHandler = _onUpdate
         lock.unlock()
         
         updateHandler?()

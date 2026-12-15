@@ -189,7 +189,7 @@ public enum KittyCSIParser: Sendable {
             if param.hasPrefix(">") {
                 let parts = param.dropFirst().split(separator: ";", omittingEmptySubsequences: false)
                 guard parts.first == "4" else { return nil }
-                if parts.count == 1 {
+                if parts.count == 1 || (parts.count == 2 && parts[1].isEmpty) {
                     return .setModifyOtherKeys(.disabled)
                 }
                 guard parts.count == 2,

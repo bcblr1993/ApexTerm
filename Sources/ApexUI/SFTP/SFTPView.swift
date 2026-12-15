@@ -288,6 +288,7 @@ public struct SFTPView: View {
             if isLoading {
                 ProgressView()
                     .controlSize(.mini)
+                    .fixedSize()
                     .scaleEffect(0.75)
                     .frame(width: 24, height: 24)
             } else {
@@ -990,10 +991,10 @@ public struct SFTPView: View {
             if !isPathFocused || pathInput == oldPath { pathInput = newPath }
             loadDirectory(path: newPath)
         }
-        .onChange(of: connectionState) { oldState, newState in
-            if newState == .connected && oldState != .connected {
+        .onChange(of: connectionState == .connected) { wasConnected, isNowConnected in
+            if isNowConnected && !wasConnected {
                 loadDirectory(path: currentPath)
-            } else if newState != .connected {
+            } else if !isNowConnected {
                 loadGeneration &+= 1
                 loadTask?.cancel()
                 remoteSearchTask?.cancel()
@@ -1003,13 +1004,18 @@ public struct SFTPView: View {
                 remoteSearchError = nil
                 remoteSearchDidReturnEmpty = false
                 isLoading = false
-                items = []
-                displayItems = []
-                selectedPaths = []
+                if !items.isEmpty { items = [] }
+                if !displayItems.isEmpty { displayItems = [] }
+                if !selectedPaths.isEmpty { selectedPaths = [] }
                 isDropTargeted = false
-                if case .connecting = newState {
-                    loadError = nil
-                }
+            }
+        }
+        .onChange(of: {
+            if case .connecting = connectionState { return true }
+            return false
+        }()) { _, isConnecting in
+            if isConnecting && loadError != nil {
+                loadError = nil
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("SFTPDirectoryRefreshNeeded"))) { notification in

@@ -636,8 +636,10 @@ public struct LocalDualPaneView: View {
     @State private var showHidden: Bool = false
     @State private var isShowingDiffSheet: Bool = false
     @State private var diffEntries: [SFTPDirectoryDiffEntry] = []
+    @State private var loadTask: Task<Void, Never>? = nil
+    @State private var loadGeneration: UInt64 = 0
 
-    private let localSession = LocalTerminalSession()
+    private static let sharedLocalSession = LocalTerminalSession()
 
     public init(
         localPath: Binding<String>,
@@ -898,19 +900,26 @@ public struct LocalDualPaneView: View {
     }
 
     private func loadLocalDirectory(_ path: String) {
+        loadTask?.cancel()
+        loadGeneration &+= 1
+        let gen = loadGeneration
         isLoading = true
         loadError = nil
         selectedPaths = []
         let expanded = LocalTerminalSession.expandPath(path)
-        Task {
+        loadTask = Task {
             do {
-                let fetched = try await localSession.listDirectory(path: expanded)
+                let fetched = try await Self.sharedLocalSession.listDirectory(path: expanded)
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
+                    guard self.loadGeneration == gen else { return }
                     self.localItems = fetched
                     self.isLoading = false
                 }
             } catch {
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
+                    guard self.loadGeneration == gen else { return }
                     self.localItems = []
                     self.loadError = error.localizedDescription
                     self.isLoading = false

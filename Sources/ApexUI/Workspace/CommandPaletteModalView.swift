@@ -41,6 +41,10 @@ public struct CommandPaletteModalView: View {
                     return CommandPaletteItem.batchOperationsSubtitle
                 case .manageTriggers:
                     return "配置实时正则高亮、告警通知与自动响应规则"
+                case .manageFolders:
+                    return "新建、重命名、合并、排序及自定义会话分组图标配色"
+                case .newFolder:
+                    return "在侧边栏新建一个平级会话分组"
                 case .quickConnect:
                     return "聚焦侧边栏快速直连输入框 (user@host[:port])"
                 default:

@@ -547,21 +547,35 @@ public final class RemoteLogTailStreamer: ObservableObject {
         tailCommand: String
     ) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
-            let processBox = OSAllocatedUnfairLock<Process?>(initialState: nil)
+            struct StreamLifecycle {
+                var cancelled: Bool = false
+                var process: Process? = nil
+            }
+            let lifecycleBox = OSAllocatedUnfairLock(initialState: StreamLifecycle())
             let grantsBox = OSAllocatedUnfairLock<ChildProcessFileGrants?>(initialState: nil)
             let accessesBox = OSAllocatedUnfairLock<[FileAccessLease]>(initialState: [])
 
             let task = Task.detached(priority: .userInitiated) {
+                var keyAccess: FileAccessLease?
+                var certAccess: FileAccessLease?
+                defer {
+                    keyAccess?.close()
+                    certAccess?.close()
+                }
                 do {
                     let resolvedSecret = await SSHTunnelManager.resolveSecret(for: nativeSession.session)
-                    let keyAccess = try nativeSession.acquirePrivateKeyAccess()
-                    let certAccess = try nativeSession.acquireCertificateAccess()
+                    keyAccess = try nativeSession.acquirePrivateKeyAccess()
+                    certAccess = try nativeSession.acquireCertificateAccess()
+                    let keyURL = keyAccess?.url
+                    let certURL = certAccess?.url
                     let leases = [keyAccess, certAccess].compactMap { $0 }
                     accessesBox.withLock { $0 = leases }
+                    keyAccess = nil
+                    certAccess = nil
 
                     let authArgs = nativeSession.sshAuthArgs(
-                        privateKeyURL: keyAccess?.url,
-                        certificateURL: certAccess?.url
+                        privateKeyURL: keyURL,
+                        certificateURL: certURL
                     )
                     let jumpArgs = nativeSession.advancedConnectionArgs(channel: .nonInteractiveSSH)
                     let ctrlArgs = nativeSession.controlMasterArguments
@@ -580,6 +594,7 @@ public final class RemoteLogTailStreamer: ObservableObject {
                             "-o", "ConnectTimeout=10",
                         ] + authArgs + jumpArgs + ctrlArgs + [
                             "-p", "\(nativeSession.session.port)",
+                            "--",
                             target,
                             tailCommand
                         ]
@@ -589,6 +604,7 @@ public final class RemoteLogTailStreamer: ObservableObject {
                             "-o", "ConnectTimeout=10",
                         ] + authArgs + jumpArgs + ctrlArgs + [
                             "-p", "\(nativeSession.session.port)",
+                            "--",
                             target,
                             tailCommand
                         ]
@@ -603,7 +619,7 @@ public final class RemoteLogTailStreamer: ObservableObject {
                        let prepared = try nativeSession.prepareStoreCommand(
                            binaryPath: binaryPath,
                            arguments: args,
-                           accesses: [keyAccess, certAccess],
+                           accesses: leases,
                            authenticationSecret: resolvedSecret
                        ) {
                         process.executableURL = URL(fileURLWithPath: prepared.binaryPath)
@@ -614,23 +630,28 @@ public final class RemoteLogTailStreamer: ObservableObject {
                         grantsBox.withLock { $0 = prepared.grants }
                     }
 
-                    if Task.isCancelled {
+                    let stdoutPipe = Pipe()
+                    let stderrPipe = Pipe()
+                    process.standardOutput = stdoutPipe
+                    process.standardError = stderrPipe
+
+                    let shouldRun = lifecycleBox.withLock { state -> Bool in
+                        if state.cancelled || Task.isCancelled { return false }
+                        state.process = process
+                        return true
+                    }
+                    guard shouldRun else {
                         grantsBox.withLock { $0?.close(); $0 = nil }
                         accessesBox.withLock { $0.forEach { $0.close() }; $0.removeAll() }
                         continuation.finish()
                         return
                     }
 
-                    let stdoutPipe = Pipe()
-                    let stderrPipe = Pipe()
-                    process.standardOutput = stdoutPipe
-                    process.standardError = stderrPipe
-                    processBox.withLock { $0 = process }
-
-                    try streamProcessPipes(
+                    try await streamProcessPipes(
                         process: process,
                         stdoutPipe: stdoutPipe,
                         stderrPipe: stderrPipe,
+                        isCancelled: { lifecycleBox.withLock { $0.cancelled } || Task.isCancelled },
                         continuation: continuation
                     )
                 } catch {
@@ -642,8 +663,14 @@ public final class RemoteLogTailStreamer: ObservableObject {
 
             continuation.onTermination = { _ in
                 task.cancel()
-                if let process = processBox.withLock({ $0 }) {
-                    terminateProcessTree(process)
+                let procToStop: Process? = lifecycleBox.withLock { state in
+                    state.cancelled = true
+                    return state.process
+                }
+                if let process = procToStop {
+                    DispatchQueue.global(qos: .utility).async {
+                        terminateProcessTree(process)
+                    }
                 }
                 grantsBox.withLock { $0?.close(); $0 = nil }
                 accessesBox.withLock { $0.forEach { $0.close() }; $0.removeAll() }
@@ -658,6 +685,10 @@ public final class RemoteLogTailStreamer: ObservableObject {
         accesses: [FileAccessLease]
     ) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
+            struct StreamLifecycle {
+                var cancelled: Bool = false
+                var process: Process? = nil
+            }
             let process = Process()
             process.executableURL = executableURL
             process.arguments = arguments
@@ -666,17 +697,24 @@ public final class RemoteLogTailStreamer: ObservableObject {
             let stderrPipe = Pipe()
             process.standardOutput = stdoutPipe
             process.standardError = stderrPipe
+            let lifecycleBox = OSAllocatedUnfairLock(initialState: StreamLifecycle(cancelled: false, process: process))
 
             let task = Task.detached(priority: .userInitiated) {
                 defer {
                     grants?.close()
                     accesses.forEach { $0.close() }
                 }
+                let canStart = lifecycleBox.withLock { !$0.cancelled && !Task.isCancelled }
+                guard canStart else {
+                    continuation.finish()
+                    return
+                }
                 do {
-                    try streamProcessPipes(
+                    try await streamProcessPipes(
                         process: process,
                         stdoutPipe: stdoutPipe,
                         stderrPipe: stderrPipe,
+                        isCancelled: { lifecycleBox.withLock { $0.cancelled } || Task.isCancelled },
                         continuation: continuation
                     )
                 } catch {
@@ -686,7 +724,10 @@ public final class RemoteLogTailStreamer: ObservableObject {
 
             continuation.onTermination = { _ in
                 task.cancel()
-                terminateProcessTree(process)
+                lifecycleBox.withLock { $0.cancelled = true }
+                DispatchQueue.global(qos: .utility).async {
+                    terminateProcessTree(process)
+                }
                 grants?.close()
                 accesses.forEach { $0.close() }
             }
@@ -731,69 +772,128 @@ public final class RemoteLogTailStreamer: ObservableObject {
         process: Process,
         stdoutPipe: Pipe,
         stderrPipe: Pipe,
+        isCancelled: @escaping @Sendable () -> Bool,
         continuation: AsyncThrowingStream<String, Error>.Continuation
-    ) throws {
+    ) async throws {
         let stderrTail = OSAllocatedUnfairLock(initialState: Data())
         let accumulator = PipeLineAccumulator()
+        let ioQueue = DispatchQueue(label: "com.apexterm.remote-log-tail.io", qos: .userInitiated)
 
-        stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty {
-                handle.readabilityHandler = nil
-                let trailing = accumulator.finish()
-                if !trailing.isEmpty {
-                    continuation.yield(trailing)
+        let stdoutFD = stdoutPipe.fileHandleForReading.fileDescriptor
+        let stderrFD = stderrPipe.fileHandleForReading.fileDescriptor
+        let stdoutSource = DispatchSource.makeReadSource(fileDescriptor: stdoutFD, queue: ioQueue)
+        let stderrSource = DispatchSource.makeReadSource(fileDescriptor: stderrFD, queue: ioQueue)
+
+        var readBuffer = [UInt8](repeating: 0, count: 16_384)
+        stdoutSource.setEventHandler {
+            let n = read(stdoutFD, &readBuffer, readBuffer.count)
+            if n > 0 {
+                let chunk = Data(readBuffer[0..<n])
+                if let readyLines = accumulator.appendChunk(chunk), !readyLines.isEmpty {
+                    continuation.yield(readyLines)
                 }
+            } else if n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN) {
+                stdoutSource.cancel()
+            }
+        }
+        stdoutSource.setCancelHandler {
+            let trailing = accumulator.finish()
+            if !trailing.isEmpty {
+                continuation.yield(trailing)
+            }
+            try? stdoutPipe.fileHandleForReading.close()
+        }
+
+        var errBuffer = [UInt8](repeating: 0, count: 4096)
+        stderrSource.setEventHandler {
+            let n = read(stderrFD, &errBuffer, errBuffer.count)
+            if n > 0 {
+                let chunk = Data(errBuffer[0..<n])
+                stderrTail.withLock { buf in
+                    buf.append(chunk)
+                    if buf.count > 16_384 {
+                        buf = Data(buf.suffix(16_384))
+                    }
+                }
+            } else if n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN) {
+                stderrSource.cancel()
+            }
+        }
+        stderrSource.setCancelHandler {
+            try? stderrPipe.fileHandleForReading.close()
+        }
+
+        stdoutSource.resume()
+        stderrSource.resume()
+
+        let exitStatus: Int32
+        do {
+            exitStatus = try await withCheckedThrowingContinuation { (exitCont: CheckedContinuation<Int32, Error>) in
+                let resumed = OSAllocatedUnfairLock(initialState: false)
+                process.terminationHandler = { proc in
+                    let shouldResume = resumed.withLock { flag -> Bool in
+                        if flag { return false }
+                        flag = true
+                        return true
+                    }
+                    if shouldResume {
+                        exitCont.resume(returning: proc.terminationStatus)
+                    }
+                }
+                do {
+                    if isCancelled() {
+                        throw CancellationError()
+                    }
+                    try process.run()
+                    try? stdoutPipe.fileHandleForWriting.close()
+                    try? stderrPipe.fileHandleForWriting.close()
+                    if isCancelled() {
+                        DispatchQueue.global(qos: .utility).async {
+                            terminateProcessTree(process)
+                        }
+                    }
+                } catch {
+                    let shouldResume = resumed.withLock { flag -> Bool in
+                        if flag { return false }
+                        flag = true
+                        return true
+                    }
+                    if shouldResume {
+                        exitCont.resume(throwing: error)
+                    }
+                }
+            }
+        } catch {
+            stdoutSource.cancel()
+            stderrSource.cancel()
+            if isCancelled() || error is CancellationError {
+                continuation.finish()
                 return
             }
-            if let readyLines = accumulator.appendChunk(chunk), !readyLines.isEmpty {
-                continuation.yield(readyLines)
+            throw error
+        }
+
+        // Drain any buffered pipe data before closing dispatch sources
+        await withCheckedContinuation { (drainCont: CheckedContinuation<Void, Never>) in
+            ioQueue.async {
+                if !stdoutSource.isCancelled { stdoutSource.cancel() }
+                if !stderrSource.isCancelled { stderrSource.cancel() }
+                drainCont.resume()
             }
         }
 
-        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            stderrTail.withLock { buf in
-                buf.append(chunk)
-                if buf.count > 16_384 {
-                    buf = Data(buf.suffix(16_384))
-                }
-            }
-        }
-
-        try process.run()
-        try? stdoutPipe.fileHandleForWriting.close()
-        try? stderrPipe.fileHandleForWriting.close()
-        process.waitUntilExit()
-
-        stdoutPipe.fileHandleForReading.readabilityHandler = nil
-        stderrPipe.fileHandleForReading.readabilityHandler = nil
-
-        let trailing = accumulator.finish()
-        if !trailing.isEmpty {
-            continuation.yield(trailing)
-        }
-
-        try? stdoutPipe.fileHandleForReading.close()
-        try? stderrPipe.fileHandleForReading.close()
-
-        if Task.isCancelled {
+        if isCancelled() {
             continuation.finish()
             return
         }
 
-        let status = process.terminationStatus
-        if status != 0 {
+        if exitStatus != 0 {
             let errText = stderrTail.withLock { String(decoding: $0, as: UTF8.self) }
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let msg = errText.isEmpty ? "远程日志追踪进程异常退出 (exit \(status))" : errText
+            let msg = errText.isEmpty ? "远程日志追踪进程异常退出 (exit \(exitStatus))" : errText
             continuation.finish(throwing: NSError(
                 domain: "ApexSSH.RemoteLogTail",
-                code: Int(status),
+                code: Int(exitStatus),
                 userInfo: [NSLocalizedDescriptionKey: msg]
             ))
         } else {

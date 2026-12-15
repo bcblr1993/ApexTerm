@@ -334,7 +334,6 @@ public final class TransferManager: ObservableObject {
         let runner = Task { [weak self] in
             defer {
                 self?.retryContexts[taskId]?.closeAccessLease()
-                accessLease?.close()
             }
             guard let self = self else { return }
             do {
@@ -445,7 +444,6 @@ public final class TransferManager: ObservableObject {
         let runner = Task { [weak self] in
             defer {
                 self?.retryContexts[taskId]?.closeAccessLease()
-                accessLease?.close()
             }
             guard let self = self else { return }
             do {
@@ -783,7 +781,9 @@ public final class TransferManager: ObservableObject {
             let isDirectory = FileManager.default.fileExists(atPath: localURL.path, isDirectory: &isDirObj) && isDirObj.boolValue
             if verifyChecksumAfterTransfer && !isDirectory {
                 checksumStatuses[taskId] = .verifying
-                let localHex = try Self.computeLocalSHA256(at: localURL)
+                let localHex = try await Task.detached(priority: .utility) {
+                    try Self.computeLocalSHA256(at: localURL)
+                }.value
                 if let remoteHex = await resolveRemoteSHA256(
                     remotePath: remotePath,
                     fileName: localURL.lastPathComponent,
@@ -951,7 +951,9 @@ public final class TransferManager: ObservableObject {
             let stagingExists = FileManager.default.fileExists(atPath: stagingURL.path, isDirectory: &isDirObj)
             if verifyChecksumAfterTransfer && stagingExists && !isDirObj.boolValue {
                 checksumStatuses[taskId] = .verifying
-                let localHex = try Self.computeLocalSHA256(at: stagingURL)
+                let localHex = try await Task.detached(priority: .utility) {
+                    try Self.computeLocalSHA256(at: stagingURL)
+                }.value
                 if let remoteHex = await resolveRemoteSHA256(
                     remotePath: remotePath,
                     fileName: localURL.lastPathComponent,
@@ -985,8 +987,15 @@ public final class TransferManager: ObservableObject {
             }
             retainedStagingURLs.removeValue(forKey: taskId)
 
+            let actualSize: Int64
+            if isDirObj.boolValue {
+                actualSize = await Task.detached(priority: .utility) {
+                    Self.currentTransferredBytes(at: localURL)
+                }.value
+            } else {
+                actualSize = Self.currentTransferredBytes(at: localURL)
+            }
             if let finalIdx = tasks.firstIndex(where: { $0.id == taskId }) {
-                let actualSize = Self.currentTransferredBytes(at: localURL)
                 let finalBytes = actualSize > 0 ? actualSize : tasks[finalIdx].totalBytes
                 tasks[finalIdx].totalBytes = max(tasks[finalIdx].totalBytes, finalBytes)
                 tasks[finalIdx].transferredBytes = tasks[finalIdx].totalBytes

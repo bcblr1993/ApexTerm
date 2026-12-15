@@ -37,6 +37,8 @@ public enum CommandPaletteAppAction: String, CaseIterable, Codable, Sendable {
     case toggleSFTP = "toggle_sftp"
     case openBatchOperations = "open_batch_operations"
     case manageTriggers = "manage_triggers"
+    case manageFolders = "manage_folders"
+    case newFolder = "new_folder"
     case quickConnect = "quick_connect"
     case clearScrollback = "clear_scrollback"
     case lockApp = "lock_app"
@@ -65,6 +67,8 @@ public enum CommandPaletteAppAction: String, CaseIterable, Codable, Sendable {
         case .toggleSFTP: return "显示 / 隐藏 SFTP 文件管理面板"
         case .openBatchOperations: return CommandPaletteItem.batchOperationsTitle
         case .manageTriggers: return "管理终端触发器 (Manage Triggers)"
+        case .manageFolders: return "管理会话分组 (Manage Groups)"
+        case .newFolder: return "新建会话分组 (New Group)"
         case .quickConnect: return "快速直连 SSH (Quick Connect)"
         case .clearScrollback: return "清除当前终端屏幕与回滚缓冲区"
         case .lockApp: return "立即锁定应用"
@@ -95,6 +99,8 @@ public enum CommandPaletteAppAction: String, CaseIterable, Codable, Sendable {
         case .toggleSFTP: return "folder"
         case .openBatchOperations: return CommandPaletteItem.batchOperationsIconName
         case .manageTriggers: return "wand.and.stars"
+        case .manageFolders: return "folder.badge.gearshape"
+        case .newFolder: return "folder.badge.plus"
         case .quickConnect: return "bolt.horizontal.circle"
         case .clearScrollback: return "trash"
         case .lockApp: return "lock.fill"
@@ -125,6 +131,8 @@ public enum CommandPaletteAppAction: String, CaseIterable, Codable, Sendable {
         case .toggleSFTP: return ApexShortcutRegistry.shortcutHint(for: .toggleSFTP)
         case .openBatchOperations: return CommandPaletteItem.batchOperationsShortcutHint
         case .manageTriggers: return nil
+        case .manageFolders: return nil
+        case .newFolder: return nil
         case .quickConnect: return nil
         case .clearScrollback: return ApexShortcutRegistry.shortcutHint(for: .clearScrollback)
         case .lockApp: return ApexShortcutRegistry.shortcutHint(for: .lockApp)

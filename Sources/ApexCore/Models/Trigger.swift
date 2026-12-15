@@ -91,8 +91,10 @@ public struct Trigger: Identifiable, Codable, Sendable, Equatable, Hashable {
             guard session?.environmentTier == environmentFilter else { return false }
         }
         if let groupFilter {
-            let sessionFolder = session?.folder?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard sessionFolder.caseInsensitiveCompare(groupFilter) == .orderedSame else { return false }
+            let normalizedFilter = SessionFolder.normalizedName(groupFilter)
+            let rawFolder = SessionFolder.normalizedName(session?.folder ?? "")
+            let sessionFolder = rawFolder.isEmpty ? L10n.generalFolder : rawFolder
+            guard sessionFolder.caseInsensitiveCompare(normalizedFilter) == .orderedSame else { return false }
         }
         return true
     }

@@ -233,6 +233,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     private var probeTask: Task<Void, Never>?
     private var keepAliveTask: Task<Void, Never>?
     private var selfHealTask: Task<Void, Never>?
+    private var selfHealTaskID: UUID?
     private var pendingShellIntegrationTask: Task<Void, Never>?
     private var pendingShellIntegrationToken: UUID?
     private var activeMonitorStreamProcess: Process?
@@ -1127,12 +1128,12 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         do {
             try await resolvePasswordIfNeeded()
         } catch {
-            releasePoolLeaseIfNeeded()
+            releasePoolLeaseIfNeeded(for: attemptId)
             transitionConnectionState(for: attemptId, to: .failed(error.localizedDescription))
             throw error
         }
         if Task.isCancelled || stateLock.withLock({ self.activeAttemptId != attemptId || self.explicitDisconnectRequested }) {
-            releasePoolLeaseIfNeeded()
+            releasePoolLeaseIfNeeded(for: attemptId)
             transitionConnectionState(for: attemptId, to: .disconnected)
             throw CancellationError()
         }
@@ -1140,7 +1141,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         let keyAccess: FileAccessLease?
         do { keyAccess = try acquirePrivateKeyAccess() }
         catch {
-            releasePoolLeaseIfNeeded()
+            releasePoolLeaseIfNeeded(for: attemptId)
             transitionConnectionState(for: attemptId, to: .failed(error.localizedDescription))
             throw error
         }
@@ -1150,7 +1151,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         let certAccess: FileAccessLease?
         do { certAccess = try acquireCertificateAccess() }
         catch {
-            releasePoolLeaseIfNeeded()
+            releasePoolLeaseIfNeeded(for: attemptId)
             transitionConnectionState(for: attemptId, to: .failed(error.localizedDescription))
             throw error
         }
@@ -1164,7 +1165,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         let logFd = open(logPath, O_RDONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
         guard logFd >= 0 else {
             let err = NSError(domain: "ApexSSH", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "无法创建连接状态通道"])
-            releasePoolLeaseIfNeeded()
+            releasePoolLeaseIfNeeded(for: attemptId)
             transitionConnectionState(for: attemptId, to: .failed(err.localizedDescription))
             throw err
         }
@@ -1196,6 +1197,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         let storeCommand: PreparedStoreCommand?
         do { storeCommand = try prepareStoreCommand(binaryPath: binaryPath, arguments: sshArgs, accesses: [keyAccess, certAccess]) }
         catch {
+            releasePoolLeaseIfNeeded(for: attemptId)
             transitionConnectionState(for: attemptId, to: .failed(error.localizedDescription))
             throw error
         }
@@ -1214,10 +1216,13 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         )
 
         guard openpty(&master, &slave, nil, nil, &win) == 0 else {
+            releasePoolLeaseIfNeeded(for: attemptId)
             transitionConnectionState(for: attemptId, to: .failed("Failed to allocate Darwin PTY"))
             throw NSError(domain: "ApexSSH", code: 1, userInfo: [NSLocalizedDescriptionKey: "openpty failed"])
         }
 
+        _ = fcntl(master, F_SETFD, FD_CLOEXEC)
+        _ = fcntl(slave, F_SETFD, FD_CLOEXEC)
         let masterFlags = fcntl(master, F_GETFL, 0)
         if masterFlags >= 0 {
             _ = fcntl(master, F_SETFL, masterFlags | O_NONBLOCK)
@@ -1233,6 +1238,9 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         posix_spawn_file_actions_adddup2(&fileActions, slave, STDOUT_FILENO)
         posix_spawn_file_actions_adddup2(&fileActions, slave, STDERR_FILENO)
         posix_spawn_file_actions_addclose(&fileActions, master)
+        if slave > STDERR_FILENO {
+            posix_spawn_file_actions_addclose(&fileActions, slave)
+        }
         
         var pid: pid_t = 0
         var cArgs: [UnsafeMutablePointer<CChar>?] = [strdup(binaryPath)]
@@ -1273,6 +1281,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         
         guard spawnResult == 0 else {
             let err = NSError(domain: "ApexSSH", code: Int(spawnResult), userInfo: [NSLocalizedDescriptionKey: "posix_spawn failed with error: \(spawnResult)"])
+            releasePoolLeaseIfNeeded(for: attemptId)
             transitionConnectionState(for: attemptId, to: .failed("posix_spawn failed with error: \(spawnResult)"))
             close(master)
             throw err
@@ -1815,6 +1824,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             processSourceToCancel?.cancel()
             if shouldEndAssertion {
                 self.endSessionActivityAssertion()
+                self.terminatePTYProcess()
             }
             if let transition = stateTransition {
                 transition.handler?(transition.state)
@@ -2173,10 +2183,20 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         kill(-pid, SIGKILL)
         kill(pid, SIGKILL)
         var status: Int32 = 0
+        var reaped = false
         for _ in 0..<maxWaitIterations {
             let waited = waitpid(pid, &status, WNOHANG)
-            if waited != 0 { break }
+            if waited > 0 || (waited == -1 && errno == ECHILD) {
+                reaped = true
+                break
+            }
             usleep(2_000)
+        }
+        if !reaped {
+            DispatchQueue.global(qos: .utility).async {
+                var bgStatus: Int32 = 0
+                while waitpid(pid, &bgStatus, 0) == -1 && errno == EINTR {}
+            }
         }
     }
     
@@ -2191,6 +2211,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             if cancelSelfHeal {
                 ht = selfHealTask
                 selfHealTask = nil
+                selfHealTaskID = nil
                 storedIsSuspendedWaitingForNetworkOrWake = false
             } else {
                 ht = nil
@@ -2335,6 +2356,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             if cancelSelfHeal {
                 heal = selfHealTask
                 selfHealTask = nil
+                selfHealTaskID = nil
                 storedIsSuspendedWaitingForNetworkOrWake = false
             } else {
                 heal = nil
@@ -2546,8 +2568,11 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         }
     }
 
-    func releasePoolLeaseIfNeeded() {
+    func releasePoolLeaseIfNeeded(for attemptId: UUID? = nil) {
         let lease: SSHControlMasterPool.Lease? = stateLock.withLock {
+            if let attemptId, self.activeAttemptId != attemptId {
+                return nil
+            }
             let l = pooledLease
             pooledLease = nil
             return l
@@ -3180,11 +3205,15 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         }
         guard shouldStart else { return }
 
+        let taskID = UUID()
         let task = Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
             defer {
                 self.stateLock.withLock {
-                    self.selfHealTask = nil
+                    if self.selfHealTaskID == taskID {
+                        self.selfHealTask = nil
+                        self.selfHealTaskID = nil
+                    }
                 }
             }
             await self.runSelfHealingReconnectLoop()
@@ -3192,6 +3221,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         stateLock.withLock {
             if selfHealTask == nil && !explicitDisconnectRequested {
                 selfHealTask = task
+                selfHealTaskID = taskID
             } else {
                 task.cancel()
             }

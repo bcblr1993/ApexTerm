@@ -445,7 +445,7 @@ public final class SSHTunnelManager: ObservableObject {
         
         // Port & host
         let destHost = SSHTunnel.formatForwardingHost(session.host)
-        args.append(contentsOf: ["-p", "\(session.port)", "\(session.username)@\(destHost)"])
+        args.append(contentsOf: ["-p", "\(session.port)", "--", "\(session.username)@\(destHost)"])
         return args
     }
 
@@ -1073,10 +1073,11 @@ public final class SSHTunnelManager: ObservableObject {
                 manager.processes.removeValue(forKey: id)
                 manager.stderrPipes.removeValue(forKey: id)
 
-                let errString = String(data: stderrData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if !errString.isEmpty {
-                    manager.appendStderrChunk(errString, for: id)
+                let remainingText = String(decoding: remaining, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !remainingText.isEmpty {
+                    manager.appendStderrChunk(remainingText, for: id)
                 }
+                let errString = String(decoding: stderrData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
                 if status != 0 {
                     let detail = !errString.isEmpty ? errString : logDiagnostics
                     let reason = detail.isEmpty ? "进程异常退出 (状态码 \(status))" : detail
@@ -1252,7 +1253,7 @@ public final class SSHTunnelManager: ObservableObject {
             await probeTCPReachability(host: host, port: port, timeoutSeconds: timeout)
         }
         knownHostsManager.reload()
-        let conflicts = knownHostsManager.conflicts
+        let conflicts = knownHostsManager.currentConflicts()
 
         let chain = jumpChain + [session]
         var results: [SSHHopDiagnosticResult] = []

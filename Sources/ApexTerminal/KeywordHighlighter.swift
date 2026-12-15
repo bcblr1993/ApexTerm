@@ -23,6 +23,7 @@ public struct TriggerActionEvent: Sendable, Equatable {
 public final class KeywordHighlighter: @unchecked Sendable {
     private var triggers: [Trigger] = []
     private var compiledRegexes: [(Trigger, NSRegularExpression)] = []
+    private var highlightRegexes: [(Trigger, NSRegularExpression, String)] = []
     private var actionRegexes: [(Trigger, NSRegularExpression)] = []
     private var lastFiredAt: [UUID: Date] = [:]
     private let lock = NSLock()
@@ -36,6 +37,7 @@ public final class KeywordHighlighter: @unchecked Sendable {
         defer { lock.unlock() }
         self.triggers = triggers
         self.compiledRegexes.removeAll()
+        self.highlightRegexes.removeAll()
         self.actionRegexes.removeAll()
         var activeIDs: Set<UUID> = []
         
@@ -47,8 +49,8 @@ public final class KeywordHighlighter: @unchecked Sendable {
                 switch trigger.action {
                 case .sendResponse, .notify:
                     actionRegexes.append((trigger, regex))
-                case .highlight:
-                    break
+                case .highlight(let hex):
+                    highlightRegexes.append((trigger, regex, hex))
                 }
             }
         }
@@ -75,25 +77,20 @@ public final class KeywordHighlighter: @unchecked Sendable {
         lastFiredAt.removeAll()
     }
 
-    /// Finds all trigger matches in the given string
+    /// Finds all highlight trigger matches in the given string
     public func findMatches(in text: String) -> [HighlightMatch] {
         lock.lock()
         defer { lock.unlock() }
-        guard !compiledRegexes.isEmpty else { return [] }
+        guard !highlightRegexes.isEmpty else { return [] }
 
         var matches: [HighlightMatch] = []
         let nsString = text as NSString
         let fullRange = NSRange(location: 0, length: nsString.length)
         
-        for (trigger, regex) in compiledRegexes {
+        for (trigger, regex, hex) in highlightRegexes {
             let results = regex.matches(in: text, options: [], range: fullRange)
             for res in results {
-                switch trigger.action {
-                case .highlight(let hex):
-                    matches.append(HighlightMatch(range: res.range, colorHex: hex, trigger: trigger))
-                default:
-                    break
-                }
+                matches.append(HighlightMatch(range: res.range, colorHex: hex, trigger: trigger))
             }
         }
         return matches

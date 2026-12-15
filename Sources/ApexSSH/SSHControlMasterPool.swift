@@ -210,6 +210,9 @@ public final class SSHControlMasterPool: @unchecked Sendable {
 
     // MARK: - Lease Lifecycle
 
+    private static let teardownQueue = DispatchQueue(label: "com.apexterm.controlmaster.teardown", qos: .utility)
+    private var nextGeneration: UInt64 = 0
+
     public func acquireSocket(
         for session: Session,
         resolvedJumpHops: [Session] = [],
@@ -238,10 +241,13 @@ public final class SSHControlMasterPool: @unchecked Sendable {
             )
         }
 
+        nextGeneration &+= 1
+        let genSuffix = String(nextGeneration % 1296, radix: 36)
+        let sandboxGenChar = String(nextGeneration % 36, radix: 36)
         let sandboxPaths = SandboxSSHPaths(
             home: sandboxHomeURL,
             temporary: sandboxTemporaryURL,
-            identifier: key.sandboxHexIdentifier
+            identifier: String(key.sandboxHexIdentifier.prefix(5)) + sandboxGenChar
         )
 
         let shortID: String
@@ -255,7 +261,7 @@ public final class SSHControlMasterPool: @unchecked Sendable {
             controlOpt = sandboxPaths.controlSocketOption
             canUseSocket = sandboxPaths.canUseControlSocket
         } else {
-            shortID = key.directSocketIdentifier
+            shortID = "\(key.directSocketIdentifier)-\(genSuffix)"
             let url = directSocketDirectory.appendingPathComponent(shortID, isDirectory: false)
             socketPath = url.path
             canUseSocket = socketPath.utf8.count + 17 < 104
@@ -383,42 +389,45 @@ public final class SSHControlMasterPool: @unchecked Sendable {
               FileManager.default.fileExists(atPath: socketPath) else {
             return
         }
-        let proc = Process()
-        let args = ["-O", "exit", "-o", controlOption, "-p", "\(port)", destination]
-        var grants: ChildProcessFileGrants?
-        if distributionChannel == .appStore,
-           FileManager.default.isExecutableFile(atPath: bridgeExecutableURL.path) {
-            do {
-                try sandboxPaths.prepare()
-                let preparedArgs = try sandboxPaths.arguments(prependingTo: args, tool: "ssh")
-                let createdGrants = try ChildProcessFileGrants(files: [], authentication: nil)
-                grants = createdGrants
-                proc.executableURL = bridgeExecutableURL
-                proc.arguments = ["--tool", "ssh"] + preparedArgs
-                var env = ProcessInfo.processInfo.environment
-                env[ChildProcessFileGrants.environmentKey] = createdGrants.fileURL.path
-                proc.environment = env
-            } catch {
+        teardownQueue.async {
+            guard FileManager.default.fileExists(atPath: socketPath) else { return }
+            let proc = Process()
+            let args = ["-O", "exit", "-o", controlOption, "-p", "\(port)", "--", destination]
+            var grants: ChildProcessFileGrants?
+            if distributionChannel == .appStore,
+               FileManager.default.isExecutableFile(atPath: bridgeExecutableURL.path) {
+                do {
+                    try sandboxPaths.prepare()
+                    let preparedArgs = try sandboxPaths.arguments(prependingTo: args, tool: "ssh")
+                    let createdGrants = try ChildProcessFileGrants(files: [], authentication: nil)
+                    grants = createdGrants
+                    proc.executableURL = bridgeExecutableURL
+                    proc.arguments = ["--tool", "ssh"] + preparedArgs
+                    var env = ProcessInfo.processInfo.environment
+                    env[ChildProcessFileGrants.environmentKey] = createdGrants.fileURL.path
+                    proc.environment = env
+                } catch {
+                    proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+                    proc.arguments = args
+                }
+            } else {
                 proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
                 proc.arguments = args
             }
-        } else {
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-            proc.arguments = args
-        }
-        defer { grants?.close() }
-        proc.standardInput = FileHandle.nullDevice
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        if (try? proc.run()) != nil {
-            for _ in 0..<30 where proc.isRunning {
-                usleep(10_000)
+            defer { grants?.close() }
+            proc.standardInput = FileHandle.nullDevice
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            if (try? proc.run()) != nil {
+                for _ in 0..<30 where proc.isRunning {
+                    usleep(10_000)
+                }
+                if proc.isRunning {
+                    kill(proc.processIdentifier, SIGKILL)
+                    proc.waitUntilExit()
+                }
             }
-            if proc.isRunning {
-                kill(proc.processIdentifier, SIGKILL)
-                proc.waitUntilExit()
-            }
+            try? FileManager.default.removeItem(atPath: socketPath)
         }
-        try? FileManager.default.removeItem(atPath: socketPath)
     }
 }

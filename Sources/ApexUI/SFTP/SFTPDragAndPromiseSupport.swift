@@ -490,6 +490,7 @@ struct SFTPOutlineViewDragDropBridge: NSViewRepresentable {
     final class BridgeNSView: NSView {
         let proxy = SFTPOutlineDataSourceProxy()
         weak var attachedOutlineView: NSOutlineView?
+        var isDismantled: Bool = false
         var onOpenSelected: (@MainActor () -> Void)?
         var onNavigateUp: (@MainActor () -> Void)?
         var onDeleteSelected: (@MainActor () -> Void)?
@@ -653,21 +654,33 @@ struct SFTPOutlineViewDragDropBridge: NSViewRepresentable {
         nsView.onDeleteSelected = onDeleteSelected
         nsView.onRefresh = onRefresh
         nsView.onQuickInspect = onQuickInspect
+        nsView.isDismantled = false
         nsView.attachIfNeeded()
         nsView.clearRowDropTargetsIfAttached()
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak nsView] in
+            guard let nsView, !nsView.isDismantled else { return }
             nsView.attachIfNeeded()
             nsView.clearRowDropTargetsIfAttached()
         }
     }
 
     static func dismantleNSView(_ nsView: BridgeNSView, coordinator: ()) {
+        nsView.isDismantled = true
         nsView.removeKeyMonitor()
         nsView.proxy.cancelUnstartedPendingProviders()
         if let ov = nsView.attachedOutlineView, ov.dataSource === nsView.proxy {
             ov.dataSource = nsView.proxy.originalDataSource
         }
         nsView.attachedOutlineView = nil
+        nsView.proxy.session = nil
+        nsView.proxy.items = []
+        nsView.proxy.onDropURLs = nil
+        nsView.proxy.onStatusChange = nil
+        nsView.onOpenSelected = nil
+        nsView.onNavigateUp = nil
+        nsView.onDeleteSelected = nil
+        nsView.onRefresh = nil
+        nsView.onQuickInspect = nil
     }
 }
 

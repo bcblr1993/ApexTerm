@@ -77,6 +77,9 @@ public final class TerminalPaneItem: Identifiable, ObservableObject {
             }
             if oldValue != connectionState {
                 onConnectionStateChanged?(connectionState)
+                if (oldValue == .connected) != (connectionState == .connected) {
+                    NotificationCenter.default.post(name: TerminalTabItem.connectionStateDidChangeNotification, object: nil)
+                }
             }
         }
     }
@@ -448,9 +451,10 @@ public final class TerminalPaneItem: Identifiable, ObservableObject {
 
 @MainActor
 public final class TerminalTabItem: Identifiable, ObservableObject {
+    public static let connectionStateDidChangeNotification = Notification.Name("ApexTermConnectionStateDidChange")
     public let id = UUID()
     @Published public var session: Session
-    public let sshClient: SSHSessionProtocol
+    public private(set) var sshClient: SSHSessionProtocol
     public let metricsHistory = ObservableMetricsHistory()
     @Published public var currentRemotePath: String {
         didSet { UserDefaults.standard.set(currentRemotePath, forKey: "workspace.remotePath.\(session.id.uuidString)") }
@@ -489,7 +493,8 @@ public final class TerminalTabItem: Identifiable, ObservableObject {
     @Published public var isPaneMaximized: Bool = false
     public private(set) var isTornDown: Bool = false
     
-    private let fallbackRingBuffer = TerminalRingBuffer(maxLines: AppSettings.shared.scrollbackMaxLines)
+    private lazy var fallbackRingBuffer = TerminalRingBuffer(maxLines: 1)
+    private var hasCreatedFallbackRingBuffer = false
     
     /// Explicitly tears down the tab and all its split panes, cancelling background tasks and reclaiming memory.
     public func tearDown() {
@@ -500,14 +505,20 @@ public final class TerminalTabItem: Identifiable, ObservableObject {
         linkageRefreshTask?.cancel()
         linkageRefreshTask = nil
         metricsHistory.clear()
-        fallbackRingBuffer.clear()
+        if hasCreatedFallbackRingBuffer {
+            fallbackRingBuffer.clear()
+        }
         for pane in panes {
             pane.tearDown()
         }
         ExternalEditSessionManager.shared.stopAll(forTabID: id)
     }
     public var ringBuffer: TerminalRingBuffer {
-        activePane?.ringBuffer ?? panes.first?.ringBuffer ?? fallbackRingBuffer
+        if let active = activePane?.ringBuffer ?? panes.first?.ringBuffer {
+            return active
+        }
+        hasCreatedFallbackRingBuffer = true
+        return fallbackRingBuffer
     }
     
     public var activePane: TerminalPaneItem? {
@@ -861,6 +872,7 @@ public final class TerminalTabItem: Identifiable, ObservableObject {
                 activePaneId = remaining.id
             }
             if wasPrimary {
+                self.sshClient = remaining.sshClient
                 attachMetricsHandler(to: remaining.sshClient)
             }
         }

@@ -438,17 +438,21 @@ extension WorkspaceView {
         newTab.connect()
     }
     
+    func requestClosePane(in tab: TerminalTabItem, paneID: UUID) {
+        if let pane = tab.panes.first(where: { $0.id == paneID }) {
+            let summary = Self.paneCloseGuardSummary(for: pane)
+            if summary.requiresConfirmation {
+                pendingCloseRequest = .closePane(tab, paneID, summary)
+                return
+            }
+        }
+        tab.closePane(id: paneID)
+    }
+
     func closeCurrentTabOrPane() {
         guard let current = currentTab else { return }
         if current.panes.count > 1, let activeId = current.activePaneId {
-            if let pane = current.panes.first(where: { $0.id == activeId }) {
-                let summary = Self.paneCloseGuardSummary(for: pane)
-                if summary.requiresConfirmation {
-                    pendingCloseRequest = .closePane(current, activeId, summary)
-                    return
-                }
-            }
-            current.closePane(id: activeId)
+            requestClosePane(in: current, paneID: activeId)
         } else {
             closeTab(current)
         }

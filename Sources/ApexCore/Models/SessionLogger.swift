@@ -92,15 +92,76 @@ public struct SessionLogRedactor: Sendable {
     /// Single-shot convenience redactor for complete log strings.
     public static func redact(_ text: String) -> String {
         var redactor = SessionLogRedactor()
-        return redactor.redactChunk(text)
+        return redactor.redactChunk(text) + redactor.flush()
     }
 
-    /// Incrementally redacts a PTY text chunk while preserving PEM block state across chunks.
+    private var pendingLine: String = ""
+    private static let maxPendingLineChars = 8192
+
+    /// Incrementally redacts a PTY text chunk while preserving PEM block state and buffering
+    /// incomplete lines across chunk boundaries so split secrets cannot bypass redaction.
     public mutating func redactChunk(_ chunk: String) -> String {
         guard !chunk.isEmpty else { return chunk }
 
+        let combined = pendingLine + chunk
+        pendingLine = ""
+
+        if let lastNewlineIdx = combined.lastIndex(of: "\n") {
+            let splitIdx = combined.index(after: lastNewlineIdx)
+            let completePart = String(combined[..<splitIdx])
+            let trailingPart = String(combined[splitIdx...])
+            let completeOutput = processText(completePart)
+            if trailingPart.isEmpty {
+                return completeOutput
+            }
+            if !insidePEMBlock && !Self.couldStartSplitSecret(trailingPart) {
+                return completeOutput + processText(trailingPart)
+            }
+            if trailingPart.count > Self.maxPendingLineChars {
+                return completeOutput + processText(trailingPart)
+            }
+            pendingLine = trailingPart
+            return completeOutput
+        } else {
+            if !insidePEMBlock && !Self.couldStartSplitSecret(combined) {
+                return processText(combined)
+            }
+            if combined.count > Self.maxPendingLineChars {
+                return processText(combined)
+            }
+            pendingLine = combined
+            return ""
+        }
+    }
+
+    private static func couldStartSplitSecret(_ fragment: String) -> Bool {
+        let lower = fragment.lowercased()
+        if lower.contains("-----") || lower.contains("://") || lower.contains("=") || lower.contains(":") {
+            return true
+        }
+        let keywords = ["begin", "end", "auth", "bearer", "pass", "token", "secret", "key", "pwd"]
+        for kw in keywords where lower.contains(kw) {
+            return true
+        }
+        // Hold short trailing '-' runs in case a PEM boundary "-----BEGIN" is split after '-'
+        if lower.hasSuffix("-") {
+            return true
+        }
+        return false
+    }
+
+    /// Flushes and redacts any trailing incomplete line buffered in `pendingLine`.
+    public mutating func flush() -> String {
+        guard !pendingLine.isEmpty else { return "" }
+        let trailing = pendingLine
+        pendingLine = ""
+        return processText(trailing)
+    }
+
+    private mutating func processText(_ text: String) -> String {
+        guard !text.isEmpty else { return "" }
         var output = ""
-        var remaining = chunk
+        var remaining = text
 
         while !remaining.isEmpty {
             if insidePEMBlock {
@@ -187,12 +248,19 @@ public final class SessionLogger: @unchecked Sendable {
         pattern: "[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F\\x7F]",
         options: []
     )
+    private static let timestampFormatterLock = NSLock()
     private static let fileTimestampFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMMdd_HHmmss"
         return formatter
     }()
+
+    private static func formatFileTimestamp(_ date: Date = Date()) -> String {
+        timestampFormatterLock.lock()
+        defer { timestampFormatterLock.unlock() }
+        return fileTimestampFormatter.string(from: date)
+    }
     
     public init(
         session: Session,
@@ -267,7 +335,7 @@ public final class SessionLogger: @unchecked Sendable {
                 return
             }
             
-            let dateStr = Self.fileTimestampFormatter.string(from: Date())
+            let dateStr = Self.formatFileTimestamp()
             func sanitizeFilenameComponent(_ raw: String, fallback: String) -> String {
                 let cleaned = raw
                     .replacingOccurrences(of: "/", with: "-")
@@ -358,13 +426,13 @@ public final class SessionLogger: @unchecked Sendable {
             if let handle = fileHandle {
                 if config.format == .plainText {
                     let trailingRaw = Self.stripANSI(from: utf8Decoder.finish())
-                    let trailing = config.redactSecrets ? redactor.redactChunk(trailingRaw) : trailingRaw
+                    let trailing = config.redactSecrets ? (redactor.redactChunk(trailingRaw) + redactor.flush()) : trailingRaw
                     if !trailing.isEmpty, let trailingData = trailing.data(using: .utf8) {
                         _ = writeLocked(trailingData, to: handle)
                     }
                 } else if config.redactSecrets {
                     let trailingRaw = utf8Decoder.finish()
-                    let trailing = redactor.redactChunk(trailingRaw)
+                    let trailing = redactor.redactChunk(trailingRaw) + redactor.flush()
                     if !trailing.isEmpty, let trailingData = trailing.data(using: .utf8) {
                         _ = writeLocked(trailingData, to: handle)
                     }

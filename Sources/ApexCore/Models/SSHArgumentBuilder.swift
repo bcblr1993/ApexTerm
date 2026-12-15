@@ -35,7 +35,7 @@ public enum SSHArgumentBuilder: Sendable {
         let chainIds = session.effectiveJumpServerChain
         guard !chainIds.isEmpty else { return ([], false) }
 
-        let sessionById = Dictionary(uniqueKeysWithValues: availableSessions.map { ($0.id, $0) })
+        let sessionById = Dictionary(availableSessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var seen: Set<UUID> = [session.id]
         var resolved: [Session] = []
 
@@ -85,7 +85,7 @@ public enum SSHArgumentBuilder: Sendable {
         allSessions: [Session]
     ) -> Bool {
         guard !jumpChain.isEmpty else { return false }
-        let sessionById = Dictionary(uniqueKeysWithValues: allSessions.map { ($0.id, $0) })
+        let sessionById = Dictionary(allSessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var seenDirect: Set<UUID> = [sessionId]
         var safeNodes: Set<UUID> = []
 

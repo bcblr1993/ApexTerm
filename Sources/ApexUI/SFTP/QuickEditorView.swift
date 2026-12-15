@@ -392,6 +392,7 @@ public struct QuickEditorView: View {
                 if isReloading {
                     ProgressView()
                         .controlSize(.small)
+                        .fixedSize()
                         .scaleEffect(0.65)
                         .frame(width: 24, height: 24)
                 } else {

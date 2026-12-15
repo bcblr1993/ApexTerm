@@ -98,20 +98,32 @@ struct SGRStyle: Equatable {
             case 30...37, 90...97:
                 let slot = code < 90 ? code - 30 : code - 90 + 8
                 index = slot; foreground = Self.standard[slot]
-            case 38, 48:
-                if offset + 4 < codes.count, codes[offset + 1] == 2 {
-                    let rgb = codes[(offset + 2)...(offset + 4)].map { max(0, min(255, $0)) }
-                    let color = String(format: "#%02X%02X%02X", rgb[0], rgb[1], rgb[2])
-                    if code == 38 { foreground = color; index = nil }
-                    else { background = color; backgroundIndex = nil }
-                    offset += 4
-                } else if offset + 2 < codes.count, codes[offset + 1] == 5 {
-                    let slot = codes[offset + 2]
-                    let color = VTParser.colorFrom256Palette(slot)
-                    let paletteIndex = (0..<16).contains(slot) ? slot : nil
-                    if code == 38 { foreground = color; index = paletteIndex }
-                    else { background = color; backgroundIndex = paletteIndex }
-                    offset += 2
+            case 38, 48, 58:
+                if offset + 1 < codes.count, codes[offset + 1] == 2 {
+                    if offset + 4 < codes.count {
+                        if code != 58 {
+                            let rgb = codes[(offset + 2)...(offset + 4)].map { max(0, min(255, $0)) }
+                            let color = String(format: "#%02X%02X%02X", rgb[0], rgb[1], rgb[2])
+                            if code == 38 { foreground = color; index = nil }
+                            else { background = color; backgroundIndex = nil }
+                        }
+                        offset += 4
+                    } else {
+                        offset = codes.count
+                    }
+                } else if offset + 1 < codes.count, codes[offset + 1] == 5 {
+                    if offset + 2 < codes.count {
+                        if code != 58 {
+                            let slot = codes[offset + 2]
+                            let color = VTParser.colorFrom256Palette(slot)
+                            let paletteIndex = (0..<16).contains(slot) ? slot : nil
+                            if code == 38 { foreground = color; index = paletteIndex }
+                            else { background = color; backgroundIndex = paletteIndex }
+                        }
+                        offset += 2
+                    } else {
+                        offset = codes.count
+                    }
                 }
             default: break
             }

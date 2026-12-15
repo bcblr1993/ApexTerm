@@ -89,11 +89,23 @@ public enum SFTPRemoteOperations: Sendable {
     public static func removeDirectoryCommand(remotePath: String) -> String? {
         let trimmed = remotePath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
-              trimmed != "/",
-              trimmed != "~",
-              trimmed != ".",
-              trimmed != "..",
               !containsPathTraversal(trimmed) else {
+            return nil
+        }
+        // Collapse repeated slashes and strip trailing slashes / "/." segments to block "~/", "//", "/.", "./", "~//" etc.
+        var normalized = trimmed
+        while normalized.contains("//") {
+            normalized = normalized.replacingOccurrences(of: "//", with: "/")
+        }
+        while normalized.count > 1 && normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        while normalized.hasSuffix("/.") {
+            normalized = String(normalized.dropLast(2))
+            if normalized.isEmpty { normalized = "/" }
+        }
+        let forbidden: Set<String> = ["", "/", "~", ".", "..", "$HOME", "${HOME}"]
+        guard !forbidden.contains(normalized) else {
             return nil
         }
         return "rm -rf -- \(shellQuotedRemotePath(trimmed))"

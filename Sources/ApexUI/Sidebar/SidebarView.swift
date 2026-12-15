@@ -53,6 +53,16 @@ private struct GroupShareImportRequest: Identifiable {
     let fileURL: URL?
 }
 
+private struct NewSessionInFolderRequest: Identifiable {
+    let id = UUID()
+    let folder: String
+}
+
+private struct FolderStyleEditorRequest: Identifiable {
+    let id = UUID()
+    let folder: String
+}
+
 /// Native macOS Sidebar with session tree, folders, tags, quick snippets, and full Chinese localization
 public struct SidebarView: View {
     @ObservedObject private var themeSettings = AppSettings.shared
@@ -78,7 +88,18 @@ public struct SidebarView: View {
     @State private var editingSession: Session?
     @State private var cloningSession: Session?
     @State private var sessionToDelete: Session?
-    @State private var collapsedFolders: Set<String> = []
+    @AppStorage("sidebar.collapsedFoldersJSON") private var collapsedFoldersJSON: String = "[]"
+    @State private var showingFolderManager = false
+    @State private var newSessionInFolderRequest: NewSessionInFolderRequest?
+    @State private var folderStyleRequest: FolderStyleEditorRequest?
+    @State private var showingCreateFolderAlert = false
+    @State private var newFolderNameInput = ""
+    @State private var moveNewFolderTargetSession: Session?
+    @State private var folderToRename: String?
+    @State private var renameFolderInput = ""
+    @State private var pendingRenameMerge: (oldName: String, targetName: String)?
+    @State private var folderToDelete: String?
+    @State private var dropTargetedFolder: String?
     @State private var toastMessage: String?
     @State private var toastToken = UUID()
     @State private var isToastSuccess = true
@@ -87,6 +108,16 @@ public struct SidebarView: View {
     public static let sidebarLocalRowID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
     public static let focusQuickConnectNotification = Notification.Name("ApexTermFocusQuickConnect")
     public static let connectedSessionsChangedNotification = Notification.Name("ApexTermConnectedSessionsChanged")
+    public static let openFolderManagerNotification = Notification.Name("ApexTermOpenFolderManager")
+    public static let createNewFolderNotification = Notification.Name("ApexTermCreateNewFolder")
+    nonisolated public static let dragSessionPrefix = "apexterm-session:"
+
+    nonisolated public static func parseDraggedSessionID(from payload: String) -> UUID? {
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix(dragSessionPrefix) else { return nil }
+        let rawUUID = String(trimmed.dropFirst(dragSessionPrefix.count))
+        return UUID(uuidString: rawUUID)
+    }
     
     public init(
         store: SessionStore,
@@ -168,6 +199,22 @@ public struct SidebarView: View {
                         Label("导出连接分组 (.aetherpack)...", systemImage: "square.and.arrow.up")
                     }
                     .disabled(!store.sessions.contains(where: { !$0.isLocal }))
+
+                    Divider()
+
+                    Button {
+                        moveNewFolderTargetSession = nil
+                        newFolderNameInput = ""
+                        showingCreateFolderAlert = true
+                    } label: {
+                        Label(L10n.newFolderAction, systemImage: "folder.badge.plus")
+                    }
+
+                    Button {
+                        showingFolderManager = true
+                    } label: {
+                        Label(L10n.manageFoldersAction, systemImage: "folder.badge.gearshape")
+                    }
                 } label: {
                     ApexMenuTrigger(
                         icon: "square.and.arrow.down",
@@ -207,7 +254,7 @@ public struct SidebarView: View {
                 .padding(.horizontal, ApexStyle.s4)
                 .padding(.bottom, ApexStyle.s1)
             
-            if store.sessions.isEmpty && searchFilter.isEmpty && smartFilter == .all {
+            if store.sessions.isEmpty && store.folderRecords.isEmpty && store.folders.isEmpty && searchFilter.isEmpty && smartFilter == .all {
                 VStack(spacing: 16) {
                     Spacer()
                     Image(systemName: "server.rack")
@@ -262,14 +309,16 @@ public struct SidebarView: View {
                         }
                     }
                     
-                    Section(header: Label(L10n.sessionsHeader, systemImage: "server.rack").font(.caption).fontWeight(.semibold)) {
+                    Section(header: sessionsSectionHeader) {
                         ForEach(groupedFolders, id: \.self) { folder in
                             DisclosureGroup(
                                 isExpanded: Binding(
-                                    get: { !collapsedFolders.contains(folder) || !searchFilter.isEmpty || smartFilter != .all },
+                                    get: { !collapsedFoldersSet.contains(folder) || !searchFilter.isEmpty || smartFilter != .all },
                                     set: { expanded in
-                                        if expanded { collapsedFolders.remove(folder) }
-                                        else { collapsedFolders.insert(folder) }
+                                        updateCollapsedFolders { set in
+                                            if expanded { set.remove(folder) }
+                                            else { set.insert(folder) }
+                                        }
                                     }
                                 ),
                                 content: {
@@ -289,6 +338,9 @@ public struct SidebarView: View {
                                                 onConnect(session)
                                             }
                                         )
+                                        .onDrag {
+                                            NSItemProvider(object: (Self.dragSessionPrefix + session.id.uuidString) as NSString)
+                                        }
                                         .contextMenu {
                                             Button(L10n.connectAction) {
                                                 onConnect(session)
@@ -299,6 +351,7 @@ public struct SidebarView: View {
                                             Button(L10n.editSessionAction) {
                                                 editingSession = session
                                             }
+                                            moveToFolderContextMenu(for: session)
                                             Divider()
                                             Button(L10n.copySessionInfoAction) {
                                                 copySessionInfo(session)
@@ -317,9 +370,12 @@ public struct SidebarView: View {
                                     }
                                 },
                                 label: {
+                                    let folderMeta = store.folderMetadata(for: folder)
+                                    let iconTint = folderMeta?.colorHex.flatMap(Color.init(hex:)) ?? ApexStyle.secondary
+                                    let isDropHover = dropTargetedFolder == folder
                                     HStack {
-                                        Image(systemName: folderIcon(for: folder))
-                                            .foregroundColor(ApexStyle.secondary)
+                                        Image(systemName: folderMeta?.icon ?? folderIcon(for: folder))
+                                            .foregroundColor(iconTint)
                                         Text(folder)
                                             .font(.system(size: 12, weight: .medium))
                                             .foregroundColor(ApexStyle.primary)
@@ -335,8 +391,66 @@ public struct SidebarView: View {
                                             .background(ApexStyle.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: ApexStyle.badgeRadius))
                                             .fixedSize(horizontal: true, vertical: false)
                                     }
+                                    .padding(.vertical, 2)
+                                    .padding(.horizontal, 4)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: ApexStyle.badgeRadius)
+                                            .fill(isDropHover ? ApexStyle.accent.opacity(0.14) : Color.clear)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: ApexStyle.badgeRadius)
+                                            .stroke(isDropHover ? ApexStyle.accent.opacity(0.6) : Color.clear, lineWidth: 1)
+                                    )
                                     .contentShape(Rectangle())
+                                    .onDrop(
+                                        of: [.plainText],
+                                        isTargeted: Binding(
+                                            get: { dropTargetedFolder == folder },
+                                            set: { targeted in
+                                                if targeted {
+                                                    dropTargetedFolder = folder
+                                                } else if dropTargetedFolder == folder {
+                                                    dropTargetedFolder = nil
+                                                }
+                                            }
+                                        )
+                                    ) { providers in
+                                        handleSessionDrop(providers: providers, toFolder: folder)
+                                    }
                                     .contextMenu {
+                                        Button(L10n.newSessionInFolderAction) {
+                                            newSessionInFolderRequest = NewSessionInFolderRequest(folder: folder)
+                                        }
+
+                                        Divider()
+
+                                        if !SessionFolder.isProtectedDefaultFolder(folder) {
+                                            Button(L10n.renameFolderAction) {
+                                                folderToRename = folder
+                                                renameFolderInput = folder
+                                            }
+
+                                            let mergeTargets = allAvailableFoldersForMove.filter {
+                                                $0.caseInsensitiveCompare(folder) != .orderedSame
+                                            }
+                                            if !mergeTargets.isEmpty {
+                                                Menu(L10n.mergeFolderAction) {
+                                                    ForEach(mergeTargets, id: \.self) { target in
+                                                        Button("合并到「\(target)」") {
+                                                            let result = store.mergeFolder(from: folder, into: target)
+                                                            handleFolderMutationToast(result)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Button(L10n.customizeFolderStyleAction) {
+                                            folderStyleRequest = FolderStyleEditorRequest(folder: folder)
+                                        }
+
+                                        Divider()
+
                                         Button("向该分组批量执行 / 分发...") {
                                             let targetIDs = sessionsInFolder(folder)
                                                 .filter { !$0.isLocal }
@@ -350,12 +464,25 @@ public struct SidebarView: View {
                                         Button("导出该分组...") {
                                             exportRequest = GroupShareExportRequest(folder: folder, sessionIDs: nil)
                                         }
-                                        .disabled(sessionsInFolder(folder).isEmpty)
+                                        .disabled(allSessions(in: folder).isEmpty)
 
                                         Button("导出为 OpenSSH Config...") {
                                             exportFolderOpenSSHConfig(folder)
                                         }
-                                        .disabled(sessionsInFolder(folder).isEmpty)
+                                        .disabled(allSessions(in: folder).isEmpty)
+
+                                        if !SessionFolder.isProtectedDefaultFolder(folder) {
+                                            Divider()
+                                            Button(L10n.deleteFolderAction, role: .destructive) {
+                                                let count = allSessions(in: folder).count
+                                                if count == 0 {
+                                                    let result = store.deleteFolder(named: folder, mode: .moveSessionsToDefault)
+                                                    handleFolderMutationToast(result)
+                                                } else {
+                                                    folderToDelete = folder
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             )
@@ -398,11 +525,30 @@ public struct SidebarView: View {
                 store: store,
                 initialFileURL: request.fileURL
             ) { result in
-                collapsedFolders.subtract(result.importedFolderNames)
+                updateCollapsedFolders { $0.subtract(result.importedFolderNames) }
                 showToast(result.summaryText, isSuccess: true)
             }
             .id(request.id)
             .apexTheme()
+        }
+        .sheet(isPresented: $showingFolderManager) {
+            FolderManagerSheet(store: store) { message in
+                showToast(message, isSuccess: true)
+            }
+            .apexTheme()
+        }
+        .sheet(item: $newSessionInFolderRequest) { req in
+            SessionEditModal(session: nil, initialFolder: req.folder) { newSession in
+                store.addSession(newSession)
+                updateCollapsedFolders { $0.remove(Self.normalizedFolder(of: newSession)) }
+            }
+            .id(req.id)
+            .apexTheme()
+        }
+        .sheet(item: $folderStyleRequest) { req in
+            SidebarFolderStyleSheet(store: store, folderName: req.folder)
+                .id(req.id)
+                .apexTheme()
         }
         .sheet(item: $editingSession) { session in
             SessionEditModal(session: session) { updated in
@@ -486,6 +632,14 @@ public struct SidebarView: View {
                 editingSession = nil
                 cloningSession = nil
                 sessionToDelete = nil
+                showingFolderManager = false
+                newSessionInFolderRequest = nil
+                folderStyleRequest = nil
+                showingCreateFolderAlert = false
+                moveNewFolderTargetSession = nil
+                folderToRename = nil
+                pendingRenameMerge = nil
+                folderToDelete = nil
             } else if let pendingURL = shareCoordinator.consumePendingImportURL() {
                 shareImportRequest = GroupShareImportRequest(fileURL: pendingURL)
             }
@@ -499,6 +653,11 @@ public struct SidebarView: View {
             guard !lockManager.isLocked else { return }
             exportRequest = GroupShareExportRequest(folder: nil, sessionIDs: nil)
         }
+        .onChange(of: store.sessions) { _, updated in
+            if let sel = selectedSession, !sel.isLocal, !updated.contains(where: { $0.id == sel.id }) {
+                selectedSession = nil
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: Self.focusQuickConnectNotification)) { _ in
             guard !lockManager.isLocked else { return }
             isQuickConnectFocused = true
@@ -506,6 +665,117 @@ public struct SidebarView: View {
         .onReceive(NotificationCenter.default.publisher(for: Self.connectedSessionsChangedNotification)) { notif in
             if let ids = notif.userInfo?["sessionIDs"] as? Set<UUID> {
                 liveConnectedSessionIDs = ids
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Self.openFolderManagerNotification)) { _ in
+            guard !lockManager.isLocked else { return }
+            showingFolderManager = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Self.createNewFolderNotification)) { _ in
+            guard !lockManager.isLocked else { return }
+            moveNewFolderTargetSession = nil
+            newFolderNameInput = ""
+            showingCreateFolderAlert = true
+        }
+        .alert(
+            moveNewFolderTargetSession == nil ? "新建分组" : "新建分组并移入",
+            isPresented: $showingCreateFolderAlert
+        ) {
+            TextField("分组名称", text: $newFolderNameInput)
+            Button("确定") {
+                submitCreateFolderAlert()
+            }
+            Button("取消", role: .cancel) {
+                moveNewFolderTargetSession = nil
+            }
+        } message: {
+            if let moving = moveNewFolderTargetSession {
+                Text("输入新分组名称，创建后将「\(moving.name)」移入该分组。")
+            } else {
+                Text("创建一个单层会话分组，用于整理和快速筛选主机。")
+            }
+        }
+        .alert(
+            "重命名分组",
+            isPresented: Binding(
+                get: { folderToRename != nil },
+                set: { if !$0 { folderToRename = nil } }
+            )
+        ) {
+            TextField("新的分组名称", text: $renameFolderInput)
+            Button("确定") {
+                submitSidebarFolderRename()
+            }
+            Button("取消", role: .cancel) {
+                folderToRename = nil
+            }
+        } message: {
+            if let old = folderToRename {
+                Text("将重命名分组「\(old)」并同步更新其包含的 \(allSessions(in: old).count) 台主机。")
+            }
+        }
+        .confirmationDialog(
+            "目标分组已存在，是否合并？",
+            isPresented: Binding(
+                get: { pendingRenameMerge != nil },
+                set: { if !$0 { pendingRenameMerge = nil } }
+            )
+        ) {
+            if let merge = pendingRenameMerge {
+                Button("合并「\(merge.oldName)」到「\(merge.targetName)」") {
+                    let result = store.renameFolder(from: merge.oldName, to: merge.targetName, allowMerge: true)
+                    if case .renamed(let from, let to, _, _) = result {
+                        updateCollapsedFolders { set in
+                            if set.remove(from) != nil { set.insert(to) }
+                        }
+                    }
+                    pendingRenameMerge = nil
+                    handleFolderMutationToast(result)
+                }
+            }
+            Button("取消", role: .cancel) {
+                pendingRenameMerge = nil
+            }
+        } message: {
+            if let merge = pendingRenameMerge {
+                Text("分组「\(merge.targetName)」已存在。合并后会将「\(merge.oldName)」内的全部主机移入「\(merge.targetName)」并移除原分组。")
+            }
+        }
+        .confirmationDialog(
+            "删除分组「\(folderToDelete ?? "")」？",
+            isPresented: Binding(
+                get: { folderToDelete != nil },
+                set: { if !$0 { folderToDelete = nil } }
+            )
+        ) {
+            if let target = folderToDelete {
+                let count = allSessions(in: target).count
+                Button("仅删除分组（将 \(count) 台主机移至「\(L10n.generalFolder)」）") {
+                    let result = store.deleteFolder(named: target, mode: .moveSessionsToDefault)
+                    updateCollapsedFolders { $0.remove(target) }
+                    folderToDelete = nil
+                    handleFolderMutationToast(result)
+                }
+                Button("同时删除组内 \(count) 台主机", role: .destructive) {
+                    let deletedIDs = Set(allSessions(in: target).map(\.id))
+                    let result = store.deleteFolder(named: target, mode: .deleteSessions)
+                    if let sel = selectedSession, deletedIDs.contains(sel.id) {
+                        selectedSession = nil
+                    }
+                    updateCollapsedFolders { $0.remove(target) }
+                    folderToDelete = nil
+                    handleFolderMutationToast(result)
+                }
+            }
+            Button("取消", role: .cancel) {
+                folderToDelete = nil
+            }
+        } message: {
+            if let target = folderToDelete {
+                let members = allSessions(in: target)
+                let prodCount = members.filter { $0.environmentTier == .prod }.count
+                let suffix = prodCount > 0 ? "（包含 \(prodCount) 台 [PROD] 生产主机）" : ""
+                Text("分组「\(target)」当前包含 \(members.count) 台主机\(suffix)。可以选择保留主机到「\(L10n.generalFolder)」，或连同主机及其关联 SSH 隧道一并删除。")
             }
         }
     }
@@ -536,7 +806,7 @@ public struct SidebarView: View {
     }
 
     private func exportFolderOpenSSHConfig(_ folder: String) {
-        let groupSessions = sessionsInFolder(folder)
+        let groupSessions = allSessions(in: folder)
         guard !groupSessions.isEmpty else { return }
 
         let savePanel = NSSavePanel()
@@ -609,9 +879,204 @@ public struct SidebarView: View {
         )
     }
     
-    private var groupedFolders: [String] {
-        Self.folderNames(
+    private var collapsedFoldersSet: Set<String> {
+        guard let data = collapsedFoldersJSON.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        return Set(decoded)
+    }
+
+    private func updateCollapsedFolders(_ mutate: (inout Set<String>) -> Void) {
+        var next = collapsedFoldersSet
+        mutate(&next)
+        if let data = try? JSONEncoder().encode(Array(next).sorted()),
+           let encoded = String(data: data, encoding: .utf8) {
+            collapsedFoldersJSON = encoded
+        }
+    }
+
+    private var allAvailableFoldersForMove: [String] {
+        var names = Self.orderedFolderNames(
             sessions: store.sessions,
+            folderRecords: store.folderRecords,
+            extraFolders: store.folders
+        )
+        if !names.contains(where: { SessionFolder.isProtectedDefaultFolder($0) }) {
+            names.append(L10n.generalFolder)
+        }
+        return names
+    }
+
+    @ViewBuilder
+    private var sessionsSectionHeader: some View {
+        HStack(spacing: 4) {
+            Label(L10n.sessionsHeader, systemImage: "server.rack")
+                .font(.caption)
+                .fontWeight(.semibold)
+            Spacer(minLength: 4)
+            if !groupedFolders.isEmpty {
+                let allCollapsed = groupedFolders.allSatisfy { collapsedFoldersSet.contains($0) }
+                ApexIconButton(
+                    icon: allCollapsed ? "chevron.down.square" : "chevron.up.square",
+                    label: allCollapsed ? L10n.expandAllFoldersAction : L10n.collapseAllFoldersAction,
+                    size: 18,
+                    iconSize: 10
+                ) {
+                    updateCollapsedFolders { set in
+                        if allCollapsed {
+                            set.subtract(groupedFolders)
+                        } else {
+                            set.formUnion(groupedFolders)
+                        }
+                    }
+                }
+            }
+            ApexIconButton(
+                icon: "folder.badge.gearshape",
+                label: L10n.manageFoldersAction,
+                size: 18,
+                iconSize: 10
+            ) {
+                showingFolderManager = true
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func moveToFolderContextMenu(for session: Session) -> some View {
+        Menu(L10n.moveToFolderAction) {
+            let currentFolder = Self.normalizedFolder(of: session)
+            ForEach(allAvailableFoldersForMove, id: \.self) { targetFolder in
+                Button {
+                    if store.moveSession(id: session.id, toFolder: targetFolder) {
+                        updateCollapsedFolders { $0.remove(targetFolder) }
+                        showToast("已将「\(session.name)」移至「\(targetFolder)」", isSuccess: true)
+                    }
+                } label: {
+                    HStack {
+                        Text(targetFolder)
+                        if currentFolder.caseInsensitiveCompare(targetFolder) == .orderedSame {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+                .disabled(currentFolder.caseInsensitiveCompare(targetFolder) == .orderedSame)
+            }
+            Divider()
+            Button("新建分组并移入...") {
+                moveNewFolderTargetSession = session
+                newFolderNameInput = ""
+                showingCreateFolderAlert = true
+            }
+        }
+    }
+
+    private func handleSessionDrop(providers: [NSItemProvider], toFolder folder: String) -> Bool {
+        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) }) else {
+            return false
+        }
+        provider.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { item, _ in
+            let payload: String?
+            if let str = item as? String {
+                payload = str
+            } else if let data = item as? Data {
+                payload = String(data: data, encoding: .utf8)
+            } else {
+                payload = nil
+            }
+            guard let payload, let sessionID = Self.parseDraggedSessionID(from: payload) else {
+                return
+            }
+            Task { @MainActor in
+                if let moving = store.sessions.first(where: { $0.id == sessionID }),
+                   Self.normalizedFolder(of: moving).caseInsensitiveCompare(folder) != .orderedSame,
+                   store.moveSession(id: sessionID, toFolder: folder) {
+                    updateCollapsedFolders { $0.remove(folder) }
+                    showToast("已将「\(moving.name)」移至「\(folder)」", isSuccess: true)
+                }
+            }
+        }
+        return true
+    }
+
+    private func submitCreateFolderAlert() {
+        let trimmed = SessionFolder.normalizedName(newFolderNameInput)
+        let pendingMove = moveNewFolderTargetSession
+        moveNewFolderTargetSession = nil
+        guard !trimmed.isEmpty else {
+            showToast("请输入有效的分组名称", isSuccess: false)
+            return
+        }
+        let result = store.createFolder(name: trimmed)
+        if let moving = pendingMove {
+            let targetName: String
+            switch result {
+            case .created(let record): targetName = record.name
+            case .alreadyExists(let existing): targetName = existing
+            default: targetName = trimmed
+            }
+            if store.moveSession(id: moving.id, toFolder: targetName) {
+                updateCollapsedFolders { $0.remove(targetName) }
+                showToast("已将「\(moving.name)」移至「\(targetName)」", isSuccess: true)
+            }
+            return
+        }
+        handleFolderMutationToast(result)
+    }
+
+    private func submitSidebarFolderRename() {
+        guard let old = folderToRename else { return }
+        let cleanNew = SessionFolder.normalizedName(renameFolderInput)
+        folderToRename = nil
+        guard !cleanNew.isEmpty else {
+            showToast("分组名称不能为空", isSuccess: false)
+            return
+        }
+        if let target = store.renameFolderWouldMerge(from: old, to: cleanNew) {
+            pendingRenameMerge = (old, target)
+            return
+        }
+        let result = store.renameFolder(from: old, to: cleanNew, allowMerge: false)
+        if case .renamed(let from, let to, _, _) = result {
+            updateCollapsedFolders { set in
+                if set.remove(from) != nil { set.insert(to) }
+            }
+        }
+        handleFolderMutationToast(result)
+    }
+
+    private func handleFolderMutationToast(_ result: FolderMutationResult) {
+        switch result {
+        case .created(let record):
+            showToast("已创建分组「\(record.name)」", isSuccess: true)
+        case .alreadyExists(let existing):
+            showToast("分组「\(existing)」已存在", isSuccess: false)
+        case .invalidName:
+            showToast("分组名称无效", isSuccess: false)
+        case .renamed(_, let to, let count, let merged):
+            showToast(merged ? "已合并至「\(to)」（\(count) 台主机）" : "已重命名为「\(to)」（\(count) 台主机）", isSuccess: true)
+        case .merged(let from, let into, let count):
+            showToast("已将「\(from)」合并至「\(into)」（\(count) 台主机）", isSuccess: true)
+        case .deleted(let name, let count, let mode):
+            if count == 0 {
+                showToast("已删除空分组「\(name)」", isSuccess: true)
+            } else if mode == .moveSessionsToDefault {
+                showToast("已删除分组「\(name)」，\(count) 台主机已移至「\(L10n.generalFolder)」", isSuccess: true)
+            } else {
+                showToast("已删除分组「\(name)」及其内 \(count) 台主机", isSuccess: true)
+            }
+        case .protectedFolder:
+            showToast("默认分组「\(L10n.generalFolder)」不可重命名或删除", isSuccess: false)
+        case .notFound:
+            showToast("未找到指定分组", isSuccess: false)
+        }
+    }
+
+    private var groupedFolders: [String] {
+        Self.orderedFolderNames(
+            sessions: store.sessions,
+            folderRecords: store.folderRecords,
             extraFolders: store.folders,
             searchFilter: searchFilter,
             smartFilter: smartFilter,
@@ -627,6 +1092,13 @@ public struct SidebarView: View {
             smartFilter: smartFilter,
             connectedSessionIDs: liveConnectedSessionIDs
         )
+    }
+
+    /// Returns all sessions belonging to `folder` regardless of active search/smart filters.
+    private func allSessions(in folder: String) -> [Session] {
+        store.sessions.filter {
+            Self.normalizedFolder(of: $0).caseInsensitiveCompare(folder) == .orderedSame
+        }
     }
 
     // MARK: - Quick Connect & Smart Filters
@@ -867,8 +1339,8 @@ public struct SidebarView: View {
 
     /// Blank or padded folder names group under the same trimmed key the tree renders.
     public static func normalizedFolder(of session: Session) -> String {
-        let trimmed = (session.folder ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? L10n.generalFolder : trimmed
+        let clean = SessionFolder.normalizedName(session.folder ?? "")
+        return clean.isEmpty ? L10n.generalFolder : clean
     }
 
     public static func matchesSearch(_ session: Session, filter: String) -> Bool {
@@ -944,14 +1416,87 @@ public struct SidebarView: View {
             matchesSearch($0, filter: searchFilter) &&
                 matchesSmartFilter($0, filter: smartFilter, connectedSessionIDs: connectedSessionIDs)
         }
-        var set = Set(matching.map(normalizedFolder(of:)))
-        if searchFilter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && smartFilter == .all {
-            for f in extraFolders {
-                let trimmed = f.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { set.insert(trimmed) }
+        var canonicalByLower: [String: String] = [:]
+        for session in matching {
+            let name = normalizedFolder(of: session)
+            let key = name.lowercased()
+            if canonicalByLower[key] == nil {
+                canonicalByLower[key] = name
             }
         }
-        return Array(set).sorted()
+        if searchFilter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && smartFilter == .all {
+            for f in extraFolders {
+                let clean = SessionFolder.normalizedName(f)
+                if !clean.isEmpty {
+                    let key = clean.lowercased()
+                    if canonicalByLower[key] == nil {
+                        canonicalByLower[key] = clean
+                    }
+                }
+            }
+        }
+        return Array(canonicalByLower.values).sorted()
+    }
+
+    /// Returns folders sorted by explicit `SessionFolder.sortOrder` first, then alphabetically for implicit groups.
+    public static func orderedFolderNames(
+        sessions: [Session],
+        folderRecords: [SessionFolder],
+        extraFolders: [String] = [],
+        searchFilter: String = "",
+        smartFilter: SidebarSmartFilter = .all,
+        connectedSessionIDs: Set<UUID> = []
+    ) -> [String] {
+        let base = folderNames(
+            sessions: sessions,
+            extraFolders: extraFolders,
+            searchFilter: searchFilter,
+            smartFilter: smartFilter,
+            connectedSessionIDs: connectedSessionIDs
+        )
+        var orderMap: [String: Int] = [:]
+        var canonicalMap: [String: String] = [:]
+        for record in folderRecords {
+            let clean = SessionFolder.normalizedName(record.name)
+            guard !clean.isEmpty else { continue }
+            let key = clean.lowercased()
+            orderMap[key] = record.sortOrder
+            canonicalMap[key] = clean
+        }
+
+        let isUnfiltered = searchFilter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && smartFilter == .all
+        var combined: [String] = []
+        var seenLower: Set<String> = []
+        for item in base {
+            let key = item.lowercased()
+            if seenLower.insert(key).inserted {
+                combined.append(canonicalMap[key] ?? item)
+            }
+        }
+        if isUnfiltered {
+            for record in folderRecords {
+                let clean = SessionFolder.normalizedName(record.name)
+                let key = clean.lowercased()
+                if !clean.isEmpty && seenLower.insert(key).inserted {
+                    combined.append(clean)
+                }
+            }
+        }
+
+        return combined.sorted { lhs, rhs in
+            let lOrder = orderMap[lhs.lowercased()]
+            let rOrder = orderMap[rhs.lowercased()]
+            switch (lOrder, rOrder) {
+            case (.some(let l), .some(let r)) where l != r:
+                return l < r
+            case (.some, .none):
+                return true
+            case (.none, .some):
+                return false
+            default:
+                return lhs.localizedCaseInsensitiveCompare(rhs) == .orderedAscending
+            }
+        }
     }
 
     public static func sessions(in folder: String, from sessions: [Session], searchFilter: String) -> [Session] {
@@ -966,7 +1511,7 @@ public struct SidebarView: View {
         connectedSessionIDs: Set<UUID> = []
     ) -> [Session] {
         let filtered = sessions.filter {
-            normalizedFolder(of: $0) == folder &&
+            normalizedFolder(of: $0).caseInsensitiveCompare(folder) == .orderedSame &&
                 matchesSearch($0, filter: searchFilter) &&
                 matchesSmartFilter($0, filter: smartFilter, connectedSessionIDs: connectedSessionIDs)
         }
@@ -996,12 +1541,111 @@ public struct SidebarView: View {
     }
 
     private func folderIcon(for folder: String) -> String {
-        switch folder {
-        case "生产环境", "Production": return "flame.fill"
-        case "测试环境", "Staging": return "testtube.2"
-        case "数据库", "Database": return "cylinder.split.1x2.fill"
-        default: return "folder.fill"
+        SessionFolder.defaultIcon(for: folder)
+    }
+}
+
+private struct SidebarFolderStyleSheet: View {
+    @ObservedObject var store: SessionStore
+    let folderName: String
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedIcon: String?
+    @State private var selectedColorHex: String?
+
+    init(store: SessionStore, folderName: String) {
+        self.store = store
+        self.folderName = folderName
+        let meta = store.folderMetadata(for: folderName)
+        self._selectedIcon = State(initialValue: meta?.icon)
+        self._selectedColorHex = State(initialValue: meta?.colorHex)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("分组样式：\(folderName)")
+                    .font(.headline)
+                Spacer()
+                ApexIconButton(icon: "xmark", label: "关闭", size: 22, iconSize: 10) {
+                    dismiss()
+                }
+            }
+
+            Text("图标")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(ApexStyle.secondary)
+
+            LazyVGrid(columns: Array(repeating: GridItem(.fixed(32), spacing: 8), count: 6), spacing: 8) {
+                ForEach(SessionFolder.presetIcons, id: \.symbol) { item in
+                    let isSelected = selectedIcon == item.symbol
+                    Button {
+                        selectedIcon = item.symbol
+                    } label: {
+                        Image(systemName: item.symbol)
+                            .font(.system(size: 14))
+                            .foregroundStyle(isSelected ? ApexStyle.accent : ApexStyle.primary)
+                            .frame(width: 32, height: 32)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7)
+                                    .fill(isSelected ? ApexStyle.accent.opacity(0.16) : ApexStyle.subtleSurface)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help(item.label)
+                    .accessibilityLabel("图标 \(item.label)")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+
+            Text("强调色")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(ApexStyle.secondary)
+
+            HStack(spacing: 10) {
+                ForEach(SessionFolder.presetColors, id: \.hex) { swatch in
+                    let isSelected = selectedColorHex?.caseInsensitiveCompare(swatch.hex) == .orderedSame
+                    let color = Color(hex: swatch.hex) ?? ApexStyle.accent
+                    Button {
+                        selectedColorHex = swatch.hex
+                    } label: {
+                        Circle()
+                            .fill(color)
+                            .frame(width: 20, height: 20)
+                            .padding(2)
+                            .overlay(
+                                Circle()
+                                    .stroke(isSelected ? ApexStyle.primary : Color.clear, lineWidth: 1.5)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help(swatch.label)
+                    .accessibilityLabel("强调色 \(swatch.label)")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+
+            HStack {
+                Button("恢复默认") {
+                    store.updateFolderStyle(name: folderName, icon: nil, colorHex: nil)
+                    dismiss()
+                }
+                .buttonStyle(.link)
+                Spacer()
+                ApexActionButton("取消", tint: ApexStyle.secondary, size: .regular) {
+                    dismiss()
+                }
+                ApexActionButton("保存", icon: "checkmark", tint: ApexStyle.accent, size: .regular, isProminent: true) {
+                    store.updateFolderStyle(name: folderName, icon: selectedIcon, colorHex: selectedColorHex)
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+            }
         }
+        .padding(16)
+        .frame(width: 280)
+        .background(ApexStyle.surface)
+        .onExitCommand { dismiss() }
     }
 }
 

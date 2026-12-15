@@ -895,12 +895,16 @@ final class SessionBundleExportImportTests: XCTestCase {
         XCTAssertEqual(result.importedCredentials, 2)
 
         let importedPEM = try XCTUnwrap(destStore.sessions.first(where: { $0.name == "RawPEM" }))
-        XCTAssertEqual(importedPEM.privateKeyPath, fakePEM)
+        let importedPEMRef = try XCTUnwrap(importedPEM.privateKeyPath)
+        XCTAssertTrue(KeychainStore.isVaultPrivateKeyReference(importedPEMRef), "Raw PEM must be stored as a Keychain vault ref instead of plaintext in sessions.json")
+        XCTAssertEqual(destSecrets.get(importedPEMRef), fakePEM)
         XCTAssertTrue(importedPEM.jumpServerChain.isEmpty, "Dangling jump UUID must be sanitized on import")
         XCTAssertNil(importedPEM.jumpServerId)
 
         let importedVault = try XCTUnwrap(destStore.sessions.first(where: { $0.name == "VaultFallback" }))
-        XCTAssertEqual(importedVault.privateKeyPath, fakePEM)
+        let importedVaultRef = try XCTUnwrap(importedVault.privateKeyPath)
+        XCTAssertTrue(KeychainStore.isVaultPrivateKeyReference(importedVaultRef))
+        XCTAssertEqual(destSecrets.get(importedVaultRef), fakePEM)
         XCTAssertEqual(destSecrets.get(importedVault.passphraseRef ?? ""), "vault-$$-pass")
     }
 }

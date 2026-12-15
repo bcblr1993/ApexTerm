@@ -240,6 +240,14 @@ public final class ExternalEditSessionManager: ObservableObject {
             dirSource?.cancel()
             dirSource = nil
         }
+
+        deinit {
+            debounceTask?.cancel()
+            pollTask?.cancel()
+            uploadTask?.cancel()
+            fileSource?.cancel()
+            dirSource?.cancel()
+        }
     }
 
     private static let activeStagingLock = NSLock()
@@ -481,6 +489,14 @@ public final class ExternalEditSessionManager: ObservableObject {
             }
             let initialHash = try await Self.streamingSHA256(at: localURL)
             let baselineMetadata = try? await resolvedProbe?(remotePath)
+
+            // Guard before launching the external editor in case stopSession ran during download.
+            guard activeSessions.contains(where: { $0.id == editID }) else {
+                try? FileManager.default.removeItem(at: stagingDir)
+                Self.unregisterActiveStagingID(editID.uuidString)
+                throw CancellationError()
+            }
+
             let launchedEditorName = try await openHandler(localURL, effectiveBundleID, editorAppURL)
 
             // Guard in case stopSession was called while awaiting download/open.
@@ -662,7 +678,7 @@ public final class ExternalEditSessionManager: ObservableObject {
         sessionID: UUID,
         manager: ExternalEditSessionManager
     ) -> DispatchSourceFileSystemObject? {
-        let fd = Darwin.open(path, O_EVTONLY)
+        let fd = Darwin.open(path, O_EVTONLY | O_CLOEXEC)
         guard fd >= 0 else { return nil }
 
         let source = DispatchSource.makeFileSystemObjectSource(
@@ -690,7 +706,7 @@ public final class ExternalEditSessionManager: ObservableObject {
         sessionID: UUID,
         manager: ExternalEditSessionManager
     ) -> DispatchSourceFileSystemObject? {
-        let dirFD = Darwin.open(path, O_EVTONLY)
+        let dirFD = Darwin.open(path, O_EVTONLY | O_CLOEXEC)
         guard dirFD >= 0 else { return nil }
 
         let source = DispatchSource.makeFileSystemObjectSource(
@@ -781,6 +797,15 @@ public final class ExternalEditSessionManager: ObservableObject {
             return
         }
 
+        // Claim upload slot before the first await so concurrent save events serialize instead of racing.
+        runtime.isUploading = true
+        var handoffToUploadTask = false
+        defer {
+            if !handoffToUploadTask, let r = runtimes[sessionID] {
+                r.isUploading = false
+            }
+        }
+
         guard FileManager.default.fileExists(atPath: runtime.localURL.path),
               let newHash = try? await Self.streamingSHA256(at: runtime.localURL) else {
             if force {
@@ -817,7 +842,7 @@ public final class ExternalEditSessionManager: ObservableObject {
         }
 
         guard let activeRuntime = runtimes[sessionID] else { return }
-        activeRuntime.isUploading = true
+        handoffToUploadTask = true
         activeRuntime.needsReuploadAfterCurrent = false
         activeRuntime.pendingForcedUpload = false
         updateSession(id: sessionID) { $0.status = .uploading }

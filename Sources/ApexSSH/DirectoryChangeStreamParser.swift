@@ -10,20 +10,27 @@ struct DirectoryChangeStreamParser {
         pending += decoder.decode(data)
         var text = ""
         var paths: [String] = []
-        while let escape = pending.firstIndex(of: "\u{1B}") {
-            text += pending[..<escape]
-            pending = String(pending[escape...])
-            guard pending.count > 1 else { return (text, paths) }
-            guard pending.hasPrefix("\u{1B}]") else {
-                text.append(pending.removeFirst())
+        var cursor = pending.startIndex
+        let end = pending.endIndex
+
+        while cursor < end, let escape = pending[cursor...].firstIndex(of: "\u{1B}") {
+            text += pending[cursor..<escape]
+            let afterFirstEsc = pending.index(after: escape)
+            guard afterFirstEsc < end else {
+                pending = String(pending[escape...])
+                return (text, paths)
+            }
+            guard pending[afterFirstEsc] == "]" else {
+                text.append("\u{1B}")
+                cursor = afterFirstEsc
                 continue
             }
-            let bodyStart = pending.index(pending.startIndex, offsetBy: 2)
+            let bodyStart = pending.index(after: afterFirstEsc)
             var scan = bodyStart
             var payloadEnd: String.Index? = nil
             var terminatorEnd: String.Index? = nil
             var abortedAtEsc: String.Index? = nil
-            while scan < pending.endIndex {
+            while scan < end {
                 let ch = pending[scan]
                 if ch == "\u{07}" {
                     payloadEnd = scan
@@ -31,9 +38,10 @@ struct DirectoryChangeStreamParser {
                     break
                 } else if ch == "\u{1B}" {
                     let afterEsc = pending.index(after: scan)
-                    if afterEsc == pending.endIndex {
+                    if afterEsc == end {
                         // Could be ST (`\e\\`) split across packets; wait unless oversized.
-                        if pending.utf8.count > 16_384 { pending = "" }
+                        let remainder = pending[escape...]
+                        pending = remainder.utf8.count > 16_384 ? "" : String(remainder)
                         return (text, paths)
                     }
                     if pending[afterEsc] == "\\" {
@@ -48,12 +56,13 @@ struct DirectoryChangeStreamParser {
                 scan = pending.index(after: scan)
             }
             if let abortedAtEsc {
-                pending = String(pending[abortedAtEsc...])
+                cursor = abortedAtEsc
                 continue
             }
             guard let payloadEnd, let terminatorEnd else {
                 // Bound malformed/unterminated control strings.
-                if pending.utf8.count > 16_384 { pending = "" }
+                let remainder = pending[escape...]
+                pending = remainder.utf8.count > 16_384 ? "" : String(remainder)
                 return (text, paths)
             }
             let payload = String(pending[bodyStart..<payloadEnd])
@@ -79,9 +88,11 @@ struct DirectoryChangeStreamParser {
                     paths.append(path)
                 }
             }
-            pending = String(pending[terminatorEnd...])
+            cursor = terminatorEnd
         }
-        text += pending
+        if cursor < end {
+            text += pending[cursor...]
+        }
         pending = ""
         return (text, paths)
     }

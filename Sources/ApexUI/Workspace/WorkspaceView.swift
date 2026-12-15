@@ -480,6 +480,9 @@ public struct WorkspaceView: View {
                     activeTabs: activeTabs,
                     isBroadcastActive: isBroadcastActive,
                     selectedBroadcastTabIDs: selectedBroadcastTabIDs,
+                    onRequestClosePane: { paneID in
+                        requestClosePane(in: tab, paneID: paneID)
+                    },
                     isSFTPVisible: $isSFTPVisible,
                     splitRatio: splitRatioBinding,
                     splitDragStartRatio: $splitDragStartRatio,
@@ -612,6 +615,9 @@ public struct WorkspaceView: View {
             Self.syncActiveTabs(activeTabs, with: updatedSessions)
         }
         .onChange(of: activeTabs.map { "\($0.id.uuidString):\($0.panes.contains(where: { $0.connectionState == .connected }) ? 1 : 0)" }) { _, _ in
+            syncConnectedSessionsState()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: TerminalTabItem.connectionStateDidChangeNotification)) { _ in
             syncConnectedSessionsState()
         }
         .toolbar { workspaceToolbar }
@@ -1087,6 +1093,10 @@ public struct WorkspaceView: View {
                 batchOperationsRequest = BatchOperationsRequest(sessionIDs: [], folderName: nil)
             case .manageTriggers:
                 isTriggerManagerPresented = true
+            case .manageFolders:
+                NotificationCenter.default.post(name: SidebarView.openFolderManagerNotification, object: nil)
+            case .newFolder:
+                NotificationCenter.default.post(name: SidebarView.createNewFolderNotification, object: nil)
             case .quickConnect:
                 NotificationCenter.default.post(name: SidebarView.focusQuickConnectNotification, object: nil)
             case .clearScrollback:
@@ -1356,6 +1366,7 @@ struct WorkspaceActiveTabSplitView: View {
     let activeTabs: [TerminalTabItem]
     let isBroadcastActive: Bool
     var selectedBroadcastTabIDs: Set<UUID>? = nil
+    var onRequestClosePane: ((UUID) -> Void)? = nil
     @Binding var isSFTPVisible: Bool
     @Binding var splitRatio: CGFloat
     @Binding var splitDragStartRatio: CGFloat?
@@ -1463,7 +1474,8 @@ struct WorkspaceActiveTabSplitView: View {
                                 tab: tab,
                                 activeTabs: activeTabs,
                                 isBroadcastActive: isBroadcastActive,
-                                selectedBroadcastTabIDs: selectedBroadcastTabIDs
+                                selectedBroadcastTabIDs: selectedBroadcastTabIDs,
+                                onRequestClosePane: onRequestClosePane
                             )
                             .frame(width: rect.width, height: rect.height)
                             .offset(x: rect.origin.x, y: rect.origin.y)
@@ -1609,6 +1621,7 @@ private struct PaneContainerView: View {
     let activeTabs: [TerminalTabItem]
     let isBroadcastActive: Bool
     var selectedBroadcastTabIDs: Set<UUID>? = nil
+    var onRequestClosePane: ((UUID) -> Void)? = nil
     
     var isFocused: Bool {
         tab.activePaneId == pane.id
@@ -1680,7 +1693,11 @@ private struct PaneContainerView: View {
                         size: 18,
                         iconSize: 8
                     ) {
-                        tab.closePane(id: pane.id)
+                        if let onRequestClosePane {
+                            onRequestClosePane(pane.id)
+                        } else {
+                            tab.closePane(id: pane.id)
+                        }
                     }
                 }
                 .padding(.horizontal, 8)
@@ -1762,8 +1779,11 @@ private struct PaneContainerView: View {
                         let dest = targetDir.hasSuffix("/") ? "\(targetDir)\(fileName)" : "\(targetDir)/\(fileName)"
                         pane.dropTransferIsError = false
                         pane.dropTransferNotice = "正在上传 \(fileName) 至 \(targetDir)…"
-                        TransferManager.shared.enqueueUpload(session: pane.sshClient, localURL: localURL, remotePath: dest, onResult: { result in
+                        let tabID = tab.id
+                        let targetPane = pane
+                        TransferManager.shared.enqueueUpload(session: pane.sshClient, localURL: localURL, remotePath: dest, onResult: { [weak targetPane] result in
                             Task { @MainActor in
+                                guard let pane = targetPane else { return }
                                 switch result {
                                 case .success:
                                     pane.dropTransferIsError = false
@@ -1771,11 +1791,11 @@ private struct PaneContainerView: View {
                                     NotificationCenter.default.post(
                                         name: NSNotification.Name("SFTPDirectoryRefreshNeeded"),
                                         object: dest,
-                                        userInfo: ["tabId": tab.id]
+                                        userInfo: ["tabId": tabID]
                                     )
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
-                                        if pane.dropTransferNotice == "已上传 \(fileName) 至 \(targetDir)" {
-                                            pane.dropTransferNotice = nil
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { [weak pane] in
+                                        if pane?.dropTransferNotice == "已上传 \(fileName) 至 \(targetDir)" {
+                                            pane?.dropTransferNotice = nil
                                         }
                                     }
                                 case .failure(let error):

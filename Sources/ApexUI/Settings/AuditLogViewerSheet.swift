@@ -246,7 +246,7 @@ public struct AuditLogViewerSheet: View {
         .onAppear {
             reloadFiles()
         }
-        .onChange(of: selectedFileID) { _, _ in
+        .onChange(of: selectedFile?.id) { _, _ in
             loadSelectedTail()
         }
         .onExitCommand { dismiss() }

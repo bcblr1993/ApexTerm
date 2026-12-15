@@ -127,6 +127,41 @@ public final class KnownHostsManager: ObservableObject, @unchecked Sendable {
 
     public let fileURL: URL
     private let lock = NSLock()
+    private var lockedEntries: [KnownHostEntry] = []
+    private var lockedConflicts: [KnownHostConflict] = []
+
+    /// Thread-safe snapshot of parsed entries.
+    public func currentEntries() -> [KnownHostEntry] {
+        lock.lock()
+        defer { lock.unlock() }
+        return lockedEntries
+    }
+
+    /// Thread-safe snapshot of detected host-key conflicts.
+    public func currentConflicts() -> [KnownHostConflict] {
+        lock.lock()
+        defer { lock.unlock() }
+        return lockedConflicts
+    }
+
+    private func publishStateLocked(entries newEntries: [KnownHostEntry], conflicts newConflicts: [KnownHostConflict]) {
+        lockedEntries = newEntries
+        lockedConflicts = newConflicts
+        if Thread.isMainThread {
+            self.entries = newEntries
+            self.conflicts = newConflicts
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                let latestEntries = self.lockedEntries
+                let latestConflicts = self.lockedConflicts
+                self.lock.unlock()
+                self.entries = latestEntries
+                self.conflicts = latestConflicts
+            }
+        }
+    }
 
     public static func defaultFileURL(
         for channel: DistributionChannel = .current,
@@ -289,13 +324,11 @@ public final class KnownHostsManager: ObservableObject, @unchecked Sendable {
         defer { lock.unlock() }
         guard FileManager.default.fileExists(atPath: fileURL.path),
               let content = try? String(contentsOf: fileURL, encoding: .utf8) else {
-            entries = []
-            conflicts = []
+            publishStateLocked(entries: [], conflicts: [])
             return
         }
         let parsed = Self.parse(content: content)
-        entries = parsed
-        conflicts = Self.detectConflicts(in: parsed)
+        publishStateLocked(entries: parsed, conflicts: Self.detectConflicts(in: parsed))
     }
 
     /// Backup file URL (`known_hosts.bak` in the same directory).
@@ -312,7 +345,7 @@ public final class KnownHostsManager: ObservableObject, @unchecked Sendable {
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return false }
         let content = try String(contentsOf: fileURL, encoding: .utf8)
         let currentEntries = Self.parse(content: content)
-        guard let target = entries.first(where: { $0.id == id }) ?? currentEntries.first(where: { $0.id == id }) else {
+        guard let target = lockedEntries.first(where: { $0.id == id }) ?? currentEntries.first(where: { $0.id == id }) else {
             return false
         }
 
@@ -358,18 +391,23 @@ public final class KnownHostsManager: ObservableObject, @unchecked Sendable {
             }
 
             let tokens = Self.tokenizeWhitespace(trimmed)
-            var cursor = 0
             if tokens.first == "@cert-authority" || tokens.first == "@revoked" {
-                cursor = 1
+                // Preserve trust authority and revoked-key security markers.
+                updatedLines.append(rawLine)
+                continue
             }
-            guard tokens.count >= cursor + 3 else {
+            guard tokens.count >= 3 else {
                 updatedLines.append(rawLine)
                 continue
             }
 
-            let hostPattern = tokens[cursor]
+            let hostPattern = tokens[0]
             if hostPattern.hasPrefix("|1|") {
-                updatedLines.append(rawLine)
+                if Self.matchesHashedHostPattern(hostPattern, cleanHost: cleanHost, port: port) {
+                    modifiedCount += 1
+                } else {
+                    updatedLines.append(rawLine)
+                }
                 continue
             }
 
@@ -389,7 +427,7 @@ public final class KnownHostsManager: ObservableObject, @unchecked Sendable {
                 modifiedCount += 1
                 if !remaining.isEmpty {
                     var rebuiltTokens = tokens
-                    rebuiltTokens[cursor] = remaining.joined(separator: ",")
+                    rebuiltTokens[0] = remaining.joined(separator: ",")
                     updatedLines.append(rebuiltTokens.joined(separator: " "))
                 }
             }
@@ -412,8 +450,28 @@ public final class KnownHostsManager: ObservableObject, @unchecked Sendable {
         try newContent.write(to: fileURL, atomically: true, encoding: .utf8)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
         let parsed = Self.parse(content: newContent)
-        entries = parsed
-        conflicts = Self.detectConflicts(in: parsed)
+        publishStateLocked(entries: parsed, conflicts: Self.detectConflicts(in: parsed))
+    }
+
+    /// Matches OpenSSH `HashKnownHosts` entries formatted as `|1|<base64_salt>|<base64_hmac_sha1>`.
+    public static func matchesHashedHostPattern(_ pattern: String, cleanHost: String, port: Int) -> Bool {
+        let parts = pattern.split(separator: "|", omittingEmptySubsequences: false)
+        // "|1|salt|hash" -> ["", "1", salt, hash]
+        guard parts.count == 4, parts[0].isEmpty, parts[1] == "1",
+              let salt = Data(base64Encoded: String(parts[2])),
+              let expectedHash = Data(base64Encoded: String(parts[3])),
+              !salt.isEmpty, !expectedHash.isEmpty else {
+            return false
+        }
+        let candidates: [String] = port == 22 ? [cleanHost, "[\(cleanHost)]:22"] : ["[\(cleanHost)]:\(port)"]
+        let key = SymmetricKey(data: salt)
+        for candidate in candidates {
+            let mac = HMAC<Insecure.SHA1>.authenticationCode(for: Data(candidate.utf8), using: key)
+            if Data(mac) == expectedHash {
+                return true
+            }
+        }
+        return false
     }
 
     private static func tokenizeWhitespace(_ text: String) -> [String] {

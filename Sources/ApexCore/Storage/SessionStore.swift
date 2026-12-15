@@ -50,6 +50,24 @@ public struct QuickConnectTarget: Equatable, Sendable {
     }
 }
 
+/// Deletion strategy when removing a non-empty folder.
+public enum FolderDeleteMode: Sendable, Equatable {
+    case moveSessionsToDefault
+    case deleteSessions
+}
+
+/// Outcome of a `SessionStore` folder mutation.
+public enum FolderMutationResult: Sendable, Equatable {
+    case created(SessionFolder)
+    case alreadyExists(String)
+    case invalidName
+    case renamed(from: String, to: String, updatedSessionCount: Int, merged: Bool)
+    case merged(from: String, into: String, movedSessionCount: Int)
+    case deleted(name: String, affectedSessionCount: Int, mode: FolderDeleteMode)
+    case protectedFolder
+    case notFound
+}
+
 /// Persistent store for sessions, folders, and snippets
 @MainActor
 public final class SessionStore: ObservableObject {
@@ -59,6 +77,7 @@ public final class SessionStore: ObservableObject {
     @Published public var snippets: [Snippet] = []
     @Published public var triggers: [Trigger] = []
     @Published public var folders: [String] = []
+    @Published public var folderRecords: [SessionFolder] = []
     
     private let fileManager = FileManager.default
     private let baseDirectory: URL
@@ -104,6 +123,10 @@ public final class SessionStore: ObservableObject {
     private var triggersFileURL: URL {
         baseDirectory.appendingPathComponent("triggers.json")
     }
+
+    private var foldersFileURL: URL {
+        baseDirectory.appendingPathComponent("folders.json")
+    }
     
     public func loadAll() {
         if let data = try? Data(contentsOf: sessionsFileURL),
@@ -120,6 +143,12 @@ public final class SessionStore: ObservableObject {
            let decoded = try? JSONDecoder().decode([Trigger].self, from: data) {
             self.triggers = decoded
         }
+
+        if let data = try? Data(contentsOf: foldersFileURL),
+           let decoded = try? JSONDecoder().decode([SessionFolder].self, from: data) {
+            self.folderRecords = Self.deduplicatedFolders(decoded)
+            syncFoldersArray()
+        }
     }
     
     public func saveAll() {
@@ -131,6 +160,9 @@ public final class SessionStore: ObservableObject {
         }
         if let data = try? JSONEncoder().encode(triggers) {
             try? data.write(to: triggersFileURL, options: .atomic)
+        }
+        if let data = try? JSONEncoder().encode(folderRecords) {
+            try? data.write(to: foldersFileURL, options: .atomic)
         }
     }
     
@@ -234,8 +266,13 @@ public final class SessionStore: ObservableObject {
                     }
                 }
                 if !stillReferenced {
-                    let deleter = secretDeleter ?? { key in try? KeychainStore.shared.delete(key: key) }
-                    deleter(ref)
+                    if let customDeleter = secretDeleter {
+                        customDeleter(ref)
+                    } else {
+                        Task.detached(priority: .utility) {
+                            try? await KeychainStore.shared.deleteAsync(key: ref)
+                        }
+                    }
                 }
             }
         }
@@ -326,6 +363,354 @@ public final class SessionStore: ObservableObject {
     
     public func replaceAllTriggers(_ newTriggers: [Trigger]) {
         self.triggers = newTriggers
+        saveAll()
+    }
+
+    // MARK: - Folder Management
+
+    private static func normalizedSessionFolder(_ session: Session) -> String {
+        let trimmed = SessionFolder.normalizedName(session.folder ?? "")
+        return trimmed.isEmpty ? L10n.generalFolder : trimmed
+    }
+
+    private static func deduplicatedFolders(_ records: [SessionFolder]) -> [SessionFolder] {
+        var result: [SessionFolder] = []
+        var seen: [String] = []
+        for record in records {
+            let cleanName = SessionFolder.normalizedName(record.name)
+            guard !cleanName.isEmpty else { continue }
+            if let idx = seen.firstIndex(where: { $0.caseInsensitiveCompare(cleanName) == .orderedSame }) {
+                if record.updatedAt > result[idx].updatedAt {
+                    var updated = record
+                    updated.name = cleanName
+                    result[idx] = updated
+                }
+            } else {
+                var cleanRecord = record
+                cleanRecord.name = cleanName
+                result.append(cleanRecord)
+                seen.append(cleanName)
+            }
+        }
+        return result.sorted {
+            if $0.sortOrder != $1.sortOrder { return $0.sortOrder < $1.sortOrder }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
+
+    private func syncFoldersArray() {
+        let sorted = folderRecords.sorted {
+            if $0.sortOrder != $1.sortOrder { return $0.sortOrder < $1.sortOrder }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+        folderRecords = sorted
+        folders = sorted.map(\.name)
+    }
+
+    /// Returns persisted folder style/order metadata matching `name` (case-insensitive).
+    public func folderMetadata(for name: String) -> SessionFolder? {
+        let clean = SessionFolder.normalizedName(name)
+        guard !clean.isEmpty else { return nil }
+        return folderRecords.first { $0.name.caseInsensitiveCompare(clean) == .orderedSame }
+    }
+
+    /// Returns every known folder name across persisted `folderRecords`, `folders`, and `sessions`.
+    public func allKnownFolderNames() -> [String] {
+        var names: [String] = []
+        func appendUnique(_ raw: String) {
+            let clean = SessionFolder.normalizedName(raw)
+            guard !clean.isEmpty else { return }
+            if !names.contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
+                names.append(clean)
+            }
+        }
+        for record in folderRecords {
+            appendUnique(record.name)
+        }
+        for extra in folders {
+            appendUnique(extra)
+        }
+        for s in sessions {
+            appendUnique(Self.normalizedSessionFolder(s))
+        }
+        return names
+    }
+
+    @discardableResult
+    public func createFolder(name rawName: String, icon: String? = nil, colorHex: String? = nil) -> FolderMutationResult {
+        let clean = SessionFolder.normalizedName(rawName)
+        guard !clean.isEmpty else { return .invalidName }
+        if SessionFolder.isProtectedDefaultFolder(clean) {
+            return .protectedFolder
+        }
+        if let existing = allKnownFolderNames().first(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
+            return .alreadyExists(existing)
+        }
+        let nextOrder = (folderRecords.map(\.sortOrder).max() ?? -1) + 1
+        let record = SessionFolder(
+            name: clean,
+            icon: icon,
+            colorHex: colorHex,
+            sortOrder: nextOrder,
+            updatedAt: Date()
+        )
+        folderRecords.append(record)
+        syncFoldersArray()
+        saveAll()
+        return .created(record)
+    }
+
+    @discardableResult
+    public func updateFolderStyle(name rawName: String, icon: String?, colorHex: String?) -> Bool {
+        let clean = SessionFolder.normalizedName(rawName)
+        guard !clean.isEmpty else { return false }
+        let now = Date()
+        if let idx = folderRecords.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame }) {
+            folderRecords[idx].icon = icon
+            folderRecords[idx].colorHex = colorHex
+            folderRecords[idx].updatedAt = now
+        } else {
+            guard allKnownFolderNames().contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) else {
+                return false
+            }
+            let nextOrder = (folderRecords.map(\.sortOrder).max() ?? -1) + 1
+            folderRecords.append(SessionFolder(name: clean, icon: icon, colorHex: colorHex, sortOrder: nextOrder, updatedAt: now))
+        }
+        syncFoldersArray()
+        saveAll()
+        return true
+    }
+
+    /// Returns the colliding canonical folder name if renaming `oldName` to `newName` would merge two distinct groups.
+    public func renameFolderWouldMerge(from oldName: String, to newName: String) -> String? {
+        let cleanOld = SessionFolder.normalizedName(oldName)
+        let cleanNew = SessionFolder.normalizedName(newName)
+        guard !cleanOld.isEmpty, !cleanNew.isEmpty else { return nil }
+        guard cleanOld.caseInsensitiveCompare(cleanNew) != .orderedSame else { return nil }
+        if SessionFolder.isProtectedDefaultFolder(cleanNew) {
+            return L10n.generalFolder
+        }
+        return allKnownFolderNames().first { $0.caseInsensitiveCompare(cleanNew) == .orderedSame }
+    }
+
+    @discardableResult
+    public func renameFolder(from rawOldName: String, to rawNewName: String, allowMerge: Bool = false) -> FolderMutationResult {
+        let cleanOld = SessionFolder.normalizedName(rawOldName)
+        let cleanNew = SessionFolder.normalizedName(rawNewName)
+        guard !cleanOld.isEmpty, !cleanNew.isEmpty else { return .invalidName }
+        if SessionFolder.isProtectedDefaultFolder(cleanOld) {
+            return .protectedFolder
+        }
+
+        let known = allKnownFolderNames()
+        guard let matchedOld = known.first(where: { $0.caseInsensitiveCompare(cleanOld) == .orderedSame }) else {
+            return .notFound
+        }
+
+        let collidingTarget: String?
+        if SessionFolder.isProtectedDefaultFolder(cleanNew) {
+            collidingTarget = L10n.generalFolder
+        } else {
+            collidingTarget = known.first {
+                $0.caseInsensitiveCompare(cleanNew) == .orderedSame &&
+                $0.caseInsensitiveCompare(matchedOld) != .orderedSame
+            }
+        }
+        if let target = collidingTarget, !allowMerge {
+            return .alreadyExists(target)
+        }
+
+        let finalTarget = collidingTarget ?? cleanNew
+        let now = Date()
+        var updatedCount = 0
+        for idx in sessions.indices where Self.normalizedSessionFolder(sessions[idx]).caseInsensitiveCompare(matchedOld) == .orderedSame {
+            sessions[idx].folder = finalTarget
+            sessions[idx].updatedAt = now
+            updatedCount += 1
+        }
+        for idx in triggers.indices {
+            if let gf = triggers[idx].groupFilter,
+               SessionFolder.normalizedName(gf).caseInsensitiveCompare(matchedOld) == .orderedSame {
+                triggers[idx].groupFilter = finalTarget
+            }
+        }
+
+        if let collidingTarget {
+            folderRecords.removeAll { $0.name.caseInsensitiveCompare(matchedOld) == .orderedSame }
+            if folderMetadata(for: collidingTarget) == nil && !SessionFolder.isProtectedDefaultFolder(collidingTarget) {
+                let nextOrder = (folderRecords.map(\.sortOrder).max() ?? -1) + 1
+                folderRecords.append(SessionFolder(name: collidingTarget, sortOrder: nextOrder, updatedAt: now))
+            }
+            syncFoldersArray()
+            saveAll()
+            return .renamed(from: matchedOld, to: collidingTarget, updatedSessionCount: updatedCount, merged: true)
+        }
+
+        if let idx = folderRecords.firstIndex(where: { $0.name.caseInsensitiveCompare(matchedOld) == .orderedSame }) {
+            folderRecords[idx].name = finalTarget
+            folderRecords[idx].updatedAt = now
+        } else {
+            let nextOrder = (folderRecords.map(\.sortOrder).max() ?? -1) + 1
+            folderRecords.append(SessionFolder(name: finalTarget, sortOrder: nextOrder, updatedAt: now))
+        }
+        syncFoldersArray()
+        saveAll()
+        return .renamed(from: matchedOld, to: finalTarget, updatedSessionCount: updatedCount, merged: false)
+    }
+
+    @discardableResult
+    public func mergeFolder(from rawSourceName: String, into rawTargetName: String) -> FolderMutationResult {
+        let cleanSource = SessionFolder.normalizedName(rawSourceName)
+        let cleanTarget = SessionFolder.normalizedName(rawTargetName)
+        guard !cleanSource.isEmpty, !cleanTarget.isEmpty else { return .invalidName }
+        if SessionFolder.isProtectedDefaultFolder(cleanSource) {
+            return .protectedFolder
+        }
+        guard cleanSource.caseInsensitiveCompare(cleanTarget) != .orderedSame else {
+            return .invalidName
+        }
+
+        let known = allKnownFolderNames()
+        guard let source = known.first(where: { $0.caseInsensitiveCompare(cleanSource) == .orderedSame }) else {
+            return .notFound
+        }
+        let target = SessionFolder.isProtectedDefaultFolder(cleanTarget)
+            ? L10n.generalFolder
+            : (known.first(where: { $0.caseInsensitiveCompare(cleanTarget) == .orderedSame }) ?? cleanTarget)
+
+        let now = Date()
+        var movedCount = 0
+        for idx in sessions.indices where Self.normalizedSessionFolder(sessions[idx]).caseInsensitiveCompare(source) == .orderedSame {
+            sessions[idx].folder = target
+            sessions[idx].updatedAt = now
+            movedCount += 1
+        }
+        for idx in triggers.indices {
+            if let gf = triggers[idx].groupFilter,
+               SessionFolder.normalizedName(gf).caseInsensitiveCompare(source) == .orderedSame {
+                triggers[idx].groupFilter = target
+            }
+        }
+        folderRecords.removeAll { $0.name.caseInsensitiveCompare(source) == .orderedSame }
+        if !SessionFolder.isProtectedDefaultFolder(target), folderMetadata(for: target) == nil {
+            let nextOrder = (folderRecords.map(\.sortOrder).max() ?? -1) + 1
+            folderRecords.append(SessionFolder(name: target, sortOrder: nextOrder, updatedAt: now))
+        }
+        syncFoldersArray()
+        saveAll()
+        return .merged(from: source, into: target, movedSessionCount: movedCount)
+    }
+
+    @discardableResult
+    public func deleteFolder(
+        named rawName: String,
+        mode: FolderDeleteMode = .moveSessionsToDefault,
+        tunnelManager: SSHTunnelManager? = nil,
+        secretDeleter: ((String) -> Void)? = nil
+    ) -> FolderMutationResult {
+        let clean = SessionFolder.normalizedName(rawName)
+        guard !clean.isEmpty else { return .invalidName }
+        if SessionFolder.isProtectedDefaultFolder(clean) {
+            return .protectedFolder
+        }
+
+        let known = allKnownFolderNames()
+        guard let matched = known.first(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) else {
+            return .notFound
+        }
+
+        let memberIDs = sessions
+            .filter { Self.normalizedSessionFolder($0).caseInsensitiveCompare(matched) == .orderedSame }
+            .map(\.id)
+
+        switch mode {
+        case .moveSessionsToDefault:
+            let now = Date()
+            for idx in sessions.indices where memberIDs.contains(sessions[idx].id) {
+                sessions[idx].folder = L10n.generalFolder
+                sessions[idx].updatedAt = now
+            }
+        case .deleteSessions:
+            for id in memberIDs {
+                deleteSession(id: id, tunnelManager: tunnelManager, secretDeleter: secretDeleter)
+            }
+        }
+
+        folderRecords.removeAll { $0.name.caseInsensitiveCompare(matched) == .orderedSame }
+        syncFoldersArray()
+        saveAll()
+        return .deleted(name: matched, affectedSessionCount: memberIDs.count, mode: mode)
+    }
+
+    @discardableResult
+    public func moveSession(id: UUID, toFolder rawFolder: String) -> Bool {
+        guard let idx = sessions.firstIndex(where: { $0.id == id }) else { return false }
+        let clean = SessionFolder.normalizedName(rawFolder)
+        let target = clean.isEmpty ? L10n.generalFolder : (allKnownFolderNames().first { $0.caseInsensitiveCompare(clean) == .orderedSame } ?? clean)
+        sessions[idx].folder = target
+        sessions[idx].updatedAt = Date()
+        if !SessionFolder.isProtectedDefaultFolder(target), folderMetadata(for: target) == nil {
+            let nextOrder = (folderRecords.map(\.sortOrder).max() ?? -1) + 1
+            folderRecords.append(SessionFolder(name: target, sortOrder: nextOrder, updatedAt: Date()))
+        }
+        syncFoldersArray()
+        saveAll()
+        return true
+    }
+
+    public func reorderFolders(_ orderedNames: [String]) {
+        let now = Date()
+        var nextRecords: [SessionFolder] = []
+        var seen: [String] = []
+
+        func appendOrdered(_ raw: String) {
+            let clean = SessionFolder.normalizedName(raw)
+            guard !clean.isEmpty else { return }
+            guard !seen.contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) else { return }
+            seen.append(clean)
+            let order = nextRecords.count
+            if var existing = folderMetadata(for: clean) {
+                existing.sortOrder = order
+                existing.updatedAt = now
+                nextRecords.append(existing)
+            } else {
+                nextRecords.append(SessionFolder(name: clean, sortOrder: order, updatedAt: now))
+            }
+        }
+
+        for name in orderedNames {
+            appendOrdered(name)
+        }
+        for existing in folderRecords {
+            if !seen.contains(where: { $0.caseInsensitiveCompare(existing.name) == .orderedSame }) {
+                appendOrdered(existing.name)
+            }
+        }
+
+        folderRecords = nextRecords
+        syncFoldersArray()
+        saveAll()
+    }
+
+    @discardableResult
+    public func pruneEmptyFolders() -> Int {
+        let populated = Set(sessions.map { Self.normalizedSessionFolder($0).lowercased() })
+        let before = folderRecords.count
+        folderRecords.removeAll { record in
+            !SessionFolder.isProtectedDefaultFolder(record.name) &&
+            !populated.contains(record.name.lowercased())
+        }
+        let removed = before - folderRecords.count
+        if removed > 0 {
+            syncFoldersArray()
+            saveAll()
+        }
+        return removed
+    }
+
+    public func replaceAllFolderRecords(_ records: [SessionFolder]) {
+        self.folderRecords = Self.deduplicatedFolders(records)
+        syncFoldersArray()
         saveAll()
     }
 

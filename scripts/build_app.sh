@@ -211,7 +211,7 @@ for block in blocks:
         ["openssl", "x509", "-noout", "-fingerprint", "-sha1", "-enddate"],
         input=block, text=True
     )
-    fp_match = re.search(r"SHA1 Fingerprint=([0-9A-Fa-f:]+)", out)
+    fp_match = re.search(r"sha1\s+fingerprint=([0-9A-Fa-f:]+)", out, re.I)
     end_match = re.search(r"notAfter=(.+)", out)
     if not fp_match or not end_match:
         continue

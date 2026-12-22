@@ -2,6 +2,39 @@
 
 本项目的版本记录严格遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 与 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/) 规范。
 
+## [v1.35.0] - 2026-12-22 (Build 2026122201)
+
+### ✨ 新增特性 (Features)
+- **多入口会话批量关闭与关闭保护 (`WorkspaceView`, `WorkspaceView+Actions`, `WorkspaceSupportingViews`, `TerminalViewBridge`, `ApexTermApp`, `L10n`, `ApexShortcutRegistry`)**：
+  - 在**标签页右键菜单**、**窗口标题下拉菜单**（`.toolbarTitleMenu`）、**标题栏右侧「关闭会话」工具栏菜单**与**顶部菜单栏「会话 → 关闭会话」子菜单**中统一提供「关闭当前会话 (⌘W)」「关闭左侧会话」「关闭右侧会话」「关闭其他会话」「关闭所有打开会话」，并根据当前标签位置自动禁用不可用项；
+  - 在**终端内容区右键菜单**中新增「关闭当前会话」与「关闭所有打开会话」（按可选回调挂载，保持底层组件向后兼容）；
+  - 全部关闭动作统一复用既有 `closeGuardSummary` 关闭保护检查（存在活跃外部编辑、全屏 TUI 或前台运行中命令时弹出二次确认），关闭全部会话后自动重置广播模式与选中状态。
+
+### 🐞 问题修复 (Bug Fixes)
+- **修复 SFTP 文件列表右键菜单失效导致缺少「删除」等文件操作的问题 (Issue #12, `SFTPDragAndPromiseSupport`)**：
+  - 根因：自 `v1.23.6` 引入 `SFTPOutlineDataSourceProxy` 后，代理替换了 SwiftUI `Table` 底层 `NSOutlineView.dataSource`；右键点击文件行时 SwiftUI 的私有行菜单协议转换无法穿透 Objective-C `forwardingTarget(for:)`，导致 `menu(for:)` 返回 `nil` 并回退到空白区菜单；
+  - 修复：新增 `SFTPOutlineContextMenuBridge`，在 `NSOutlineView` 具体子类上拦截 `dataSource` getter、`menu(for:)` 与 `menu` getter，仅在上下文菜单解析期间临时向 SwiftUI 暴露原始 `dataSource`（不调用 `setDataSource:`，不触发 `reloadData()` 或清空多选状态），完整恢复单文件「删除」、多选「删除选中的 N 个项目」及下载/重命名/权限/压缩解压/属性校验和/复制路径等全部文件操作，同时保留拖拽上传/下载与 `⌘⌫` 删除能力。
+- **修复 `XCTest` 测试环境读写用户真实配置目录与 iCloud 云端库的问题 (`SessionStore`, `iCloudStorageBackend`)**：
+  - `SessionStore.defaultDirectory` 与 `UbiquityCloudStorageBackend` 在 `XCTest` 环境下强制重定向到独立临时目录（`ApexTerm-XCTest-<PID>` / `ApexTerm-XCTest-Cloud-<PID>`），同时隔离 `SessionStore`、`SSHTunnelManager`、`SSHKeyVaultManager`、`WorkspaceSnapshotStore` 与 `iCloudSyncManager`，彻底杜绝自动化测试触碰用户真实 `~/Library/Application Support/ApexTerm` 与 iCloud `cloud_vault.json`。
+- **修复多张有效 `Developer ID Application` 证书共存时发布签名歧义 (`scripts/build_app.sh`)**：
+  - 当钥匙串中存在多张同名有效 `Developer ID Application` 证书时，自动筛选 `notAfter` 最晚的有效 SHA-1 指纹完成签发（亦支持 `APEX_SIGNING_IDENTITY` 显式覆盖）。
+
+### 🧪 质量门禁与性能对比 (Verification & Benchmarks)
+- **全量自动化测试与 Tart VM 真机链路验证 (`./scripts/test_vm_acceptance.sh`)**：
+  - `ApexSSHTests` **796 项**（含 6 项环境条件跳过：1 项 store-only 用例与 5 项公网集成用例）、**0 失败**，含 **Tart VM (`macos27`) 真实 SSH/SFTP/监控集成测试 10/10 全部通过**；
+  - `ApexCoreTests` **111 项全部通过**（0 失败），全量总计 **907 项** XCTest 零失败；
+  - 新增回归测试：`TC-REV-71`（`testSFTPRowContextMenuPreservesDeleteAndBatchActionsWithDragDropProxy`）、`TC-REV-72`（`testWorkspaceTabCloseTargetsLeftRightOthersAndCloseGuardAll`）、`testWorkspaceMultiTabTitlebarCloseMenuKeepsTrailingAlignment`、`testContextMenuIncludesCloseSessionActionsWhenCallbacksConfigured`、`testDefaultDirectoryIsolatesXCTestFromProductionData`；
+  - Python 门禁脚本测试（`scripts/tests`）**81/81 全部通过**；Swift 6 零警告零错误。
+- **8 大 Release 性能基准测试 (`FullPerformanceBenchmarkTests`, 8/8 通过)**：
+  - `[Benchmark 1]` RingBuffer 写入吞吐：`1,798,170 行/秒`（`181.78 MB/秒`，单行 `556.1 ns`）
+  - `[Benchmark 2]` ANSI / TrueColor 颜色解析：`403,640 spans/秒`（`2.477 μs/span`）
+  - `[Benchmark 3]` 内存水位与驻留集（RSS）：Release 峰值 `100.52 MB`（初始 `37.16 MB`，存储 `1,823,958` 字符，上限 `2,500,000`，符合 `≤ 250 MB` 门禁）
+  - `[Benchmark 4]` 16 线程并发写入吞吐：`1,980,810 writes/秒`
+  - `[Benchmark 5]` 64 核 Linux 无代理指标解析：`321,390 次/秒`（`3.11 μs/次`）
+  - `[Benchmark 6]` OpenSSH 500 主机集群解析：`146,561 hosts/秒`
+  - `[Benchmark 7]` SFTP 100 任务并发调度：`980 tasks/秒`
+  - `[Benchmark 8]` 终端物理按键直通延迟：`9.39 微秒 (μs)`（`106,553 keys/秒`）
+
 ## [v1.34.0] - 2026-12-15 (Build 2026121501)
 
 ### ✨ 新增特性 (Features)

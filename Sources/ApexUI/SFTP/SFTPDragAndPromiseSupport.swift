@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import ObjectiveC
 import UniformTypeIdentifiers
 import ApexCore
 import ApexSSH
@@ -475,6 +476,119 @@ public final class SFTPOutlineDataSourceProxy: NSObject, NSOutlineViewDataSource
     }
 }
 
+@MainActor
+private enum SFTPOutlineContextMenuBridge {
+    private struct MainThreadBox<T>: @unchecked Sendable {
+        let value: T
+    }
+
+    private static var installedClasses: Set<ObjectIdentifier> = []
+    private static var activeMenuOverrideTable: ObjectIdentifier?
+    private static var activeMenuOverrideDataSource: (any NSOutlineViewDataSource)?
+
+    /// Intercepts `menu(for:)` and `menu` on SwiftUI's private `NSOutlineView` subclass so
+    /// SwiftUI's `dataSource as? AppKitRowContextMenuProvider` cast sees `proxy.originalDataSource`
+    /// without invoking `setDataSource:` (which would reload the table and wipe selection).
+    static func installIfNeeded(for outlineView: NSOutlineView) {
+        guard let cls: AnyClass = object_getClass(outlineView) else { return }
+        let clsID = ObjectIdentifier(cls)
+        guard !installedClasses.contains(clsID) else { return }
+        installedClasses.insert(clsID)
+
+        // 1. Swizzle `getter: NSOutlineView.dataSource` on the concrete subclass only.
+        let dsSel = #selector(getter: NSOutlineView.dataSource)
+        if let dsMethod = class_getInstanceMethod(cls, dsSel) {
+            let origDSIMP = method_getImplementation(dsMethod)
+            typealias DataSourceGetter = @convention(c) (AnyObject, Selector) -> AnyObject?
+            let origDSFn = unsafeBitCast(origDSIMP, to: DataSourceGetter.self)
+            let dsBlock: @convention(block) (AnyObject) -> AnyObject? = { obj in
+                if Thread.isMainThread,
+                   let overrideDS = MainActor.assumeIsolated({ () -> MainThreadBox<AnyObject?> in
+                       guard let activeID = Self.activeMenuOverrideTable,
+                             ObjectIdentifier(obj) == activeID,
+                             let ds = Self.activeMenuOverrideDataSource else {
+                           return MainThreadBox(value: nil)
+                       }
+                       return MainThreadBox(value: ds)
+                   }).value {
+                    return overrideDS
+                }
+                return origDSFn(obj, dsSel)
+            }
+            let newDSIMP = imp_implementationWithBlock(dsBlock)
+            if !class_addMethod(cls, dsSel, newDSIMP, method_getTypeEncoding(dsMethod)) {
+                method_setImplementation(dsMethod, newDSIMP)
+            }
+        }
+
+        // 2. Swizzle `NSView.menu(for:)` for right-click / context-click resolution.
+        let menuForSel = #selector(NSView.menu(for:))
+        if let menuForMethod = class_getInstanceMethod(cls, menuForSel) {
+            let origMenuForIMP = method_getImplementation(menuForMethod)
+            typealias MenuForEventFn = @convention(c) (AnyObject, Selector, NSEvent) -> NSMenu?
+            let origMenuForFn = unsafeBitCast(origMenuForIMP, to: MenuForEventFn.self)
+            let menuForBlock: @convention(block) (AnyObject, NSEvent) -> NSMenu? = { obj, event in
+                guard Thread.isMainThread else {
+                    return origMenuForFn(obj, menuForSel, event)
+                }
+                return MainActor.assumeIsolated { () -> MainThreadBox<NSMenu?> in
+                    guard let outline = obj as? NSOutlineView,
+                          let proxy = outline.dataSource as? SFTPOutlineDataSourceProxy,
+                          let origDS = proxy.originalDataSource else {
+                        return MainThreadBox(value: origMenuForFn(obj, menuForSel, event))
+                    }
+                    let prevID = Self.activeMenuOverrideTable
+                    let prevDS = Self.activeMenuOverrideDataSource
+                    Self.activeMenuOverrideTable = ObjectIdentifier(obj)
+                    Self.activeMenuOverrideDataSource = origDS
+                    defer {
+                        Self.activeMenuOverrideTable = prevID
+                        Self.activeMenuOverrideDataSource = prevDS
+                    }
+                    return MainThreadBox(value: origMenuForFn(obj, menuForSel, event))
+                }.value
+            }
+            let newMenuForIMP = imp_implementationWithBlock(menuForBlock)
+            if !class_addMethod(cls, menuForSel, newMenuForIMP, method_getTypeEncoding(menuForMethod)) {
+                method_setImplementation(menuForMethod, newMenuForIMP)
+            }
+        }
+
+        // 3. Swizzle `getter: NSView.menu` for keyboard / VoiceOver context menus.
+        let menuSel = #selector(getter: NSView.menu)
+        if let menuMethod = class_getInstanceMethod(cls, menuSel) {
+            let origMenuIMP = method_getImplementation(menuMethod)
+            typealias MenuGetterFn = @convention(c) (AnyObject, Selector) -> NSMenu?
+            let origMenuFn = unsafeBitCast(origMenuIMP, to: MenuGetterFn.self)
+            let menuBlock: @convention(block) (AnyObject) -> NSMenu? = { obj in
+                guard Thread.isMainThread else {
+                    return origMenuFn(obj, menuSel)
+                }
+                return MainActor.assumeIsolated { () -> MainThreadBox<NSMenu?> in
+                    guard let outline = obj as? NSOutlineView,
+                          let proxy = outline.dataSource as? SFTPOutlineDataSourceProxy,
+                          let origDS = proxy.originalDataSource else {
+                        return MainThreadBox(value: origMenuFn(obj, menuSel))
+                    }
+                    let prevID = Self.activeMenuOverrideTable
+                    let prevDS = Self.activeMenuOverrideDataSource
+                    Self.activeMenuOverrideTable = ObjectIdentifier(obj)
+                    Self.activeMenuOverrideDataSource = origDS
+                    defer {
+                        Self.activeMenuOverrideTable = prevID
+                        Self.activeMenuOverrideDataSource = prevDS
+                    }
+                    return MainThreadBox(value: origMenuFn(obj, menuSel))
+                }.value
+            }
+            let newMenuIMP = imp_implementationWithBlock(menuBlock)
+            if !class_addMethod(cls, menuSel, newMenuIMP, method_getTypeEncoding(menuMethod)) {
+                method_setImplementation(menuMethod, newMenuIMP)
+            }
+        }
+    }
+}
+
 struct SFTPOutlineViewDragDropBridge: NSViewRepresentable {
     let items: [SFTPItem]
     let session: (any SSHSessionProtocol)?
@@ -596,13 +710,18 @@ struct SFTPOutlineViewDragDropBridge: NSViewRepresentable {
         }
 
         private func configure(outlineView: NSOutlineView) {
+            SFTPOutlineContextMenuBridge.installIfNeeded(for: outlineView)
             if outlineView.dataSource !== proxy {
+                let savedSelection = outlineView.selectedRowIndexes
                 if let existingProxy = outlineView.dataSource as? SFTPOutlineDataSourceProxy {
                     proxy.originalDataSource = existingProxy.originalDataSource
                 } else {
                     proxy.originalDataSource = outlineView.dataSource
                 }
                 outlineView.dataSource = proxy
+                if !savedSelection.isEmpty && outlineView.selectedRowIndexes != savedSelection {
+                    outlineView.selectRowIndexes(savedSelection, byExtendingSelection: false)
+                }
             }
             outlineView.setDraggingSourceOperationMask(.copy, forLocal: false)
             outlineView.setDraggingSourceOperationMask(.copy, forLocal: true)

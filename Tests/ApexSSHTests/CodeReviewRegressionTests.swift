@@ -2258,4 +2258,131 @@ final class CodeReviewRegressionTests: XCTestCase {
             "startAgentlessProbeLoop, executeCommand, and testConnection must all omit BatchMode=yes when App Store auth secret is present"
         )
     }
+
+    // MARK: - TC-REV-71: SFTP row context menu keeps delete/rename/chmod & batch actions while drag-drop proxy is attached
+    @MainActor
+    func testSFTPRowContextMenuPreservesDeleteAndBatchActionsWithDragDropProxy() async throws {
+        let sessionModel = Session(name: "ContextMenuGuard", host: "10.0.0.91", port: 22, username: "root")
+        let mockSession = MockSSHSession(session: sessionModel)
+        try await mockSession.connect()
+
+        let workDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tc-rev-71-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        let seededNames = ["alpha.txt", "beta.log", "gamma.conf"]
+        for name in seededNames {
+            let localSeed = workDir.appendingPathComponent(name)
+            try "content-\(name)".write(to: localSeed, atomically: true, encoding: .utf8)
+            try await mockSession.uploadFile(localURL: localSeed, remotePath: "/root/\(name)", progress: { _ in })
+        }
+
+        var path = "/root"
+        let pathBinding = Binding<String>(get: { path }, set: { path = $0 })
+        let sftpView = SFTPView(
+            currentPath: pathBinding,
+            isLinkageEnabled: .constant(false),
+            session: mockSession,
+            connectionState: .connected
+        )
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 720, height: 420),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let hostingView = NSHostingView(rootView: sftpView)
+        window.contentView = hostingView
+        window.makeKeyAndOrderFront(nil)
+        defer {
+            window.contentView = nil
+            window.orderOut(nil)
+        }
+
+        func findSFTPOutlineView(in view: NSView) -> NSOutlineView? {
+            if let ov = view as? NSOutlineView, ov.tableColumns.count == 4 { return ov }
+            for child in view.subviews {
+                if let found = findSFTPOutlineView(in: child) { return found }
+            }
+            return nil
+        }
+
+        let deadline = Date().addingTimeInterval(3.0)
+        var outlineView: NSOutlineView?
+        while Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+            hostingView.layoutSubtreeIfNeeded()
+            if let ov = findSFTPOutlineView(in: hostingView),
+               ov.numberOfRows >= 3,
+               ov.dataSource is SFTPOutlineDataSourceProxy {
+                outlineView = ov
+                break
+            }
+        }
+
+        let ov = try XCTUnwrap(outlineView, "Mounted SFTPView must attach SFTPOutlineDataSourceProxy to 4-column NSOutlineView")
+        let proxy = try XCTUnwrap(ov.dataSource as? SFTPOutlineDataSourceProxy)
+        let fileRows = proxy.items.enumerated().compactMap { index, item -> Int? in
+            item.isModifiableRemoteItem && index < ov.numberOfRows ? index : nil
+        }
+        XCTAssertGreaterThanOrEqual(fileRows.count, 2, "Expected at least 2 modifiable file rows in /root, got \(proxy.items.map(\.name))")
+        let fileRow1 = fileRows[0]
+        let fileRow2 = fileRows[1]
+
+        func resolveContextMenu(at pointInTable: NSPoint) -> (resolvedView: NSView?, itemTitles: [String]) {
+            let winPoint = ov.convert(pointInTable, to: nil)
+            guard let event = NSEvent.mouseEvent(
+                with: .rightMouseDown,
+                location: winPoint,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1
+            ) else {
+                return (nil, [])
+            }
+            let hitView = hostingView.hitTest(hostingView.convert(winPoint, from: nil))
+            var current: NSView? = hitView
+            while let view = current {
+                if let menu = view.menu(for: event) {
+                    menu.delegate?.menuNeedsUpdate?(menu)
+                    let titles = menu.items.compactMap { $0.isSeparatorItem ? nil : $0.title }
+                    return (view, titles)
+                }
+                current = view.superview
+            }
+            return (nil, [])
+        }
+
+        // 1. Single file row right-click resolves to SwiftUI table's row menu with delete/rename/chmod
+        let row1Rect = ov.rect(ofRow: fileRow1)
+        let singleResult = resolveContextMenu(at: NSPoint(x: 40, y: row1Rect.midY))
+        XCTAssertTrue(singleResult.resolvedView === ov, "Single file row right-click must resolve on the NSOutlineView itself")
+        XCTAssertTrue(singleResult.itemTitles.contains("删除"), "Expected '删除' in single file context menu, got: \(singleResult.itemTitles)")
+        XCTAssertTrue(singleResult.itemTitles.contains("重命名..."), "Expected '重命名...' in single file context menu, got: \(singleResult.itemTitles)")
+        XCTAssertTrue(singleResult.itemTitles.contains("修改权限 (chmod)..."), "Expected '修改权限 (chmod)...' in single file context menu, got: \(singleResult.itemTitles)")
+        XCTAssertFalse(singleResult.itemTitles.contains("新建文件夹"), "File row right-click must not fall through to the empty-area menu")
+
+        // 2. Multi-select batch right-click shows batch delete and preserves selection
+        let multiSelection = IndexSet([fileRow1, fileRow2])
+        ov.selectRowIndexes(multiSelection, byExtendingSelection: false)
+        let batchResult = resolveContextMenu(at: NSPoint(x: 40, y: row1Rect.midY))
+        XCTAssertTrue(batchResult.resolvedView === ov, "Multi-selected row right-click must resolve on the NSOutlineView itself")
+        XCTAssertTrue(batchResult.itemTitles.contains("删除选中的 2 个项目"), "Expected '删除选中的 2 个项目' in batch context menu, got: \(batchResult.itemTitles)")
+        XCTAssertEqual(ov.selectedRowIndexes, multiSelection, "Resolving row context menu must preserve multi-selection")
+
+        // 3. Empty area right-click below rows still exposes folder creation and refresh actions
+        let emptyResult = resolveContextMenu(at: NSPoint(x: 40, y: ov.bounds.maxY - 8))
+        XCTAssertTrue(emptyResult.itemTitles.contains("新建文件夹"), "Expected '新建文件夹' in empty-area context menu, got: \(emptyResult.itemTitles)")
+        XCTAssertTrue(emptyResult.itemTitles.contains("刷新目录"), "Expected '刷新目录' in empty-area context menu, got: \(emptyResult.itemTitles)")
+
+        // 4. Drag-and-drop proxy must remain attached
+        XCTAssertTrue(ov.dataSource is SFTPOutlineDataSourceProxy, "SFTPOutlineDataSourceProxy must remain attached after context menu resolution")
+    }
 }

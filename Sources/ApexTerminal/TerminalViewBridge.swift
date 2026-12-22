@@ -16,6 +16,8 @@ public struct TerminalRepresentable: NSViewRepresentable {
     public var multilinePasteGuardEnabled: Bool = true
     public var prodPasteGuardEnabled: Bool = true
     public var isProductionEnvironment: Bool = false
+    public var onCloseCurrentSession: (() -> Void)? = nil
+    public var onCloseAllSessions: (() -> Void)? = nil
     public let onInput: (Data) -> Void
     
     public init(
@@ -30,6 +32,8 @@ public struct TerminalRepresentable: NSViewRepresentable {
         multilinePasteGuardEnabled: Bool = true,
         prodPasteGuardEnabled: Bool = true,
         isProductionEnvironment: Bool = false,
+        onCloseCurrentSession: (() -> Void)? = nil,
+        onCloseAllSessions: (() -> Void)? = nil,
         onInput: @escaping (Data) -> Void
     ) {
         self.ringBuffer = ringBuffer
@@ -43,6 +47,8 @@ public struct TerminalRepresentable: NSViewRepresentable {
         self.multilinePasteGuardEnabled = multilinePasteGuardEnabled
         self.prodPasteGuardEnabled = prodPasteGuardEnabled
         self.isProductionEnvironment = isProductionEnvironment
+        self.onCloseCurrentSession = onCloseCurrentSession
+        self.onCloseAllSessions = onCloseAllSessions
         self.onInput = onInput
     }
     
@@ -60,6 +66,8 @@ public struct TerminalRepresentable: NSViewRepresentable {
         scrollView.terminalView.onResize = onResize
         scrollView.terminalView.onFileDrop = onFileDrop
         scrollView.terminalView.onFocus = onFocus
+        scrollView.terminalView.onCloseCurrentSession = onCloseCurrentSession
+        scrollView.terminalView.onCloseAllSessions = onCloseAllSessions
         context.coordinator.scrollView = scrollView
         context.coordinator.wasFocused = isFocused
         
@@ -106,6 +114,8 @@ public struct TerminalRepresentable: NSViewRepresentable {
         terminal.onResize = onResize
         terminal.onFileDrop = onFileDrop
         terminal.onFocus = onFocus
+        terminal.onCloseCurrentSession = onCloseCurrentSession
+        terminal.onCloseAllSessions = onCloseAllSessions
         
         ringBuffer.onUpdate = { [weak nsView] in
             nsView?.terminalView.scheduleRefresh()
@@ -878,6 +888,8 @@ public final class NativeTerminalView: NSTextView {
     public var onResize: ((Int, Int) -> Void)?
     public var onFileDrop: ((URL) -> Void)?
     public var onFocus: (() -> Void)? = nil
+    public var onCloseCurrentSession: (() -> Void)? = nil
+    public var onCloseAllSessions: (() -> Void)? = nil
     
     private var lastReportedDimensions: (cols: Int, rows: Int)? = nil
     private var renderedScreenRows: [NSAttributedString]?
@@ -3295,6 +3307,28 @@ public final class NativeTerminalView: NSTextView {
         let clearItem = NSMenuItem(title: "清屏 (Clear Screen)", action: #selector(clearScreenMenuAction(_:)), keyEquivalent: "k")
         clearItem.target = self
         menu.addItem(clearItem)
+
+        if onCloseCurrentSession != nil || onCloseAllSessions != nil {
+            menu.addItem(NSMenuItem.separator())
+            if onCloseCurrentSession != nil {
+                let closeCurrentItem = NSMenuItem(
+                    title: L10n.menuCloseCurrentSession,
+                    action: #selector(closeCurrentSessionMenuAction(_:)),
+                    keyEquivalent: ""
+                )
+                closeCurrentItem.target = self
+                menu.addItem(closeCurrentItem)
+            }
+            if onCloseAllSessions != nil {
+                let closeAllItem = NSMenuItem(
+                    title: L10n.menuCloseAllSessions,
+                    action: #selector(closeAllSessionsMenuAction(_:)),
+                    keyEquivalent: ""
+                )
+                closeAllItem.target = self
+                menu.addItem(closeAllItem)
+            }
+        }
         
         return menu
     }
@@ -3337,6 +3371,14 @@ public final class NativeTerminalView: NSTextView {
     
     @objc private func copyMenuAction(_ sender: Any?) {
         copySelectionToPasteboardIfAny()
+    }
+
+    @objc private func closeCurrentSessionMenuAction(_ sender: Any?) {
+        onCloseCurrentSession?()
+    }
+
+    @objc private func closeAllSessionsMenuAction(_ sender: Any?) {
+        onCloseAllSessions?()
     }
     
     @objc private func pasteMenuAction(_ sender: Any?) {

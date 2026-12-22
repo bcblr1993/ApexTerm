@@ -236,7 +236,7 @@ public enum ApexShortcutRegistry {
             actionKey: .tabContextMenu,
             category: .tabs,
             title: "标签右键菜单",
-            description: "重命名会话、复制会话、分屏、关闭其他/右侧标签",
+            description: "重命名会话、复制会话、分屏、关闭当前/左侧/右侧/其他/所有会话",
             keys: ["标签右键"],
             isKeyboardShortcut: false
         ),

@@ -546,4 +546,34 @@ final class TerminalCopyAndContextMenuTests: XCTestCase {
         XCTAssertEqual(cjkBuffer.currentActiveLine, "中")
         XCTAssertEqual(cjkBuffer.cursorColumn, 2)
     }
+
+    @MainActor
+    func testContextMenuIncludesCloseSessionActionsWhenCallbacksConfigured() throws {
+        let view = NativeTerminalView()
+        let dummyEvent = NSEvent()
+
+        // Without callbacks configured, close-session items must be omitted for backwards compatibility
+        let menuWithoutCallbacks = try XCTUnwrap(view.menu(for: dummyEvent))
+        XCTAssertNil(menuWithoutCallbacks.items.first(where: { $0.title == L10n.menuCloseCurrentSession }))
+        XCTAssertNil(menuWithoutCallbacks.items.first(where: { $0.title == L10n.menuCloseAllSessions }))
+
+        var closeCurrentTriggered = 0
+        var closeAllTriggered = 0
+        view.onCloseCurrentSession = { closeCurrentTriggered += 1 }
+        view.onCloseAllSessions = { closeAllTriggered += 1 }
+
+        let menuWithCallbacks = try XCTUnwrap(view.menu(for: dummyEvent))
+        let closeCurrentItem = try XCTUnwrap(menuWithCallbacks.items.first(where: { $0.title == L10n.menuCloseCurrentSession }))
+        let closeAllItem = try XCTUnwrap(menuWithCallbacks.items.first(where: { $0.title == L10n.menuCloseAllSessions }))
+
+        if let action = closeCurrentItem.action {
+            _ = view.perform(action, with: closeCurrentItem)
+        }
+        if let action = closeAllItem.action {
+            _ = view.perform(action, with: closeAllItem)
+        }
+
+        XCTAssertEqual(closeCurrentTriggered, 1)
+        XCTAssertEqual(closeAllTriggered, 1)
+    }
 }

@@ -215,6 +215,60 @@ final class TitlebarZoomAndUIRegressionTests: XCTestCase {
         window.orderOut(nil)
     }
 
+    func testWorkspaceMultiTabTitlebarCloseMenuKeepsTrailingAlignment() {
+        func makeTab(_ name: String) -> TerminalTabItem {
+            let session = Session(name: name, host: "10.0.0.1", port: 22, username: "qa")
+            let client = MockSSHSession(session: session)
+            return TerminalTabItem(session: session, sshClient: client)
+        }
+
+        let tabA = makeTab("A")
+        let tabB = makeTab("B")
+        let tabC = makeTab("C")
+        let tabs = [tabA, tabB, tabC]
+        defer {
+            for tab in tabs {
+                tab.tearDown()
+            }
+        }
+
+        let store = SessionStore()
+        store.sessions = tabs.map(\.session)
+        let workspace = WorkspaceView(
+            store: store,
+            activeTabs: .constant(tabs),
+            selectedTabId: .constant(tabB.id)
+        )
+        let host = NSHostingView(rootView: workspace.apexTheme())
+        let window = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 960, height: 640),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.toolbarStyle = .unifiedCompact
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+
+        XCTAssertEqual(window.title, "B", "Window title should stay synchronized with the selected tab")
+        for item in window.toolbar?.items ?? [] {
+            if let view = item.view, view.window === window {
+                let frameInWindow = view.convert(view.bounds, to: nil)
+                XCTAssertGreaterThan(
+                    frameInWindow.midX,
+                    window.frame.width * 0.4,
+                    "Toolbar item \(item.itemIdentifier.rawValue) must remain on the trailing side of the titlebar"
+                )
+            }
+        }
+        window.toolbar = nil
+        window.contentView = nil
+        window.close()
+    }
+
     func testSidebarAndDetailViewDesignSystem16ptGrid() {
         XCTAssertEqual(ApexStyle.s4, 16, "ApexStyle.s4 must be standardized to 16pt")
         XCTAssertEqual(ApexStyle.badgeRadius, 4)

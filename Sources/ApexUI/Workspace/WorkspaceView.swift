@@ -65,6 +65,10 @@ public struct WorkspaceView: View {
     public static let executeSnippetNotification = NSNotification.Name("ExecuteSnippetInWorkspace")
     public static let clearTerminalScreenNotification = Notification.Name("ApexTermClearTerminalScreen")
     public static let requestCloseCurrentTabNotification = Notification.Name("ApexTermRequestCloseCurrentTab")
+    public static let requestCloseAllTabsNotification = Notification.Name("ApexTermRequestCloseAllTabs")
+    public static let requestCloseTabsToTheLeftNotification = Notification.Name("ApexTermRequestCloseTabsToTheLeft")
+    public static let requestCloseTabsToTheRightNotification = Notification.Name("ApexTermRequestCloseTabsToTheRight")
+    public static let requestCloseOtherTabsNotification = Notification.Name("ApexTermRequestCloseOtherTabs")
     public static let toggleSFTPNotification = Notification.Name("TriggerToggleSFTP")
     public static let toggleBroadcastBarNotification = Notification.Name("TriggerToggleBroadcastBar")
     
@@ -103,12 +107,14 @@ public struct WorkspaceView: View {
     enum PendingCloseRequest {
         case closeTab(TerminalTabItem, String, TabCloseGuardSummary)
         case closeOtherTabs(TerminalTabItem, TabCloseGuardSummary)
+        case closeTabsToTheLeft(TerminalTabItem, TabCloseGuardSummary)
         case closeTabsToTheRight(TerminalTabItem, TabCloseGuardSummary)
+        case closeAllTabs(TabCloseGuardSummary)
         case closePane(TerminalTabItem, UUID, TabCloseGuardSummary)
 
         var summary: TabCloseGuardSummary {
             switch self {
-            case .closeTab(_, _, let s), .closeOtherTabs(_, let s), .closeTabsToTheRight(_, let s), .closePane(_, _, let s):
+            case .closeTab(_, _, let s), .closeOtherTabs(_, let s), .closeTabsToTheLeft(_, let s), .closeTabsToTheRight(_, let s), .closeAllTabs(let s), .closePane(_, _, let s):
                 return s
             }
         }
@@ -117,10 +123,36 @@ public struct WorkspaceView: View {
             switch self {
             case .closeTab(_, let tabTitle, _): return "确认关闭标签页「\(tabTitle)」？"
             case .closeOtherTabs: return "确认关闭其他标签页？"
+            case .closeTabsToTheLeft: return "确认关闭左侧会话？"
             case .closeTabsToTheRight: return "确认关闭右侧标签页？"
+            case .closeAllTabs: return "确认关闭所有打开会话？"
             case .closePane: return "确认关闭当前分屏窗格？"
             }
         }
+    }
+
+    public static func tabsToTheLeft(of tabID: UUID, in tabs: [TerminalTabItem]) -> [TerminalTabItem] {
+        guard let idx = tabs.firstIndex(where: { $0.id == tabID }), idx > 0 else { return [] }
+        return Array(tabs.prefix(upTo: idx))
+    }
+
+    public static func tabsToTheRight(of tabID: UUID, in tabs: [TerminalTabItem]) -> [TerminalTabItem] {
+        guard let idx = tabs.firstIndex(where: { $0.id == tabID }), idx + 1 < tabs.count else { return [] }
+        return Array(tabs.suffix(from: idx + 1))
+    }
+
+    public static func otherTabs(excluding tabID: UUID, in tabs: [TerminalTabItem]) -> [TerminalTabItem] {
+        tabs.filter { $0.id != tabID }
+    }
+
+    public static func hasTabsToTheLeft(of tabID: UUID, in tabs: [TerminalTabItem]) -> Bool {
+        guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return false }
+        return idx > 0
+    }
+
+    public static func hasTabsToTheRight(of tabID: UUID, in tabs: [TerminalTabItem]) -> Bool {
+        guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return false }
+        return idx + 1 < tabs.count
     }
 
     /// Selects at most one connected pane per tab so split panes never receive duplicate broadcast input.
@@ -297,8 +329,13 @@ public struct WorkspaceView: View {
                                         },
                                         onSplitVertical: { tab.split(mode: .vertical) },
                                         onSplitHorizontal: { tab.split(mode: .horizontal) },
+                                        canCloseLeft: Self.hasTabsToTheLeft(of: tab.id, in: activeTabs),
+                                        canCloseRight: Self.hasTabsToTheRight(of: tab.id, in: activeTabs),
+                                        canCloseOthers: activeTabs.count > 1,
+                                        onCloseLeft: { closeTabsToTheLeft(tab) },
                                         onCloseOthers: { closeOtherTabs(tab) },
-                                        onCloseRight: { closeTabsToTheRight(tab) }
+                                        onCloseRight: { closeTabsToTheRight(tab) },
+                                        onCloseAll: { closeAllTabs() }
                                     )
                                     .id(tab.id)
                                 }
@@ -606,6 +643,20 @@ public struct WorkspaceView: View {
             let s = resolvedSession(for: tab)
             return s.isLocal ? "本机 Shell (\(s.username))" : "\(s.username)@\(s.host)"
         } ?? "SSH 与文件工作台")
+        .toolbarTitleMenu {
+            if let tab = currentTab {
+                WorkspaceCloseSessionMenuItems(
+                    canCloseLeft: Self.hasTabsToTheLeft(of: tab.id, in: activeTabs),
+                    canCloseRight: Self.hasTabsToTheRight(of: tab.id, in: activeTabs),
+                    canCloseOthers: activeTabs.count > 1,
+                    onCloseCurrent: { closeTab(tab) },
+                    onCloseLeft: { closeTabsToTheLeft(tab) },
+                    onCloseRight: { closeTabsToTheRight(tab) },
+                    onCloseOthers: { closeOtherTabs(tab) },
+                    onCloseAll: { closeAllTabs() }
+                )
+            }
+        }
         .onAppear {
             Self.syncActiveTabs(activeTabs, with: store.sessions)
             DesktopNotificationManager.shared.trackedActiveTabID = currentTab?.id
@@ -688,6 +739,22 @@ public struct WorkspaceView: View {
         .onReceive(NotificationCenter.default.publisher(for: Self.requestCloseCurrentTabNotification)) { _ in
             guard !AppLockManager.shared.isLocked else { return }
             closeCurrentTabOrPane()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Self.requestCloseAllTabsNotification)) { _ in
+            guard !AppLockManager.shared.isLocked else { return }
+            closeAllTabs()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Self.requestCloseTabsToTheLeftNotification)) { _ in
+            guard !AppLockManager.shared.isLocked, let current = currentTab else { return }
+            closeTabsToTheLeft(current)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Self.requestCloseTabsToTheRightNotification)) { _ in
+            guard !AppLockManager.shared.isLocked, let current = currentTab else { return }
+            closeTabsToTheRight(current)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Self.requestCloseOtherTabsNotification)) { _ in
+            guard !AppLockManager.shared.isLocked, let current = currentTab else { return }
+            closeOtherTabs(current)
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("ApexTermOpenNewSessionModal"))) { _ in
             guard !AppLockManager.shared.isLocked else { return }
@@ -986,6 +1053,17 @@ public struct WorkspaceView: View {
                 }
                 .help("复制此会话到新标签页 (⌘T)")
                 WorkspaceSplitToolbarMenu(tab: tab)
+
+                WorkspaceCloseSessionToolbarMenu(
+                    canCloseLeft: Self.hasTabsToTheLeft(of: tab.id, in: activeTabs),
+                    canCloseRight: Self.hasTabsToTheRight(of: tab.id, in: activeTabs),
+                    canCloseOthers: activeTabs.count > 1,
+                    onCloseCurrent: { closeTab(tab) },
+                    onCloseLeft: { closeTabsToTheLeft(tab) },
+                    onCloseRight: { closeTabsToTheRight(tab) },
+                    onCloseOthers: { closeOtherTabs(tab) },
+                    onCloseAll: { closeAllTabs() }
+                )
                 
                 Button(action: { isTunnelModalPresented = true }) {
                     Label("端口转发", systemImage: "arrow.triangle.swap")
@@ -1820,7 +1898,13 @@ private struct PaneContainerView: View {
                     },
                     multilinePasteGuardEnabled: themeSettings.multilinePasteGuardEnabled,
                     prodPasteGuardEnabled: themeSettings.prodPasteGuardEnabled,
-                    isProductionEnvironment: pane.session.environmentTier == .prod
+                    isProductionEnvironment: pane.session.environmentTier == .prod,
+                    onCloseCurrentSession: {
+                        NotificationCenter.default.post(name: WorkspaceView.requestCloseCurrentTabNotification, object: nil)
+                    },
+                    onCloseAllSessions: {
+                        NotificationCenter.default.post(name: WorkspaceView.requestCloseAllTabsNotification, object: nil)
+                    }
                 ) { inputData in
                     WorkspaceView.dispatchInputPayload(
                         inputData,

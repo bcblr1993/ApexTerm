@@ -471,7 +471,7 @@ extension WorkspaceView {
     }
     
     func closeOtherTabs(_ tab: TerminalTabItem) {
-        let toClose = activeTabs.filter { $0.id != tab.id }
+        let toClose = Self.otherTabs(excluding: tab.id, in: activeTabs)
         guard !toClose.isEmpty else { return }
         let summary = Self.closeGuardSummary(
             for: toClose,
@@ -483,10 +483,23 @@ extension WorkspaceView {
             performCloseOtherTabs(tab)
         }
     }
+
+    func closeTabsToTheLeft(_ tab: TerminalTabItem) {
+        let toClose = Self.tabsToTheLeft(of: tab.id, in: activeTabs)
+        guard !toClose.isEmpty else { return }
+        let summary = Self.closeGuardSummary(
+            for: toClose,
+            externalEditSessions: ExternalEditSessionManager.shared.activeSessions
+        )
+        if summary.requiresConfirmation {
+            pendingCloseRequest = .closeTabsToTheLeft(tab, summary)
+        } else {
+            performCloseTabsToTheLeft(tab)
+        }
+    }
     
     func closeTabsToTheRight(_ tab: TerminalTabItem) {
-        guard let idx = activeTabs.firstIndex(where: { $0.id == tab.id }) else { return }
-        let toClose = Array(activeTabs.suffix(from: idx + 1))
+        let toClose = Self.tabsToTheRight(of: tab.id, in: activeTabs)
         guard !toClose.isEmpty else { return }
         let summary = Self.closeGuardSummary(
             for: toClose,
@@ -499,14 +512,31 @@ extension WorkspaceView {
         }
     }
 
+    func closeAllTabs() {
+        guard !activeTabs.isEmpty else { return }
+        let summary = Self.closeGuardSummary(
+            for: activeTabs,
+            externalEditSessions: ExternalEditSessionManager.shared.activeSessions
+        )
+        if summary.requiresConfirmation {
+            pendingCloseRequest = .closeAllTabs(summary)
+        } else {
+            performCloseAllTabs()
+        }
+    }
+
     func executePendingClose(_ req: PendingCloseRequest) {
         switch req {
         case .closeTab(let tab, _, _):
             performCloseTab(tab)
         case .closeOtherTabs(let tab, _):
             performCloseOtherTabs(tab)
+        case .closeTabsToTheLeft(let tab, _):
+            performCloseTabsToTheLeft(tab)
         case .closeTabsToTheRight(let tab, _):
             performCloseTabsToTheRight(tab)
+        case .closeAllTabs:
+            performCloseAllTabs()
         case .closePane(let tab, let paneID, _):
             tab.closePane(id: paneID)
         }
@@ -521,7 +551,7 @@ extension WorkspaceView {
     }
 
     func performCloseOtherTabs(_ tab: TerminalTabItem) {
-        let toClose = activeTabs.filter { $0.id != tab.id }
+        let toClose = Self.otherTabs(excluding: tab.id, in: activeTabs)
         for t in toClose {
             t.tearDown()
         }
@@ -529,8 +559,20 @@ extension WorkspaceView {
         selectedTabId = tab.id
     }
 
+    func performCloseTabsToTheLeft(_ tab: TerminalTabItem) {
+        guard let idx = activeTabs.firstIndex(where: { $0.id == tab.id }), idx > 0 else { return }
+        let toClose = Array(activeTabs.prefix(upTo: idx))
+        for t in toClose {
+            t.tearDown()
+        }
+        activeTabs.removeSubrange(0..<idx)
+        if !activeTabs.contains(where: { $0.id == selectedTabId }) {
+            selectedTabId = tab.id
+        }
+    }
+
     func performCloseTabsToTheRight(_ tab: TerminalTabItem) {
-        guard let idx = activeTabs.firstIndex(where: { $0.id == tab.id }) else { return }
+        guard let idx = activeTabs.firstIndex(where: { $0.id == tab.id }), idx + 1 < activeTabs.count else { return }
         let toClose = Array(activeTabs.suffix(from: idx + 1))
         for t in toClose {
             t.tearDown()
@@ -539,6 +581,18 @@ extension WorkspaceView {
         if !activeTabs.contains(where: { $0.id == selectedTabId }) {
             selectedTabId = tab.id
         }
+    }
+
+    func performCloseAllTabs() {
+        let toClose = activeTabs
+        for t in toClose {
+            t.tearDown()
+        }
+        activeTabs.removeAll()
+        selectedTabId = nil
+        isBroadcastActive = false
+        isBroadcastBarVisible = false
+        includedBroadcastTabIDs.removeAll()
     }
     
     public func selectNextTab() {

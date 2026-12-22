@@ -2385,4 +2385,77 @@ final class CodeReviewRegressionTests: XCTestCase {
         // 4. Drag-and-drop proxy must remain attached
         XCTAssertTrue(ov.dataSource is SFTPOutlineDataSourceProxy, "SFTPOutlineDataSourceProxy must remain attached after context menu resolution")
     }
+
+    // MARK: - TC-REV-72: Workspace close left/right/others/all helpers, close guard, and titlebar toolbar layout
+    @MainActor
+    func testWorkspaceTabCloseTargetsLeftRightOthersAndCloseGuardAll() {
+        func makeTab(_ name: String) -> TerminalTabItem {
+            let session = Session(name: name, host: "10.0.0.1", port: 22, username: "qa")
+            let client = MockSSHSession(session: session)
+            return TerminalTabItem(session: session, sshClient: client)
+        }
+
+        let tabA = makeTab("A")
+        let tabB = makeTab("B")
+        let tabC = makeTab("C")
+        let tabs = [tabA, tabB, tabC]
+        defer {
+            for tab in tabs {
+                tab.tearDown()
+            }
+        }
+        let unknownID = UUID()
+
+        // First tab (A)
+        XCTAssertTrue(WorkspaceView.tabsToTheLeft(of: tabA.id, in: tabs).isEmpty)
+        XCTAssertFalse(WorkspaceView.hasTabsToTheLeft(of: tabA.id, in: tabs))
+        XCTAssertEqual(WorkspaceView.tabsToTheRight(of: tabA.id, in: tabs).map(\.id), [tabB.id, tabC.id])
+        XCTAssertTrue(WorkspaceView.hasTabsToTheRight(of: tabA.id, in: tabs))
+        XCTAssertEqual(WorkspaceView.otherTabs(excluding: tabA.id, in: tabs).map(\.id), [tabB.id, tabC.id])
+
+        // Middle tab (B)
+        XCTAssertEqual(WorkspaceView.tabsToTheLeft(of: tabB.id, in: tabs).map(\.id), [tabA.id])
+        XCTAssertTrue(WorkspaceView.hasTabsToTheLeft(of: tabB.id, in: tabs))
+        XCTAssertEqual(WorkspaceView.tabsToTheRight(of: tabB.id, in: tabs).map(\.id), [tabC.id])
+        XCTAssertTrue(WorkspaceView.hasTabsToTheRight(of: tabB.id, in: tabs))
+        XCTAssertEqual(WorkspaceView.otherTabs(excluding: tabB.id, in: tabs).map(\.id), [tabA.id, tabC.id])
+
+        // Last tab (C)
+        XCTAssertEqual(WorkspaceView.tabsToTheLeft(of: tabC.id, in: tabs).map(\.id), [tabA.id, tabB.id])
+        XCTAssertTrue(WorkspaceView.hasTabsToTheLeft(of: tabC.id, in: tabs))
+        XCTAssertTrue(WorkspaceView.tabsToTheRight(of: tabC.id, in: tabs).isEmpty)
+        XCTAssertFalse(WorkspaceView.hasTabsToTheRight(of: tabC.id, in: tabs))
+        XCTAssertEqual(WorkspaceView.otherTabs(excluding: tabC.id, in: tabs).map(\.id), [tabA.id, tabB.id])
+
+        // Single tab
+        XCTAssertFalse(WorkspaceView.hasTabsToTheLeft(of: tabA.id, in: [tabA]))
+        XCTAssertFalse(WorkspaceView.hasTabsToTheRight(of: tabA.id, in: [tabA]))
+        XCTAssertTrue(WorkspaceView.otherTabs(excluding: tabA.id, in: [tabA]).isEmpty)
+
+        // Unknown tab ID
+        XCTAssertTrue(WorkspaceView.tabsToTheLeft(of: unknownID, in: tabs).isEmpty)
+        XCTAssertTrue(WorkspaceView.tabsToTheRight(of: unknownID, in: tabs).isEmpty)
+        XCTAssertFalse(WorkspaceView.hasTabsToTheLeft(of: unknownID, in: tabs))
+        XCTAssertFalse(WorkspaceView.hasTabsToTheRight(of: unknownID, in: tabs))
+
+        // Close guard detects live alternate-screen TUI or in-flight command when closing left / right / all tabs
+        if let paneA = tabA.panes.first {
+            paneA.connectionState = .connected
+            paneA.ringBuffer.appendStream("\u{1B}[?1049h")
+        }
+        XCTAssertTrue(WorkspaceView.closeGuardSummary(for: WorkspaceView.tabsToTheLeft(of: tabB.id, in: tabs), externalEditSessions: []).requiresConfirmation)
+        XCTAssertEqual(WorkspaceView.closeGuardSummary(for: tabs, externalEditSessions: []).liveTUICount, 1)
+        XCTAssertFalse(WorkspaceView.closeGuardSummary(for: WorkspaceView.tabsToTheRight(of: tabB.id, in: tabs), externalEditSessions: []).requiresConfirmation)
+
+        if let paneC = tabC.panes.first {
+            paneC.connectionState = .connected
+            paneC.ringBuffer.appendStream("\u{1B}]133;C;sleep 60\u{07}")
+        }
+        let rightGuard = WorkspaceView.closeGuardSummary(for: WorkspaceView.tabsToTheRight(of: tabB.id, in: tabs), externalEditSessions: [])
+        XCTAssertTrue(rightGuard.requiresConfirmation)
+        XCTAssertEqual(rightGuard.runningCommandCount, 1)
+        let allGuard = WorkspaceView.closeGuardSummary(for: tabs, externalEditSessions: [])
+        XCTAssertEqual(allGuard.liveTUICount, 1)
+        XCTAssertEqual(allGuard.runningCommandCount, 1)
+    }
 }

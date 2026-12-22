@@ -576,6 +576,42 @@ struct ApexTermApp: App {
                     NotificationCenter.default.post(name: WorkspaceView.requestCloseCurrentTabNotification, object: nil)
                 }
                 .disabled(lockManager.isLocked || !activeTabs.contains(where: { $0.id == selectedTabId }))
+
+                let selectedIdx = activeTabs.firstIndex(where: { $0.id == selectedTabId })
+                Menu(L10n.menuCloseSessionsSubmenu) {
+                    Button(L10n.menuCloseCurrentSession) {
+                        guard !lockManager.isLocked else { return }
+                        NotificationCenter.default.post(name: WorkspaceView.requestCloseCurrentTabNotification, object: nil)
+                    }
+                    .disabled(lockManager.isLocked || selectedIdx == nil)
+
+                    Button(L10n.menuCloseLeftSessions) {
+                        guard !lockManager.isLocked else { return }
+                        NotificationCenter.default.post(name: WorkspaceView.requestCloseTabsToTheLeftNotification, object: nil)
+                    }
+                    .disabled(lockManager.isLocked || (selectedIdx ?? 0) <= 0)
+
+                    Button(L10n.menuCloseRightSessions) {
+                        guard !lockManager.isLocked else { return }
+                        NotificationCenter.default.post(name: WorkspaceView.requestCloseTabsToTheRightNotification, object: nil)
+                    }
+                    .disabled(lockManager.isLocked || selectedIdx == nil || (selectedIdx ?? 0) >= activeTabs.count - 1)
+
+                    Button(L10n.menuCloseOtherSessions) {
+                        guard !lockManager.isLocked else { return }
+                        NotificationCenter.default.post(name: WorkspaceView.requestCloseOtherTabsNotification, object: nil)
+                    }
+                    .disabled(lockManager.isLocked || activeTabs.count <= 1 || selectedIdx == nil)
+
+                    Divider()
+
+                    Button(L10n.menuCloseAllSessions) {
+                        guard !lockManager.isLocked else { return }
+                        NotificationCenter.default.post(name: WorkspaceView.requestCloseAllTabsNotification, object: nil)
+                    }
+                    .disabled(lockManager.isLocked || activeTabs.isEmpty)
+                }
+                .disabled(lockManager.isLocked || activeTabs.isEmpty)
                 
                 Divider()
                 

@@ -37,6 +37,84 @@ struct WorkspaceSplitToolbarMenu: View {
     }
 }
 
+struct WorkspaceCloseSessionMenuItems: View {
+    let canCloseLeft: Bool
+    let canCloseRight: Bool
+    let canCloseOthers: Bool
+    let onCloseCurrent: () -> Void
+    let onCloseLeft: () -> Void
+    let onCloseRight: () -> Void
+    let onCloseOthers: () -> Void
+    let onCloseAll: () -> Void
+
+    var body: some View {
+        Button {
+            onCloseCurrent()
+        } label: {
+            Label("\(L10n.menuCloseCurrentSession) (⌘W)", systemImage: "xmark")
+        }
+
+        Button {
+            onCloseLeft()
+        } label: {
+            Label(L10n.menuCloseLeftSessions, systemImage: "arrow.left.to.line")
+        }
+        .disabled(!canCloseLeft)
+
+        Button {
+            onCloseRight()
+        } label: {
+            Label(L10n.menuCloseRightSessions, systemImage: "arrow.right.to.line")
+        }
+        .disabled(!canCloseRight)
+
+        Button {
+            onCloseOthers()
+        } label: {
+            Label(L10n.menuCloseOtherSessions, systemImage: "xmark.circle")
+        }
+        .disabled(!canCloseOthers)
+
+        Divider()
+
+        Button(role: .destructive) {
+            onCloseAll()
+        } label: {
+            Label(L10n.menuCloseAllSessions, systemImage: "xmark.circle.fill")
+        }
+    }
+}
+
+struct WorkspaceCloseSessionToolbarMenu: View {
+    let canCloseLeft: Bool
+    let canCloseRight: Bool
+    let canCloseOthers: Bool
+    let onCloseCurrent: () -> Void
+    let onCloseLeft: () -> Void
+    let onCloseRight: () -> Void
+    let onCloseOthers: () -> Void
+    let onCloseAll: () -> Void
+
+    var body: some View {
+        Menu {
+            WorkspaceCloseSessionMenuItems(
+                canCloseLeft: canCloseLeft,
+                canCloseRight: canCloseRight,
+                canCloseOthers: canCloseOthers,
+                onCloseCurrent: onCloseCurrent,
+                onCloseLeft: onCloseLeft,
+                onCloseRight: onCloseRight,
+                onCloseOthers: onCloseOthers,
+                onCloseAll: onCloseAll
+            )
+        } label: {
+            Label(L10n.menuCloseSessionsSubmenu, systemImage: "xmark.square")
+        }
+        .menuIndicator(.hidden)
+        .help("关闭当前 / 左侧 / 右侧 / 其他 / 所有打开会话")
+    }
+}
+
 struct WorkspaceMetricsToolbarHost: View {
     @ObservedObject var tab: TerminalTabItem
     let presentation: MetricsDetailPresentation
@@ -1100,8 +1178,13 @@ struct TabButton: View {
     let onReconnect: () -> Void
     let onSplitVertical: () -> Void
     let onSplitHorizontal: () -> Void
+    let canCloseLeft: Bool
+    let canCloseRight: Bool
+    let canCloseOthers: Bool
+    let onCloseLeft: () -> Void
     let onCloseOthers: () -> Void
     let onCloseRight: () -> Void
+    let onCloseAll: () -> Void
     
     @State private var isHovered: Bool = false
     @State private var isCloseHovered: Bool = false
@@ -1257,23 +1340,16 @@ struct TabButton: View {
             
             Divider()
             
-            Button(role: .destructive) {
-                onClose()
-            } label: {
-                Label("关闭标签页 (⌘W)", systemImage: "xmark")
-            }
-            
-            Button {
-                onCloseOthers()
-            } label: {
-                Label("关闭其他标签页", systemImage: "xmark.circle")
-            }
-            
-            Button {
-                onCloseRight()
-            } label: {
-                Label("关闭右侧标签页", systemImage: "arrow.right.to.line")
-            }
+            WorkspaceCloseSessionMenuItems(
+                canCloseLeft: canCloseLeft,
+                canCloseRight: canCloseRight,
+                canCloseOthers: canCloseOthers,
+                onCloseCurrent: onClose,
+                onCloseLeft: onCloseLeft,
+                onCloseRight: onCloseRight,
+                onCloseOthers: onCloseOthers,
+                onCloseAll: onCloseAll
+            )
         }
     }
 }

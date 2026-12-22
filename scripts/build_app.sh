@@ -187,10 +187,47 @@ python3 scripts/verify_bundle_security.py "${APP_DIR}"
 echo "✅ [Security Scan] Clean! No private keys or developer credentials leaked."
 
 # Code Signing
-SIGNING_IDENTITY="Developer ID Application: YanNan Chen (5984KQD4D7)"
-if ! security find-identity -v -p codesigning | grep -Fq "$SIGNING_IDENTITY"; then
-    echo "❌ Required Developer ID certificate unavailable."
-    exit 1
+SIGNING_NAME="Developer ID Application: YanNan Chen (5984KQD4D7)"
+if [ -n "${APEX_SIGNING_IDENTITY:-}" ]; then
+    SIGNING_IDENTITY="${APEX_SIGNING_IDENTITY}"
+else
+    MATCHING_HASHES=$(security find-identity -v -p codesigning | awk -v name="${SIGNING_NAME}" 'index($0, "\"" name "\"") > 0 {print $2}')
+    MATCH_COUNT=$(printf '%s\n' "${MATCHING_HASHES}" | awk 'NF' | wc -l | tr -d ' ')
+    if [ "${MATCH_COUNT}" -eq 0 ]; then
+        echo "❌ Required Developer ID certificate unavailable."
+        exit 1
+    elif [ "${MATCH_COUNT}" -eq 1 ]; then
+        SIGNING_IDENTITY="${SIGNING_NAME}"
+    else
+        SIGNING_IDENTITY=$(python3 - "${SIGNING_NAME}" "${MATCHING_HASHES}" <<'PY'
+import datetime, re, subprocess, sys
+name = sys.argv[1]
+valid_hashes = {line.strip().upper() for line in sys.argv[2].splitlines() if line.strip()}
+pem_bundle = subprocess.check_output(["security", "find-certificate", "-c", name, "-a", "-p"], text=True)
+blocks = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", pem_bundle, re.S)
+best = None
+for block in blocks:
+    out = subprocess.check_output(
+        ["openssl", "x509", "-noout", "-fingerprint", "-sha1", "-enddate"],
+        input=block, text=True
+    )
+    fp_match = re.search(r"SHA1 Fingerprint=([0-9A-Fa-f:]+)", out)
+    end_match = re.search(r"notAfter=(.+)", out)
+    if not fp_match or not end_match:
+        continue
+    fp = fp_match.group(1).replace(":", "").upper()
+    if fp not in valid_hashes:
+        continue
+    end_dt = datetime.datetime.strptime(end_match.group(1).strip(), "%b %d %H:%M:%S %Y %Z")
+    if best is None or end_dt > best[0]:
+        best = (end_dt, fp)
+if best is None:
+    sys.exit(1)
+print(best[1])
+PY
+        )
+        echo "ℹ️  Multiple valid Developer ID certs found; using newest expiring identity: ${SIGNING_IDENTITY}"
+    fi
 fi
 sign_with_retry() {
     local target="$1"

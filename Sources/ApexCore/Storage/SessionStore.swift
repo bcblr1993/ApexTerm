@@ -103,13 +103,30 @@ public final class SessionStore: ObservableObject {
         }
     }
 
-    static func defaultDirectory(appSupport: URL, bundleIdentifier: String?) -> URL {
+    nonisolated static var isRunningUnderXCTest: Bool {
+        let env = ProcessInfo.processInfo.environment
+        return env["XCTestConfigurationFilePath"] != nil
+            || env["XCTestBundlePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }
+
+    nonisolated static func defaultDirectory(
+        appSupport: URL,
+        bundleIdentifier: String?,
+        isTestEnvironment: Bool = SessionStore.isRunningUnderXCTest
+    ) -> URL {
         if let bundleIdentifier, bundleIdentifier.hasPrefix("com.apexterm.qa.") {
             return appSupport.appendingPathComponent("ApexTerm QA", isDirectory: true)
                 .appendingPathComponent(bundleIdentifier, isDirectory: true)
         }
-        let name = bundleIdentifier == "com.apexterm.candidate" ? "ApexTerm Candidate" : "ApexTerm"
-        return appSupport.appendingPathComponent(name, isDirectory: true)
+        if bundleIdentifier == "com.apexterm.candidate" {
+            return appSupport.appendingPathComponent("ApexTerm Candidate", isDirectory: true)
+        }
+        if isTestEnvironment && bundleIdentifier != "com.apexterm.app" {
+            return FileManager.default.temporaryDirectory
+                .appendingPathComponent("ApexTerm-XCTest-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
+        }
+        return appSupport.appendingPathComponent("ApexTerm", isDirectory: true)
     }
     
     private var sessionsFileURL: URL {

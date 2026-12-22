@@ -23,6 +23,20 @@ final class SessionStoreTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), original)
         XCTAssertEqual(SessionStore(baseDirectory: productionURL).sessions.map(\.name), ["Existing"])
     }
+
+    func testDefaultDirectoryIsolatesXCTestFromProductionData() {
+        let productionDir = tempDirectory.appendingPathComponent("ApexTerm", isDirectory: true)
+        let nilBundleDir = SessionStore.defaultDirectory(appSupport: tempDirectory, bundleIdentifier: nil, isTestEnvironment: true)
+        let xctestToolDir = SessionStore.defaultDirectory(appSupport: tempDirectory, bundleIdentifier: "com.apple.dt.xctest.tool", isTestEnvironment: true)
+        let prodDir = SessionStore.defaultDirectory(appSupport: tempDirectory, bundleIdentifier: "com.apexterm.app", isTestEnvironment: false)
+
+        let tempPrefix = FileManager.default.temporaryDirectory.path
+        XCTAssertNotEqual(nilBundleDir, productionDir)
+        XCTAssertTrue(nilBundleDir.path.hasPrefix(tempPrefix), "Expected nil bundle under XCTest to redirect to temp directory, got: \(nilBundleDir.path)")
+        XCTAssertNotEqual(xctestToolDir, productionDir)
+        XCTAssertTrue(xctestToolDir.path.hasPrefix(tempPrefix), "Expected xctest tool bundle to redirect to temp directory, got: \(xctestToolDir.path)")
+        XCTAssertEqual(prodDir, productionDir)
+    }
     
     private var tempDirectory: URL!
     

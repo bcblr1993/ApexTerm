@@ -133,7 +133,14 @@ public final class UbiquityCloudStorageBackend: iCloudStorageBackend, @unchecked
         customContainerURL: URL? = nil,
         downloadTrigger: (@Sendable (URL) throws -> Void)? = nil
     ) {
-        self.customContainerURL = customContainerURL
+        if let customContainerURL {
+            self.customContainerURL = customContainerURL
+        } else if SessionStore.isRunningUnderXCTest && Bundle.main.bundleIdentifier != "com.apexterm.app" {
+            self.customContainerURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ApexTerm-XCTest-Cloud-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
+        } else {
+            self.customContainerURL = nil
+        }
         self.downloadTrigger = downloadTrigger ?? { url in
             try FileManager.default.startDownloadingUbiquitousItem(at: url)
         }

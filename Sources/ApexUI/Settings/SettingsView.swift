@@ -353,6 +353,18 @@ private struct AppearanceSettingsTab: View {
         }
         return list
     }
+
+    private var previewTerminalFont: Font {
+        let nsFont = settings.terminalFontWeight.resolveFont(
+            familyName: settings.fontName,
+            size: CGFloat(settings.fontSize)
+        )
+        return Font(nsFont)
+    }
+
+    private var previewLineSpacing: CGFloat {
+        max(0, CGFloat(settings.fontSize) * CGFloat(settings.lineHeightMultiple - 1.0))
+    }
     
     var body: some View {
         Form {
@@ -375,13 +387,70 @@ private struct AppearanceSettingsTab: View {
                     }
                 }
                 
-                HStack {
-                    Text(L10n.fontSizeLabel)
-                    Slider(value: $settings.fontSize, in: 10...22, step: 1)
-                    Text("\(Int(settings.fontSize)) pt")
-                        .frame(width: 45, alignment: .trailing)
-                        .font(.monospacedDigit(.body)())
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text(L10n.fontSizeLabel)
+                        Slider(
+                            value: $settings.fontSize,
+                            in: AppSettings.minTerminalFontSize...AppSettings.maxTerminalFontSize,
+                            step: 1
+                        )
+                        .accessibilityLabel(L10n.fontSizeLabel)
+                        .accessibilityIdentifier("settings.appearance.fontSizeSlider")
+                        Stepper(
+                            "",
+                            value: $settings.fontSize,
+                            in: AppSettings.minTerminalFontSize...AppSettings.maxTerminalFontSize,
+                            step: 1
+                        )
+                        .labelsHidden()
+                        .accessibilityLabel("微调终端字号")
+                        Text("\(Int(settings.fontSize.rounded())) pt")
+                            .frame(width: 44, alignment: .trailing)
+                            .font(.monospacedDigit(.body)())
+                    }
+
+                    HStack(spacing: 6) {
+                        Text("常用字号")
+                            .font(.caption)
+                            .foregroundStyle(ApexStyle.secondary)
+
+                        ForEach(AppSettings.terminalFontSizePresets, id: \.self) { preset in
+                            let isSelected = abs(settings.fontSize - preset) < 0.01
+                            Button("\(Int(preset)) pt") {
+                                settings.fontSize = preset
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: isSelected ? .semibold : .medium).monospacedDigit())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                Capsule().fill(isSelected ? ApexStyle.accent.opacity(0.18) : ApexStyle.subtleSurface)
+                            )
+                            .overlay(
+                                Capsule().stroke(
+                                    isSelected ? ApexStyle.accent.opacity(0.55) : ApexStyle.border.opacity(0.6),
+                                    lineWidth: 0.75
+                                )
+                            )
+                            .foregroundColor(isSelected ? ApexStyle.accent : ApexStyle.secondary)
+                            .accessibilityIdentifier("settings.appearance.fontSizePreset.\(Int(preset))")
+                        }
+
+                        Spacer()
+
+                        Text("⌘+ / ⌘- / ⌘0")
+                            .apexKeycap()
+                    }
                 }
+
+                Picker("字体字重", selection: $settings.terminalFontWeight) {
+                    ForEach(TerminalFontWeight.allCases) { weight in
+                        Text(weight.displayName).tag(weight)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("settings.appearance.fontWeightPicker")
 
                 VStack(alignment: .leading, spacing: 2) {
                     Toggle("启用编程连字 (Font Ligatures)", isOn: $settings.ligaturesEnabled)
@@ -402,6 +471,34 @@ private struct AppearanceSettingsTab: View {
                 }
             } header: {
                 Text(L10n.fontSettings)
+            }
+
+            Section {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("全局界面字号")
+                        Spacer()
+                        Text("\(settings.uiFontScale.displayName) · \(settings.uiFontScale.percentageLabel)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(ApexStyle.secondary)
+                    }
+
+                    Picker("全局界面字号", selection: $settings.uiFontScale) {
+                        ForEach(UIFontScale.allCases) { scale in
+                            Text(scale.displayName).tag(scale)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .accessibilityLabel("全局界面字号")
+                    .accessibilityIdentifier("settings.appearance.uiFontScalePicker")
+
+                    Text("按比例缩放侧边栏、标签页、按钮与设置面板的界面字体，不改变窗口最小分屏尺寸。")
+                        .font(.caption)
+                        .foregroundStyle(ApexStyle.secondary)
+                }
+            } header: {
+                Text("界面字号缩放")
             }
             
             Section {
@@ -442,30 +539,117 @@ private struct AppearanceSettingsTab: View {
                     }
                 }
                 
-                // Live preview box
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("效果实时预览:")
-                        .font(.caption2)
-                        .foregroundColor(ApexStyle.secondary)
-                    
-                    HStack(alignment: settings.cursorShape == .underline ? .bottom : .center, spacing: 4) {
-                        Text("user@aetherterm:~$")
-                            .foregroundColor(Color(hex: settings.themePreset.foregroundColorHex) ?? .white)
-                        Text("uname -a")
-                            .foregroundColor(Color(hex: settings.themePreset.palette.success) ?? .primary)
-                        Rectangle()
-                            .fill(Color(hex: settings.themePreset.cursorColorHex) ?? .cyan)
-                            .frame(width: settings.cursorShape == .bar ? 2 : 8, height: settings.cursorShape == .underline ? 2 : 14)
+                // Live Dual Preview Card: Terminal + Scaled Interface UI
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("效果实时预览")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(ApexStyle.secondary)
+                        Spacer()
+                        Text("\(settings.fontName) · \(Int(settings.fontSize.rounded()))pt · \(settings.terminalFontWeight.displayName) · UI \(settings.uiFontScale.percentageLabel)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundColor(ApexStyle.secondary)
                     }
-                    .font(.custom(settings.fontName == "SF Mono" ? "SFMono-Regular" : settings.fontName, size: CGFloat(settings.fontSize)))
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(hex: settings.themePreset.backgroundColorHex) ?? Color(red: 0.08, green: 0.09, blue: 0.11))
-                    .cornerRadius(6)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .stroke(ApexStyle.border, lineWidth: 1)
-                    )
+                    
+                    HStack(alignment: .top, spacing: 10) {
+                        // Left: Terminal Live Sample
+                        let palette = settings.themePreset.palette
+                        ZStack(alignment: .bottomTrailing) {
+                            VStack(alignment: .leading, spacing: 2 + previewLineSpacing) {
+                                HStack(alignment: settings.cursorShape == .underline ? .bottom : .center, spacing: 4) {
+                                    Text("ops@prod:~$")
+                                        .foregroundColor(Color(hex: palette.accent) ?? .cyan)
+                                    Text("uname -sr")
+                                        .foregroundColor(Color(hex: palette.foreground) ?? .white)
+                                    Rectangle()
+                                        .fill(Color(hex: settings.themePreset.cursorColorHex) ?? .cyan)
+                                        .frame(
+                                            width: settings.cursorShape == .bar ? 2 : 8,
+                                            height: settings.cursorShape == .underline ? 2 : min(24, max(12, CGFloat(settings.fontSize)))
+                                        )
+                                }
+                                Text("fn ok() -> bool { a != b && x === y }")
+                                    .foregroundColor(Color(hex: palette.success) ?? .green)
+                                    .lineLimit(1)
+                            }
+                            .font(previewTerminalFont)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, minHeight: 74, maxHeight: 108, alignment: .topLeading)
+                            .clipped()
+
+                            if settings.environmentWatermarkEnabled {
+                                Text("PROD")
+                                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(Color(hex: palette.error)?.opacity(0.65) ?? .red.opacity(0.65))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 4)
+                                            .fill((Color(hex: palette.error) ?? .red).opacity(0.10))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 4)
+                                                    .stroke((Color(hex: palette.error) ?? .red).opacity(0.28), lineWidth: 0.75)
+                                            )
+                                    )
+                                    .padding(6)
+                            }
+                        }
+                        .background(Color(hex: settings.themePreset.backgroundColorHex) ?? Color(red: 0.08, green: 0.09, blue: 0.11))
+                        .cornerRadius(6)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(ApexStyle.border, lineWidth: 1)
+                        )
+
+                        // Right: Interface UI Scale Live Sample
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(Color(hex: palette.success) ?? .green)
+                                    .frame(width: 7, height: 7)
+                                Text("Prod Bastion")
+                                    .font(ApexStyle.scaledFont(size: 12, weight: .semibold, scale: settings.uiFontScale))
+                                    .foregroundColor(Color(hex: palette.foreground) ?? ApexStyle.primary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                Text("PROD")
+                                    .font(ApexStyle.scaledFont(size: 9, weight: .bold, scale: settings.uiFontScale))
+                                    .foregroundColor(Color(hex: palette.error) ?? ApexStyle.error)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(
+                                        Capsule().fill((Color(hex: palette.error) ?? ApexStyle.error).opacity(0.14))
+                                    )
+                            }
+
+                            Text("ops@10.0.1.42:22")
+                                .font(ApexStyle.scaledFont(size: 10.5, weight: .regular, design: .monospaced, scale: settings.uiFontScale))
+                                .foregroundColor(Color(hex: palette.secondary) ?? ApexStyle.secondary)
+                                .lineLimit(1)
+
+                            HStack(spacing: 6) {
+                                Text("界面缩放")
+                                    .font(ApexStyle.scaledFont(size: 10, weight: .medium, scale: settings.uiFontScale))
+                                    .foregroundColor(Color(hex: palette.secondary) ?? ApexStyle.secondary)
+                                Text(settings.uiFontScale.displayName)
+                                    .font(ApexStyle.scaledFont(size: 10, weight: .semibold, scale: settings.uiFontScale))
+                                    .foregroundColor(Color(hex: palette.accent) ?? ApexStyle.accent)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(
+                                        Capsule().fill((Color(hex: palette.accent) ?? ApexStyle.accent).opacity(0.16))
+                                    )
+                            }
+                        }
+                        .padding(10)
+                        .frame(minWidth: 214, maxWidth: 214, minHeight: 74, alignment: .topLeading)
+                        .background(Color(hex: palette.sidebar) ?? ApexStyle.subtleSurface)
+                        .cornerRadius(6)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(ApexStyle.border, lineWidth: 1)
+                        )
+                    }
                 }
                 .padding(.top, 4)
             } header: {

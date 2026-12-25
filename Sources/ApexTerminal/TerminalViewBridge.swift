@@ -941,6 +941,7 @@ public final class NativeTerminalView: NSTextView {
         let followsSystemAppearance: Bool
         let fontName: String
         let fontSize: CGFloat
+        let fontWeight: TerminalFontWeight
         let scrollbackMaxLines: Int
         let isCursorBlinkEnabled: Bool
         let cursorShape: TerminalCursorShape
@@ -948,6 +949,18 @@ public final class NativeTerminalView: NSTextView {
         let ligaturesEnabled: Bool
         let lineHeightMultiple: CGFloat
         let environmentWatermarkText: String?
+    }
+
+    private static func resolveTerminalFonts(
+        familyName: String,
+        size: CGFloat,
+        weight: TerminalFontWeight
+    ) -> (base: NSFont, bold: NSFont, italic: NSFont, boldItalic: NSFont) {
+        let base = weight.resolveFont(familyName: familyName, size: size)
+        let bold = weight.resolveBoldVariant(for: base, familyName: familyName)
+        let italic = NSFontManager.shared.convert(base, toHaveTrait: .italicFontMask)
+        let boldItalic = NSFontManager.shared.convert(bold, toHaveTrait: .italicFontMask)
+        return (base, bold, italic, boldItalic)
     }
 
     public static func clampedLineHeightMultiple(_ value: CGFloat) -> CGFloat {
@@ -1251,6 +1264,9 @@ public final class NativeTerminalView: NSTextView {
     private var cachedBoldItalicFont: NSFont = NSFontManager.shared.convert(NSFont.monospacedSystemFont(ofSize: 13, weight: .bold), toHaveTrait: .italicFontMask)
     private var cachedCharWidth: CGFloat = 7.8
     private var cachedLineHeight: CGFloat = 16
+    public var currentBaseFont: NSFont { cachedBaseFont }
+    public var currentCharWidth: CGFloat { cachedCharWidth }
+    public var currentLineHeight: CGFloat { cachedLineHeight }
     private var cachedParagraphStyle: NSParagraphStyle = {
         let style = NSMutableParagraphStyle()
         style.minimumLineHeight = 16
@@ -1854,6 +1870,7 @@ public final class NativeTerminalView: NSTextView {
             followsSystemAppearance: settings.followsSystemAppearance,
             fontName: settings.fontName,
             fontSize: baseSize,
+            fontWeight: settings.terminalFontWeight,
             scrollbackMaxLines: settings.scrollbackMaxLines,
             isCursorBlinkEnabled: settings.isCursorBlinkEnabled,
             cursorShape: settings.cursorShape,
@@ -1869,7 +1886,10 @@ public final class NativeTerminalView: NSTextView {
 
         let prev = lastAppliedVisualSettings
         let scrollbackChanged = (prev == nil) || (prev?.scrollbackMaxLines != newSettings.scrollbackMaxLines)
-        let fontSpecChanged = (prev == nil) || (prev?.fontName != newSettings.fontName) || (prev?.fontSize != newSettings.fontSize)
+        let fontSpecChanged = (prev == nil)
+            || (prev?.fontName != newSettings.fontName)
+            || (prev?.fontSize != newSettings.fontSize)
+            || (prev?.fontWeight != newSettings.fontWeight)
         let ligaturesChanged = (prev != nil) && (prev?.ligaturesEnabled != newSettings.ligaturesEnabled)
         let lineHeightChanged = (prev != nil) && (prev?.lineHeightMultiple != newSettings.lineHeightMultiple)
         let typographyChanged = fontSpecChanged || ligaturesChanged || lineHeightChanged
@@ -1885,18 +1905,24 @@ public final class NativeTerminalView: NSTextView {
             ringBuffer?.setHistoryLimit(settings.scrollbackMaxLines)
         }
         
-        // 1. Font, Ligatures & Line Height
+        // 1. Font, Weight, Ligatures & Line Height
         var resolvedFontChanged = false
         if typographyChanged {
-            let resolvedFont = TerminalFontManager.resolveFont(familyName: settings.fontName, size: baseSize)
-                ?? NSFont.monospacedSystemFont(ofSize: baseSize, weight: .regular)
-            resolvedFontChanged = cachedBaseFont.fontName != resolvedFont.fontName || cachedBaseFont.pointSize != resolvedFont.pointSize
+            let resolvedFonts = Self.resolveTerminalFonts(
+                familyName: settings.fontName,
+                size: baseSize,
+                weight: settings.terminalFontWeight
+            )
+            let resolvedFont = resolvedFonts.base
+            resolvedFontChanged = cachedBaseFont.fontName != resolvedFont.fontName
+                || cachedBaseFont.pointSize != resolvedFont.pointSize
+                || cachedBaseFont.fontDescriptor != resolvedFont.fontDescriptor
+                || (prev != nil && prev?.fontWeight != newSettings.fontWeight)
             if resolvedFontChanged || (textStorage?.length ?? 0) == 0 { self.font = resolvedFont }
             self.cachedBaseFont = resolvedFont
-            let boldFont = NSFontManager.shared.convert(resolvedFont, toHaveTrait: .boldFontMask)
-            self.cachedBoldFont = boldFont
-            self.cachedItalicFont = NSFontManager.shared.convert(resolvedFont, toHaveTrait: .italicFontMask)
-            self.cachedBoldItalicFont = NSFontManager.shared.convert(boldFont, toHaveTrait: .italicFontMask)
+            self.cachedBoldFont = resolvedFonts.bold
+            self.cachedItalicFont = resolvedFonts.italic
+            self.cachedBoldItalicFont = resolvedFonts.boldItalic
             self.cachedCharWidth = max(6, ("M" as NSString).size(withAttributes: [.font: resolvedFont]).width)
             let baseLineHeight = max(12, layoutManager?.defaultLineHeight(for: resolvedFont) ?? ceil(resolvedFont.ascender - resolvedFont.descender + resolvedFont.leading))
             let effectiveLineHeight = clampedLineHeight == 1.0 ? baseLineHeight : ceil(baseLineHeight * clampedLineHeight)
@@ -1905,6 +1931,7 @@ public final class NativeTerminalView: NSTextView {
             paragraph.minimumLineHeight = effectiveLineHeight
             paragraph.maximumLineHeight = effectiveLineHeight
             self.cachedParagraphStyle = paragraph
+            self.lastRenderedCursorRect = nil
             if resolvedFontChanged || prev == nil {
                 glyphAdvanceCache.removeAll(keepingCapacity: true)
             }
@@ -1968,12 +1995,21 @@ public final class NativeTerminalView: NSTextView {
                 refresh()
             } else if (resolvedFontChanged || ligaturesChanged || lineHeightChanged) {
                 if ringBuffer != nil {
-                    // Recompute wide-glyph advances, line height, ligatures, and ANSI font traits for existing output.
+                    // Recompute wide-glyph advances, line height, ligatures, and ANSI font traits for existing output
+                    // while preserving active text selection and scroll position.
+                    let previousSelection = selectedRange()
                     textStorage?.setAttributedString(NSAttributedString())
                     lastCommittedIndex = 0
                     activeLineStartLocation = 0
                     isPinnedToBottom = wasPinned
                     refresh()
+                    if previousSelection.length > 0, let storageLength = textStorage?.length, storageLength > 0 {
+                        let clampedLocation = min(previousSelection.location, storageLength)
+                        let clampedLength = min(previousSelection.length, storageLength - clampedLocation)
+                        if clampedLength > 0 {
+                            setSelectedRange(NSRange(location: clampedLocation, length: clampedLength))
+                        }
+                    }
                     if !wasPinned, let origin = previousScrollOrigin, let clip = enclosingScrollView?.contentView {
                         clip.scroll(to: origin)
                         enclosingScrollView?.reflectScrolledClipView(clip)
@@ -1982,6 +2018,22 @@ public final class NativeTerminalView: NSTextView {
                 } else if let storage = textStorage, storage.length > 0 {
                     let fullRange = NSRange(location: 0, length: storage.length)
                     storage.beginEditing()
+                    if resolvedFontChanged {
+                        storage.enumerateAttribute(.font, in: fullRange) { value, range, _ in
+                            let oldTraits = (value as? NSFont)?.fontDescriptor.symbolicTraits ?? []
+                            let replacement: NSFont
+                            if oldTraits.contains(.bold) && oldTraits.contains(.italic) {
+                                replacement = cachedBoldItalicFont
+                            } else if oldTraits.contains(.bold) {
+                                replacement = cachedBoldFont
+                            } else if oldTraits.contains(.italic) {
+                                replacement = cachedItalicFont
+                            } else {
+                                replacement = cachedBaseFont
+                            }
+                            storage.addAttribute(.font, value: replacement, range: range)
+                        }
+                    }
                     if lineHeightChanged || resolvedFontChanged {
                         storage.addAttribute(.paragraphStyle, value: cachedParagraphStyle, range: fullRange)
                     }
@@ -1997,7 +2049,7 @@ public final class NativeTerminalView: NSTextView {
         self.isCopyOnSelectEnabled = settings.isCopyOnSelectEnabled
         
         if themeChanged && !currentMatches.isEmpty { highlightAllMatches() }
-        if typographyChanged { self.notifyDimensionsChangedIfNeeded() }
+        if typographyChanged { self.notifyDimensionsChangedIfNeeded(immediate: true) }
         if themeChanged || typographyChanged || cursorChanged || watermarkChanged {
             self.needsDisplay = true
         }
@@ -3073,15 +3125,15 @@ public final class NativeTerminalView: NSTextView {
             if let chars = event.charactersIgnoringModifiers?.lowercased() {
                 if shortcutModifiers == [.command] || shortcutModifiers == [.command, .shift] {
                     if chars == "+" || chars == "=" {
-                        AppSettings.shared.fontSize = min(22, AppSettings.shared.fontSize + 1)
+                        AppSettings.shared.increaseTerminalFontSize()
                         return
                     }
                     if chars == "-" {
-                        AppSettings.shared.fontSize = max(10, AppSettings.shared.fontSize - 1)
+                        AppSettings.shared.decreaseTerminalFontSize()
                         return
                     }
                     if shortcutModifiers == [.command] && chars == "0" {
-                        AppSettings.shared.fontSize = 13
+                        AppSettings.shared.resetTerminalFontSize()
                         return
                     }
                 }

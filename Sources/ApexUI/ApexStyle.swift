@@ -62,6 +62,45 @@ public enum ApexStyle {
     public static let idealSidebarWidth: CGFloat = 260
     public static let maxSidebarWidth: CGFloat = 360
 
+    // MARK: - Scaled Interface Typography
+    public static var uiFontScale: UIFontScale { AppSettings.shared.uiFontScale }
+    public static var uiFontScaleMultiplier: CGFloat { AppSettings.shared.uiFontScale.multiplier }
+
+    public static func scaledSize(_ baseSize: CGFloat, scale: UIFontScale? = nil) -> CGFloat {
+        (scale ?? AppSettings.shared.uiFontScale).scaledSize(baseSize)
+    }
+
+    public static func scaledFont(
+        size: CGFloat,
+        weight: Font.Weight = .regular,
+        design: Font.Design = .default,
+        scale: UIFontScale? = nil
+    ) -> Font {
+        .system(size: scaledSize(size, scale: scale), weight: weight, design: design)
+    }
+
+    public static func scaledNSFont(
+        size: CGFloat,
+        weight: NSFont.Weight = .regular,
+        monospaced: Bool = false,
+        scale: UIFontScale? = nil
+    ) -> NSFont {
+        let pointSize = scaledSize(size, scale: scale)
+        return monospaced
+            ? NSFont.monospacedSystemFont(ofSize: pointSize, weight: weight)
+            : NSFont.systemFont(ofSize: pointSize, weight: weight)
+    }
+
+    public static var titleFont: Font { scaledFont(size: 16, weight: .semibold) }
+    public static var headlineFont: Font { scaledFont(size: 13.5, weight: .semibold) }
+    public static var bodyFont: Font { scaledFont(size: 13, weight: .regular) }
+    public static var calloutFont: Font { scaledFont(size: 12, weight: .medium) }
+    public static var subheadlineFont: Font { scaledFont(size: 12, weight: .regular) }
+    public static var captionFont: Font { scaledFont(size: 11, weight: .regular) }
+    public static var caption2Font: Font { scaledFont(size: 10, weight: .regular) }
+    public static var monoCaptionFont: Font { scaledFont(size: 11, weight: .regular, design: .monospaced) }
+    public static var badgeFont: Font { scaledFont(size: 9.5, weight: .bold) }
+
     private static func color(_ hex: String) -> Color { Color(hex: hex) ?? .primary }
 }
 
@@ -83,7 +122,7 @@ public extension View {
     }
     
     func apexKeycap() -> some View {
-        self.font(.caption2.monospaced())
+        self.font(ApexStyle.scaledFont(size: 10, weight: .regular, design: .monospaced))
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 6)
@@ -236,15 +275,15 @@ public struct ApexPillButton: View {
             HStack(spacing: 5) {
                 if let icon = icon {
                     Image(systemName: icon)
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(ApexStyle.scaledFont(size: 10, weight: .semibold))
                 }
                 Text(title)
-                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                    .font(ApexStyle.scaledFont(size: 11, weight: isSelected ? .semibold : .medium))
                     .lineLimit(1)
                 
                 if let count = count {
                     Text("\(count)")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(ApexStyle.scaledFont(size: 9, weight: .bold))
                         .monospacedDigit()
                         .padding(.horizontal, 4)
                         .padding(.vertical, 1)
@@ -357,10 +396,10 @@ public struct ApexActionButton: View {
                     )
                 } else if let icon = icon {
                     Image(systemName: icon)
-                        .font(.system(size: size == .small ? 9.5 : 12, weight: .semibold))
+                        .font(ApexStyle.scaledFont(size: size == .small ? 9.5 : 12, weight: .semibold))
                 }
                 Text(title)
-                    .font(.system(size: size == .small ? 11 : 12.5, weight: isProminent ? .semibold : .medium))
+                    .font(ApexStyle.scaledFont(size: size == .small ? 11 : 12.5, weight: isProminent ? .semibold : .medium))
                     .lineLimit(1)
             }
             .padding(.horizontal, size == .small ? 8 : 12)
@@ -539,6 +578,7 @@ private struct ApexThemeModifier: ViewModifier {
     func body(content: Content) -> some View {
         let _ = syncSystemColorSchemeIfNeeded()
         content
+            .apexDynamicTypeScale(settings.uiFontScale)
             .preferredColorScheme(settings.followsSystemAppearance ? nil : (settings.themePreset.isDark ? .dark : .light))
             .tint(ApexStyle.accent)
             .accentColor(ApexStyle.accent)
@@ -581,6 +621,15 @@ extension View {
             accessibilityLabel(label)
         } else {
             self
+        }
+    }
+
+    @ViewBuilder
+    func apexDynamicTypeScale(_ scale: UIFontScale) -> some View {
+        if scale == .standard {
+            self
+        } else {
+            self.dynamicTypeSize(scale.dynamicTypeSize)
         }
     }
 }

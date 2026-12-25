@@ -464,6 +464,31 @@ struct ApexTermApp: App {
         .windowToolbarStyle(.unifiedCompact(showsTitle: true))
         .defaultSize(width: ApexStyle.defaultWindowWidth, height: ApexStyle.defaultWindowHeight)
         .commands {
+            CommandGroup(after: .toolbar) {
+                Divider()
+
+                Button("放大终端字体") {
+                    guard !lockManager.isLocked else { return }
+                    settings.increaseTerminalFontSize()
+                }
+                .keyboardShortcut("+", modifiers: .command)
+                .disabled(lockManager.isLocked || settings.fontSize >= AppSettings.maxTerminalFontSize)
+
+                Button("缩小终端字体") {
+                    guard !lockManager.isLocked else { return }
+                    settings.decreaseTerminalFontSize()
+                }
+                .keyboardShortcut("-", modifiers: .command)
+                .disabled(lockManager.isLocked || settings.fontSize <= AppSettings.minTerminalFontSize)
+
+                Button("重置终端字体") {
+                    guard !lockManager.isLocked else { return }
+                    settings.resetTerminalFontSize()
+                }
+                .keyboardShortcut("0", modifiers: .command)
+                .disabled(lockManager.isLocked || settings.fontSize == AppSettings.defaultTerminalFontSize)
+            }
+
             CommandGroup(after: .windowArrangement) {
                 Button(L10n.menuShowMainWindow) {
                     showMainWindow()

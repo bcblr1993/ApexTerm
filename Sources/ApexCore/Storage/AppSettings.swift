@@ -1,7 +1,201 @@
 import Foundation
+import AppKit
 import SwiftUI
 import Combine
 import os
+
+/// Terminal monospace font weight presets mapped cleanly to AppKit & SwiftUI weights
+public enum TerminalFontWeight: String, Codable, CaseIterable, Identifiable, Sendable {
+    case light = "light"
+    case regular = "regular"
+    case medium = "medium"
+    case semibold = "semibold"
+    case bold = "bold"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .light: return "细体"
+        case .regular: return "标准"
+        case .medium: return "中等"
+        case .semibold: return "半粗"
+        case .bold: return "粗体"
+        }
+    }
+
+    public var englishName: String {
+        switch self {
+        case .light: return "Light"
+        case .regular: return "Regular"
+        case .medium: return "Medium"
+        case .semibold: return "Semibold"
+        case .bold: return "Bold"
+        }
+    }
+
+    public var nsFontWeight: NSFont.Weight {
+        switch self {
+        case .light: return .light
+        case .regular: return .regular
+        case .medium: return .medium
+        case .semibold: return .semibold
+        case .bold: return .bold
+        }
+    }
+
+    public var swiftUIWeight: Font.Weight {
+        switch self {
+        case .light: return .light
+        case .regular: return .regular
+        case .medium: return .medium
+        case .semibold: return .semibold
+        case .bold: return .bold
+        }
+    }
+
+    private static func descriptorWeight(_ descriptor: NSFontDescriptor) -> CGFloat {
+        let traits = (descriptor.object(forKey: .traits) as? [NSFontDescriptor.TraitKey: Any]) ?? [:]
+        if let weight = traits[.weight] as? CGFloat {
+            return weight
+        }
+        let symbolic = (traits[.symbolic] as? UInt32).map(NSFontDescriptor.SymbolicTraits.init(rawValue:)) ?? []
+        return symbolic.contains(.bold) ? NSFont.Weight.bold.rawValue : NSFont.Weight.regular.rawValue
+    }
+
+    private static func descriptorSymbolicTraits(_ descriptor: NSFontDescriptor) -> NSFontDescriptor.SymbolicTraits {
+        let traits = (descriptor.object(forKey: .traits) as? [NSFontDescriptor.TraitKey: Any]) ?? [:]
+        return (traits[.symbolic] as? UInt32).map(NSFontDescriptor.SymbolicTraits.init(rawValue:)) ?? []
+    }
+
+    /// Resolves an `NSFont` for the given monospace family name, point size, and weight,
+    /// gracefully falling back to the closest available face or system monospaced font.
+    public func resolveFont(familyName: String, size: CGFloat) -> NSFont {
+        let resolvedSize = (size.isFinite && size > 0) ? size : CGFloat(AppSettings.defaultTerminalFontSize)
+        let trimmedFamily = familyName.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if trimmedFamily.isEmpty || trimmedFamily == "SF Mono" || trimmedFamily == "System Monospaced" {
+            return NSFont.monospacedSystemFont(ofSize: resolvedSize, weight: nsFontWeight)
+        }
+
+        let familyDescriptor = NSFontDescriptor(fontAttributes: [.family: trimmedFamily])
+        let matches = familyDescriptor.matchingFontDescriptors(withMandatoryKeys: [.family])
+        if !matches.isEmpty {
+            let uprightMatches = matches.filter { !Self.descriptorSymbolicTraits($0).contains(.italic) }
+            let candidates = uprightMatches.isEmpty ? matches : uprightMatches
+            let targetWeight = nsFontWeight.rawValue
+
+            let best = candidates.min { lhs, rhs in
+                let lhsDelta = abs(Self.descriptorWeight(lhs) - targetWeight)
+                let rhsDelta = abs(Self.descriptorWeight(rhs) - targetWeight)
+                if abs(lhsDelta - rhsDelta) > 0.001 {
+                    return lhsDelta < rhsDelta
+                }
+                let lhsCondensed = Self.descriptorSymbolicTraits(lhs).contains(.condensed) ? 1 : 0
+                let rhsCondensed = Self.descriptorSymbolicTraits(rhs).contains(.condensed) ? 1 : 0
+                return lhsCondensed < rhsCondensed
+            }
+
+            if let best, let font = NSFont(descriptor: best, size: resolvedSize) {
+                if (self == .bold || self == .semibold) && Self.descriptorWeight(best) < 0.15 {
+                    return NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
+                }
+                return font
+            }
+        }
+
+        if let direct = NSFont(name: trimmedFamily, size: resolvedSize) {
+            if self == .bold || self == .semibold {
+                return NSFontManager.shared.convert(direct, toHaveTrait: .boldFontMask)
+            }
+            return direct
+        }
+
+        return NSFont.monospacedSystemFont(ofSize: resolvedSize, weight: nsFontWeight)
+    }
+
+    /// Resolves a visibly heavier bold variant for ANSI bold spans so bold text remains distinct
+    /// even when the user picks a medium, semibold, or bold base weight.
+    public func resolveBoldVariant(for baseFont: NSFont, familyName: String) -> NSFont {
+        let resolvedSize = baseFont.pointSize
+        let trimmedFamily = familyName.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if trimmedFamily.isEmpty || trimmedFamily == "SF Mono" || trimmedFamily == "System Monospaced" {
+            let boldWeight: NSFont.Weight
+            switch self {
+            case .light: boldWeight = .semibold
+            case .regular, .medium: boldWeight = .bold
+            case .semibold, .bold: boldWeight = .heavy
+            }
+            return NSFont.monospacedSystemFont(ofSize: resolvedSize, weight: boldWeight)
+        }
+
+        let converted = NSFontManager.shared.convert(baseFont, toHaveTrait: .boldFontMask)
+        if converted.fontName != baseFont.fontName {
+            return converted
+        }
+
+        let baseWeight = Self.descriptorWeight(baseFont.fontDescriptor)
+        let familyDescriptor = NSFontDescriptor(fontAttributes: [.family: trimmedFamily])
+        let matches = familyDescriptor.matchingFontDescriptors(withMandatoryKeys: [.family])
+        let heavierUpright = matches.filter { descriptor in
+            let symbolic = Self.descriptorSymbolicTraits(descriptor)
+            return !symbolic.contains(.italic) && Self.descriptorWeight(descriptor) > baseWeight + 0.05
+        }
+        let targetBoldWeight: CGFloat = (self == .semibold || self == .bold) ? NSFont.Weight.heavy.rawValue : NSFont.Weight.bold.rawValue
+        if let best = heavierUpright.min(by: {
+            abs(Self.descriptorWeight($0) - targetBoldWeight) < abs(Self.descriptorWeight($1) - targetBoldWeight)
+        }), let font = NSFont(descriptor: best, size: resolvedSize) {
+            return font
+        }
+        return converted
+    }
+}
+
+/// Global interface typography scale multiplier
+public enum UIFontScale: String, Codable, CaseIterable, Identifiable, Sendable {
+    case compact = "compact"
+    case standard = "standard"
+    case comfortable = "comfortable"
+    case large = "large"
+
+    public var id: String { rawValue }
+
+    public var multiplier: CGFloat {
+        switch self {
+        case .compact: return 0.92
+        case .standard: return 1.00
+        case .comfortable: return 1.10
+        case .large: return 1.22
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .compact: return "紧凑"
+        case .standard: return "标准"
+        case .comfortable: return "舒适"
+        case .large: return "大号"
+        }
+    }
+
+    public var percentageLabel: String {
+        "\(Int((multiplier * 100).rounded()))%"
+    }
+
+    public var dynamicTypeSize: DynamicTypeSize {
+        switch self {
+        case .compact: return .medium
+        case .standard: return .large
+        case .comfortable: return .xLarge
+        case .large: return .xxLarge
+        }
+    }
+
+    public func scaledSize(_ baseSize: CGFloat) -> CGFloat {
+        baseSize * multiplier
+    }
+}
 
 /// Cursor visual styles
 public enum TerminalCursorShape: String, CaseIterable, Identifiable, Sendable {
@@ -88,13 +282,25 @@ public enum TerminalThemePreset: String, CaseIterable, Identifiable, Sendable {
 @MainActor
 public final class AppSettings: ObservableObject {
     public static let shared = AppSettings()
+
+    public nonisolated static let minTerminalFontSize: Double = 9.0
+    public nonisolated static let maxTerminalFontSize: Double = 32.0
+    public nonisolated static let defaultTerminalFontSize: Double = 13.0
+    public nonisolated static let terminalFontSizePresets: [Double] = [12, 13, 14, 16, 18]
+
+    public nonisolated static func clampedTerminalFontSize(_ size: Double) -> Double {
+        guard size.isFinite else { return defaultTerminalFontSize }
+        return min(max(size, minTerminalFontSize), maxTerminalFontSize)
+    }
     
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
     
     // MARK: - Keys
     private enum Keys {
         static let fontName = "settings.terminal.fontName"
         static let fontSize = "settings.terminal.fontSize"
+        static let terminalFontWeight = "settings.terminal.fontWeight"
+        static let uiFontScale = "settings.appearance.uiFontScale"
         static let ligaturesEnabled = "settings.terminal.ligaturesEnabled"
         static let lineHeightMultiple = "settings.terminal.lineHeightMultiple"
         static let environmentWatermarkEnabled = "settings.terminal.environmentWatermarkEnabled"
@@ -176,7 +382,24 @@ public final class AppSettings: ObservableObject {
     }
     @Published public var fontSize: Double {
         didSet {
-            defaults.set(fontSize, forKey: Keys.fontSize)
+            let clamped = Self.clampedTerminalFontSize(fontSize)
+            if clamped != fontSize {
+                fontSize = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Keys.fontSize)
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        }
+    }
+    @Published public var terminalFontWeight: TerminalFontWeight {
+        didSet {
+            defaults.set(terminalFontWeight.rawValue, forKey: Keys.terminalFontWeight)
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        }
+    }
+    @Published public var uiFontScale: UIFontScale {
+        didSet {
+            defaults.set(uiFontScale.rawValue, forKey: Keys.uiFontScale)
             NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
         }
     }
@@ -274,7 +497,9 @@ public final class AppSettings: ObservableObject {
                 return
             }
             defaults.set(clamped, forKey: Keys.sensitiveClipboardAutoClearSeconds)
-            SensitivePasteboardHelper.shared.autoClearSeconds = TimeInterval(clamped)
+            if defaults === UserDefaults.standard {
+                SensitivePasteboardHelper.shared.autoClearSeconds = TimeInterval(clamped)
+            }
         }
     }
     
@@ -288,7 +513,9 @@ public final class AppSettings: ObservableObject {
     @Published public var defaultDownloadDirectory: String {
         didSet {
             let value = defaultDownloadDirectory
-            Self.defaultDownloadDirectorySyncLock.withLock { $0 = value }
+            if defaults === UserDefaults.standard {
+                Self.defaultDownloadDirectorySyncLock.withLock { $0 = value }
+            }
             defaults.set(value, forKey: Keys.defaultDownloadDirectory)
         }
     }
@@ -298,7 +525,9 @@ public final class AppSettings: ObservableObject {
     @Published public var zmodemEnabled: Bool {
         didSet {
             let value = zmodemEnabled
-            Self.zmodemEnabledSyncLock.withLock { $0 = value }
+            if defaults === UserDefaults.standard {
+                Self.zmodemEnabledSyncLock.withLock { $0 = value }
+            }
             defaults.set(value, forKey: Keys.zmodemEnabled)
             NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
         }
@@ -342,7 +571,9 @@ public final class AppSettings: ObservableObject {
     @Published public var triggerAutoResponseEnabled: Bool {
         didSet {
             let value = triggerAutoResponseEnabled
-            Self.triggerAutoResponseSyncLock.withLock { $0 = value }
+            if defaults === UserDefaults.standard {
+                Self.triggerAutoResponseSyncLock.withLock { $0 = value }
+            }
             defaults.set(value, forKey: Keys.triggerAutoResponseEnabled)
             NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
         }
@@ -350,7 +581,9 @@ public final class AppSettings: ObservableObject {
     @Published public var autoShellIntegrationEnabled: Bool {
         didSet {
             let value = autoShellIntegrationEnabled
-            Self.autoShellIntegrationSyncLock.withLock { $0 = value }
+            if defaults === UserDefaults.standard {
+                Self.autoShellIntegrationSyncLock.withLock { $0 = value }
+            }
             defaults.set(value, forKey: Keys.autoShellIntegrationEnabled)
             NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
         }
@@ -371,14 +604,46 @@ public final class AppSettings: ObservableObject {
         didSet { defaults.set(restoreWorkspaceOnLaunch, forKey: Keys.restoreWorkspaceOnLaunch) }
     }
     
+    // MARK: - Font Zoom Helpers
+    public func increaseTerminalFontSize(step: Double = 1.0) {
+        let next = Self.clampedTerminalFontSize(fontSize + step)
+        guard next != fontSize else { return }
+        fontSize = next
+    }
+
+    public func decreaseTerminalFontSize(step: Double = 1.0) {
+        let next = Self.clampedTerminalFontSize(fontSize - step)
+        guard next != fontSize else { return }
+        fontSize = next
+    }
+
+    public func resetTerminalFontSize() {
+        guard fontSize != Self.defaultTerminalFontSize else { return }
+        fontSize = Self.defaultTerminalFontSize
+    }
+
     // MARK: - Init
-    public init() {
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let isStandardDefaults = (defaults === UserDefaults.standard)
         let defaultDownloadPath = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first?.path ?? "~/Downloads"
         let defaultLogDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent("AetherTerm/Logs", isDirectory: true).path ?? "~/Documents/AetherTerm/Logs"
         
         self.fontName = defaults.string(forKey: Keys.fontName) ?? "SF Mono"
-        let persistedFontSize = defaults.object(forKey: Keys.fontSize) != nil ? defaults.double(forKey: Keys.fontSize) : 13.0
-        self.fontSize = persistedFontSize > 0 ? persistedFontSize : 13.0
+        let persistedFontSize = defaults.object(forKey: Keys.fontSize) != nil ? defaults.double(forKey: Keys.fontSize) : Self.defaultTerminalFontSize
+        self.fontSize = persistedFontSize > 0 ? Self.clampedTerminalFontSize(persistedFontSize) : Self.defaultTerminalFontSize
+        if let rawWeight = defaults.string(forKey: Keys.terminalFontWeight),
+           let weight = TerminalFontWeight(rawValue: rawWeight) {
+            self.terminalFontWeight = weight
+        } else {
+            self.terminalFontWeight = .regular
+        }
+        if let rawScale = defaults.string(forKey: Keys.uiFontScale),
+           let scale = UIFontScale(rawValue: rawScale) {
+            self.uiFontScale = scale
+        } else {
+            self.uiFontScale = .standard
+        }
         self.ligaturesEnabled = defaults.object(forKey: Keys.ligaturesEnabled) != nil
             ? defaults.bool(forKey: Keys.ligaturesEnabled)
             : false
@@ -447,7 +712,9 @@ public final class AppSettings: ObservableObject {
             persistedAutoClear = max(0, Int(SensitivePasteboardHelper.shared.autoClearSeconds))
         }
         self.sensitiveClipboardAutoClearSeconds = persistedAutoClear
-        SensitivePasteboardHelper.shared.autoClearSeconds = TimeInterval(persistedAutoClear)
+        if isStandardDefaults {
+            SensitivePasteboardHelper.shared.autoClearSeconds = TimeInterval(persistedAutoClear)
+        }
         
         self.showHiddenFiles = defaults.object(forKey: Keys.showHiddenFiles) != nil
             ? defaults.bool(forKey: Keys.showHiddenFiles)
@@ -459,7 +726,9 @@ public final class AppSettings: ObservableObject {
             
         let resolvedDownloadDir = defaults.string(forKey: Keys.defaultDownloadDirectory) ?? defaultDownloadPath
         self.defaultDownloadDirectory = resolvedDownloadDir
-        Self.defaultDownloadDirectorySyncLock.withLock { $0 = resolvedDownloadDir }
+        if isStandardDefaults {
+            Self.defaultDownloadDirectorySyncLock.withLock { $0 = resolvedDownloadDir }
+        }
         
         self.isSessionLoggingEnabled = defaults.bool(forKey: Keys.isSessionLoggingEnabled)
         if let rawFormat = defaults.string(forKey: Keys.sessionLogFormat), let format = SessionLogFormat(rawValue: rawFormat) {
@@ -483,7 +752,9 @@ public final class AppSettings: ObservableObject {
             ? defaults.bool(forKey: Keys.zmodemEnabled)
             : true
         self.zmodemEnabled = persistedZmodemEnabled
-        Self.zmodemEnabledSyncLock.withLock { $0 = persistedZmodemEnabled }
+        if isStandardDefaults {
+            Self.zmodemEnabledSyncLock.withLock { $0 = persistedZmodemEnabled }
+        }
             
         self.checkForUpdatesOnLaunch = defaults.object(forKey: Keys.checkForUpdatesOnLaunch) != nil
             ? defaults.bool(forKey: Keys.checkForUpdatesOnLaunch)
@@ -505,13 +776,17 @@ public final class AppSettings: ObservableObject {
             ? defaults.bool(forKey: Keys.triggerAutoResponseEnabled)
             : false
         self.triggerAutoResponseEnabled = persistedTriggerAutoResponse
-        Self.triggerAutoResponseSyncLock.withLock { $0 = persistedTriggerAutoResponse }
+        if isStandardDefaults {
+            Self.triggerAutoResponseSyncLock.withLock { $0 = persistedTriggerAutoResponse }
+        }
 
         let persistedAutoShellIntegration = defaults.object(forKey: Keys.autoShellIntegrationEnabled) != nil
             ? defaults.bool(forKey: Keys.autoShellIntegrationEnabled)
             : true
         self.autoShellIntegrationEnabled = persistedAutoShellIntegration
-        Self.autoShellIntegrationSyncLock.withLock { $0 = persistedAutoShellIntegration }
+        if isStandardDefaults {
+            Self.autoShellIntegrationSyncLock.withLock { $0 = persistedAutoShellIntegration }
+        }
 
         self.multilinePasteGuardEnabled = defaults.object(forKey: Keys.multilinePasteGuardEnabled) != nil
             ? defaults.bool(forKey: Keys.multilinePasteGuardEnabled)
@@ -532,7 +807,9 @@ public final class AppSettings: ObservableObject {
         let defaultLogDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent("AetherTerm/Logs", isDirectory: true).path ?? "~/Documents/AetherTerm/Logs"
         
         fontName = "SF Mono"
-        fontSize = 13.0
+        fontSize = Self.defaultTerminalFontSize
+        terminalFontWeight = .regular
+        uiFontScale = .standard
         ligaturesEnabled = false
         lineHeightMultiple = 1.0
         environmentWatermarkEnabled = true
@@ -570,10 +847,12 @@ public final class AppSettings: ObservableObject {
 
         defaults.removeObject(forKey: "externalEdit.preferredEditorBundleID")
         defaults.removeObject(forKey: "externalEdit.autoUploadOnSave")
-        SensitivePasteboardHelper.shared.resetPreferences()
-        DesktopNotificationManager.shared.resetPreferences()
-        iCloudSyncManager.shared.resetPreferences()
-        AppLockManager.shared.resetNonSecurityPreferences()
+        if defaults === UserDefaults.standard {
+            SensitivePasteboardHelper.shared.resetPreferences()
+            DesktopNotificationManager.shared.resetPreferences()
+            iCloudSyncManager.shared.resetPreferences()
+            AppLockManager.shared.resetNonSecurityPreferences()
+        }
         NotificationCenter.default.post(name: Self.didResetToDefaultsNotification, object: self)
     }
 }

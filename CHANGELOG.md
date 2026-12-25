@@ -2,6 +2,65 @@
 
 本项目的版本记录严格遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 与 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/) 规范。
 
+## [v1.36.0] - 2026-12-25 (Build 2026122501)
+
+### ✨ 新增特性 (Features)
+- **多源云端同步与可靠性加固 (`iCloudSyncManager`, `SFTPCloudStorageBackend`, `GitHubCloudStorageBackend`, `CloudSyncSettingsView`, `SyncStatusTitlebarPill`, `WorkspaceSyncStatusToolbarHost`)**：
+  - 在加固既有 **iCloud Drive** 同步的基础上，新增 **自定义 SSH/SFTP 服务器**（远端原子写入、`0600` 权限保护与 `.bak` 备份）与 **自定义 GitHub 仓库 Contents API**（钥匙串安全存储 PAT、`SHA` 乐观并发锁与 `409`/`422`/`401`/`403` 精确处置）共三大云同步后端；
+  - 支持变更后 **4 秒防抖自动推送**（含防回环抑制）与可配置定时同步周期（`15m` / `30m` / `1h`），并在主窗口标题栏右侧新增实时同步状态胶囊与快捷操作弹窗（同步中/已同步/冲突/错误一目了然，一键打开云同步设置）；
+  - Smart Merge 双向合并严格保留本机未脱敏凭据与 `proxyCommand`，并实现写入失败隔离与损坏云端快照 `.corrupted` 自动备份。
+- **终端字体排版升级与全局界面字号缩放 (`AppSettings`, `SettingsView`, `TerminalViewBridge`, `WorkspaceView`, `L10n`)**：
+  - 终端字号范围扩展至 **9–32pt**（完整支持 `⌘+` / `⌘-` / `⌘0` 快捷缩放），新增 **5 档字重**（Light / Regular / Medium / Semibold / Bold，含粗体自动派生）、连字开关、**1.0–1.5× 行高调节**以及 **4 档全局界面字号缩放 (`UIFontScale`)**；
+  - 设置面板新增双栏实时字体排版预览，主终端画布新增 `[PROD]` / `[STAGING]` 环境水印提示，降低生产误操作风险。
+- **高级 SSH 身份代理、自定义参数与主机运维增强 (`Session`, `NativeSSHSession`, `SessionEditModal`, `WorkspaceSupportingViews`)**：
+  - 支持自定义 `IdentityAgent`（System / 1Password / Secretive / 自定义 Socket 路径）、自定义 OpenSSH `-o` 扩展参数、X11 转发 (`-X`)、主机备注 / Runbook 速查以及终端状态栏实时网络往返延迟（RTT）胶囊。
+- **SFTP、终端与标签页高效交互 (`SFTPRemoteOperations`, `SFTPView`, `WorkspaceView`, `CommandPaletteModalView`, `TerminalRingBuffer`)**：
+  - SFTP 远程文件操作新增**原地复制副本**（`cp -a`）与**创建符号链接**（`ln -s`）；
+  - 新增**终端完整记录导出**（`⌘⇧S`）、**标签页拖拽排序与键盘移位**（`⌘⌃←` / `⌘⌃→`）及 **OSC 133 `!` 命令历史检索模式**。
+- **主流终端合规测试矩阵与工程门禁 SOP (`MainstreamVTConformanceTests`, `MainstreamClientParityGapTests`, `LiveServerComprehensiveE2ETests`, `AGENTS.md`, `TEST_SCENARIOS.md`, `scripts/test_vm_acceptance.sh`)**：
+  - 新增主流 VT/SSH 客户端全场景合规套件与 13 场景实机服务器全链路 E2E 测试矩阵（`TC-LIVE-01 ~ 13`，未配置环境变量时自动 `XCTSkip`，严禁硬编码凭据）；
+  - 正式固化 TDD 先写测试再开发原则及 `RG-18`、`RG-19` 发布质量门禁。
+
+### ⚡️ 体验优化 (Improvements)
+- **终端渲染与解析引擎吞吐量跃升 12.4× (`RingBuffer`, `TerminalViewBridge`)**：
+  - 重构 ANSI / TrueColor 解析热路径与 reflow 快速路径，结合 `allowsNonContiguousLayout` 与 `O(log N)` 行号槽位扫描，Release 模式下 ANSI 解析吞吐提升至 **11.76M spans/s**、按键直通延迟降至 **2.66 μs**、RingBuffer 写入达 **3.98M lines/s**、峰值 RSS 压降至 **85.11 MB**。
+- **消除主线程 UI 热点与异步化安全 I/O (`WorkspaceView`, `BatchOpsView`, `CodeEditorView`, `TransferRow`, `SidebarView`, `KeychainStore`, `iCloudSyncManager`)**：
+  - 消除分屏拖拽、批量执行、代码编辑器、传输任务行与侧边栏的主线程高频重算热点；
+  - 将 PBKDF2 密钥派生、Keychain 访问与 iCloud XPC 调度彻底迁出 `@MainActor`，显著提升高负载交互顺滑度。
+- **结构化可观测性 (`ApexLog`)**：
+  - 统一引入基于 `os.Logger` 的 `ApexLog` 分模块日志体系，并默认执行敏感凭据脱敏。
+
+### 🐞 问题修复 (Bug Fixes)
+- **运行时生命周期与 UI 稳定性修复 (`ApexTermApp`, `WorkspaceSupportingViews`, `TerminalViewBridge`, `WorkspaceView`)**：
+  - 修复应用冷启动时未自动引导 `iCloudSyncManager` 导致定时同步与变更推送未激活的问题；
+  - 新增 `ApexMiniSpinner` 替代受限布局场景下的 `ProgressView`，彻底消除 macOS 27 `AppKitProgressView` 约束告警；
+  - 修复多窗口间 `NotificationCenter` 事件串扰、OSC 133 状态栏未实时刷新以及测试套件遗留 3,499 个 `.plist` 偏好文件泄漏的问题。
+- **SSH / PTY / ZMODEM / 传输引擎与安全防线加固 (`NativeSSHSession`, `SSHControlMasterPool`, `ZmodemTransferSession`, `TransferManager`, `IncomingURLRouter`, `SSHTunnelManager`, `SessionLogger`, `KnownHostsManager`, `SessionStore`)**：
+  - 修复 PTY 文件描述符双重关闭竞态并补齐 `FD_CLOEXEC`；为 SSH / SCP 命令参数统一追加 `--` 选项注入防线；修复 App Store 沙盒下 `/dev/tty` 异常与 `~/.ssh` 目录 `0700` 权限自修复；
+  - 修复 ZMODEM `ZFIN` 超时处理、持锁同步 I/O、`ZNAK` 滑动窗口重传与 `.aetherpart` 原子落盘，以及 `TransferManager` 确定性 `.aetherpart` 命名与失败重试租约保留；
+  - 修复 IPv6 隧道与带方括号 `ssh://[ipv6]:port` URL 解析、审计日志跨分片与 `.rawAnsi` 敏感信息脱敏、iCloud SHA-256 基线 `0600` 与本机凭据保留、核心 JSON 损坏文件隔离（`.corrupted`）、`~/.ssh/config` 导出多行注入过滤以及 `KnownHostsManager` 可重入锁死锁隐患。
+- **实机 Ubuntu Linux 全链路 E2E 边界缺陷修复 (`NativeSSHSession`, `SSHControlMasterPool`, `ExternalEditSessionManager`, `AgentlessMonitor`)**：
+  - 修复 `testConnection` 缺少 `-o ControlPath=none` 及密码模式下未禁用本机公钥回退导致的错误密码误判；
+  - 修复连接池模式下 `disconnect()` 未等待 `ControlMaster` 异步退出与 socket 清理完成的竞态；
+  - 修复后台 `probeRemoteHome` 延迟返回时覆盖用户已切换目录（`cd`）以及新连接 `lastReportedDirectory` 未重置为 `nil` 的边界问题；
+  - 修复纯 SFTP 会话打开外部编辑时跳过远端 `stat` 探测导致 `.conflict` 冲突检测失效的问题；
+  - 修复高 UDP 套接字 Linux 主机上 `ss` / `netstat` 截断 SSH 等关键 TCP 监听端口的问题（改为优先输出最多 120 条 TCP 监听，再输出最多 80 条 UDP）。
+
+### 🧪 质量门禁与性能对比 (Verification & Benchmarks)
+- **全量自动化测试与 Tart VM 真机链路验证 (`./scripts/test_vm_acceptance.sh`)**：
+  - 全量 XCTest **1,026 项**（`ApexSSHTests` 860 项 + `ApexCoreTests` 166 项，**0 失败**），`RG-08 ~ RG-19` 全部发布门禁 100% 通过，含 **Tart VM (`macos27`) 真实 SSH/SFTP/监控集成测试全部通过**；
+  - **实机 Ubuntu Linux 全链路 E2E 验证 18/18 全部通过**（`LiveServerComprehensiveE2ETests` `TC-LIVE-01 ~ 13` 13/13 通过 + `PublicServerIntegrationTests` 5/5 通过，0 失败 0 跳过；未配置环境变量时 13/13 自动干净跳过）；
+  - Python 门禁脚本测试（`scripts/tests`）**81/81 全部通过**；Swift 6 零警告零错误。
+- **8 大 Release 性能基准测试 (`FullPerformanceBenchmarkTests`, 8/8 通过)**：
+  - `[Benchmark 1]` RingBuffer 写入吞吐：`3,975,983 行/秒`（`401.93 MB/秒`）
+  - `[Benchmark 2]` ANSI / TrueColor 颜色解析：`11,757,808 spans/秒`（`0.085 μs/span`）
+  - `[Benchmark 3]` 内存水位与驻留集（RSS）：Release 峰值 `85.11 MB`（符合 `≤ 250 MB` 门禁）
+  - `[Benchmark 4]` 16 线程并发写入吞吐：`2,931,766 writes/秒`
+  - `[Benchmark 5]` 64 核 Linux 无代理指标解析：`378,718 次/秒`（`2.64 μs/次`）
+  - `[Benchmark 6]` OpenSSH 500 主机集群解析：`158,134 hosts/秒`
+  - `[Benchmark 7]` SFTP 100 任务并发调度：`996 tasks/秒`
+  - `[Benchmark 8]` 终端物理按键直通延迟：`2.66 微秒 (μs)`（`375,756 keys/秒`）
+
 ## [v1.35.0] - 2026-12-22 (Build 2026122201)
 
 ### ✨ 新增特性 (Features)

@@ -62,6 +62,7 @@ public enum ApexShortcutActionKey: String, CaseIterable, Codable, Sendable {
     case findPrevious
     case jumpPrompt
     case clearScrollback
+    case exportTranscript
     case sendSIGINT
     case sendEOF
     case sendSIGTSTP
@@ -313,6 +314,13 @@ public enum ApexShortcutRegistry {
             title: "清除当前终端屏幕与回滚缓冲区",
             description: "彻底清屏并重置回滚历史（非全屏应用模式）",
             keys: ["⌘", "K"]
+        ),
+        ApexShortcutDefinition(
+            actionKey: .exportTranscript,
+            category: .terminal,
+            title: "导出终端内容…",
+            description: "将当前终端缓冲区导出为纯文本 (.txt) 或原始 ANSI (.ansi) 文件",
+            keys: ["⌘", "⇧", "S"]
         ),
         ApexShortcutDefinition(
             actionKey: .sendSIGINT,

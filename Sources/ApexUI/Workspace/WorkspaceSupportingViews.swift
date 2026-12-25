@@ -1383,3 +1383,120 @@ struct EnvironmentTierBadgeView: View {
             .fixedSize()
     }
 }
+
+/// Compact popover button displaying a session's host notes / runbook from the workspace header.
+struct SessionNotesPopoverButton: View {
+    let sessionName: String
+    let notes: String
+    var compact: Bool = false
+
+    @State private var isPopoverPresented: Bool = false
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button {
+            isPopoverPresented.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "note.text")
+                    .font(.system(size: compact ? 10 : 10.5, weight: .semibold))
+                if !compact {
+                    Text("备注")
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                }
+            }
+            .foregroundStyle(isPopoverPresented ? ApexStyle.accent : ApexStyle.secondary)
+            .padding(.horizontal, compact ? 5 : 8)
+            .padding(.vertical, compact ? 2 : 4)
+            .background(
+                Capsule()
+                    .fill(isPopoverPresented ? ApexStyle.accent.opacity(0.14) : (isHovered ? ApexStyle.primary.opacity(0.06) : ApexStyle.surface.opacity(0.65)))
+            )
+            .overlay(
+                Capsule()
+                    .stroke(isPopoverPresented ? ApexStyle.accent.opacity(0.45) : ApexStyle.border.opacity(0.6), lineWidth: 0.75)
+            )
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .onHover { hovering in
+            withAnimation(ApexStyle.hoverTransition) {
+                isHovered = hovering
+            }
+        }
+        .help("查看主机备注 / 运维手册")
+        .accessibilityLabel("查看 \(sessionName) 主机备注")
+        .accessibilityIdentifier("workspace.sessionNotesButton")
+        .popover(isPresented: $isPopoverPresented, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: ApexStyle.s2) {
+                HStack(spacing: ApexStyle.s2) {
+                    Image(systemName: "note.text")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(ApexStyle.accent)
+                        .accessibilityHidden(true)
+                    Text("\(sessionName) · 主机备注")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(ApexStyle.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer()
+                    ApexIconButton(icon: "doc.on.doc", label: "复制备注内容", size: 22, iconSize: 10.5) {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(notes, forType: .string)
+                        NotificationCenter.default.post(
+                            name: NSNotification.Name("ShowStatusToast"),
+                            object: "已复制主机备注"
+                        )
+                    }
+                }
+                Divider()
+                ScrollView {
+                    Text(notes)
+                        .font(.system(size: 12))
+                        .foregroundColor(ApexStyle.primary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 220)
+            }
+            .padding(ApexStyle.s3)
+            .frame(width: 320)
+            .background(ApexStyle.surface)
+            .apexTheme()
+        }
+    }
+}
+
+/// Compact live SSH RTT pill shown in the bottom status bar when passive latency samples exist.
+struct StatusBarLatencyPillView: View {
+    @ObservedObject var pane: TerminalPaneItem
+    let isRemoteSSH: Bool
+
+    var body: some View {
+        if isRemoteSSH,
+           pane.connectionState == .connected,
+           let ms = pane.lastLatencyMs,
+           let text = WorkspaceView.formatLatencyPill(ms: ms) {
+            let tint: Color = ms < 80 ? ApexStyle.success : (ms <= 200 ? ApexStyle.warning : ApexStyle.error)
+            HStack(spacing: 3) {
+                Circle()
+                    .fill(tint)
+                    .frame(width: 5, height: 5)
+                Text(text)
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundColor(tint)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            .padding(.horizontal, 6)
+            .frame(height: 18)
+            .background(tint.opacity(0.12), in: Capsule())
+            .overlay(Capsule().stroke(tint.opacity(0.32), lineWidth: 0.6))
+            .help("当前 SSH 会话实时往返延迟 (RTT: \(text))")
+            .accessibilityLabel("SSH 实时延迟 \(text)")
+            .accessibilityIdentifier("statusBar.latencyPill")
+        }
+    }
+}

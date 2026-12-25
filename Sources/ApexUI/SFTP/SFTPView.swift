@@ -1171,7 +1171,7 @@ public struct SFTPView: View {
             SFTPFileInspectorSheet(item: item, session: session)
                 .apexTheme()
         }
-        .alert("创建符号链接 (ln -s)", isPresented: $isShowingSymlinkAlert) {
+        .alert("创建软链接 (ln -s)", isPresented: $isShowingSymlinkAlert) {
             TextField("链接名称", text: $symlinkNameText)
                 .autocorrectionDisabled()
             Button("创建") {
@@ -1437,11 +1437,11 @@ public struct SFTPView: View {
                     chmodRecursive = false
                     isShowingChmodAlert = true
                 }
-                Button("在服务器端创建副本 (快速克隆)") {
+                Button("创建副本") {
                     selectedPaths = [item.path]
                     performServerSideDuplicate(item)
                 }
-                Button("创建符号链接 (ln -s)...") {
+                Button("创建软链接…") {
                     selectedPaths = [item.path]
                     itemToSymlink = item
                     symlinkNameText = "\(item.name)-link"

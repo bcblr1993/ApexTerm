@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 import ApexCore
 import ApexSSH
 import ApexTerminal
@@ -413,6 +414,109 @@ extension WorkspaceView {
             sessionIDs: Set(ids),
             folderName: folderName
         )
+    }
+
+    public static func suggestedTranscriptFileName(
+        for sessionName: String,
+        includeANSI: Bool,
+        date: Date = Date()
+    ) -> String {
+        let forbidden = CharacterSet(charactersIn: "/:\\?%*|\"<>")
+        let sanitized = sessionName
+            .components(separatedBy: forbidden)
+            .joined(separator: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = sanitized.isEmpty ? "terminal" : sanitized
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyyMMdd-HHmmss"
+        let ext = includeANSI ? "ansi" : "txt"
+        return "\(base)-\(fmt.string(from: date)).\(ext)"
+    }
+
+    public static func buildTranscriptExportData(
+        from ringBuffer: TerminalRingBuffer,
+        includeANSI: Bool
+    ) -> Data {
+        let text = ringBuffer.exportTranscript(includeANSI: includeANSI)
+        return Data(text.utf8)
+    }
+
+    func exportActiveTerminalTranscript() {
+        guard let tab = currentTab, let pane = tab.activePane ?? tab.panes.first else {
+            showHUDToast("当前没有打开的终端可导出", isWarning: true)
+            return
+        }
+
+        let panel = NSSavePanel()
+        panel.title = "导出终端内容"
+        panel.prompt = "导出"
+        panel.canCreateDirectories = true
+        let ansiType = UTType(filenameExtension: "ansi") ?? .plainText
+        panel.allowedContentTypes = [.plainText, ansiType]
+        let sessionName = resolvedSession(for: tab).name
+        panel.nameFieldStringValue = Self.suggestedTranscriptFileName(for: sessionName, includeANSI: false)
+
+        let formatPopup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 220, height: 26), pullsDown: false)
+        formatPopup.addItems(withTitles: ["纯文本 (.txt，不含 ANSI 转义码)", "原始 ANSI (.ansi，保留颜色序列)"])
+        formatPopup.selectItem(at: 0)
+
+        @MainActor
+        final class TranscriptFormatAccessoryTarget: NSObject {
+            weak var panel: NSSavePanel?
+            let sessionName: String
+            let ansiType: UTType
+            init(panel: NSSavePanel, sessionName: String, ansiType: UTType) {
+                self.panel = panel
+                self.sessionName = sessionName
+                self.ansiType = ansiType
+            }
+            @objc func formatChanged(_ sender: NSPopUpButton) {
+                guard let panel else { return }
+                let includeANSI = sender.indexOfSelectedItem == 1
+                panel.allowedContentTypes = includeANSI ? [ansiType, .plainText] : [.plainText, ansiType]
+                let currentName = panel.nameFieldStringValue
+                let nsName = currentName as NSString
+                let base = nsName.deletingPathExtension
+                let ext = includeANSI ? "ansi" : "txt"
+                panel.nameFieldStringValue = base.isEmpty
+                    ? WorkspaceView.suggestedTranscriptFileName(for: sessionName, includeANSI: includeANSI)
+                    : "\(base).\(ext)"
+            }
+        }
+
+        let accessoryTarget = TranscriptFormatAccessoryTarget(panel: panel, sessionName: sessionName, ansiType: ansiType)
+        formatPopup.target = accessoryTarget
+        formatPopup.action = #selector(TranscriptFormatAccessoryTarget.formatChanged(_:))
+
+        let accessoryContainer = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 36))
+        let label = NSTextField(labelWithString: "导出格式:")
+        label.frame = NSRect(x: 8, y: 9, width: 64, height: 18)
+        formatPopup.frame = NSRect(x: 76, y: 5, width: 236, height: 26)
+        accessoryContainer.addSubview(label)
+        accessoryContainer.addSubview(formatPopup)
+        panel.accessoryView = accessoryContainer
+
+        let handleResponse: (NSApplication.ModalResponse) -> Void = { response in
+            // Keep accessoryTarget alive until modal closes.
+            withExtendedLifetime(accessoryTarget) {
+                guard response == .OK, let url = panel.url else { return }
+                let includeANSI = formatPopup.indexOfSelectedItem == 1 || url.pathExtension.lowercased() == "ansi"
+                let data = Self.buildTranscriptExportData(from: pane.ringBuffer, includeANSI: includeANSI)
+                do {
+                    try data.write(to: url, options: .atomic)
+                    self.showHUDToast("已导出终端内容至 \(url.lastPathComponent)")
+                } catch {
+                    self.showHUDToast("导出终端内容失败：\(error.localizedDescription)", isWarning: true)
+                }
+            }
+        }
+
+        if let window = windowReference.window ?? NSApp.keyWindow ?? NSApp.mainWindow {
+            panel.beginSheetModal(for: window, completionHandler: handleResponse)
+        } else {
+            handleResponse(panel.runModal())
+        }
     }
 
     func copyLastCommandOutput() {

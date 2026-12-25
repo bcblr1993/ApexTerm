@@ -90,6 +90,7 @@ private final class ApexTermAppDelegate: NSObject, NSApplicationDelegate, UNUser
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         SSHKeyVaultManager.cleanupStaleMaterializedKeys()
+        SessionStore.shared.pruneStaleRemotePathDefaults()
         if UserDefaults.standard.bool(forKey: "icloud.sync.autoEnabled") {
             let syncManager = iCloudSyncManager.shared
             if syncManager.isAutoSyncEnabled && ProcessInfo.processInfo.environment["APEX_UI_TEST_REOPEN"] != "1" {
@@ -738,6 +739,13 @@ struct ApexTermApp: App {
                     clearActiveTerminalScreen()
                 }
                 .keyboardShortcut("k", modifiers: .command)
+                .disabled(lockManager.isLocked || !activeTabs.contains(where: { $0.id == selectedTabId }))
+
+                Button("导出终端内容…") {
+                    guard !lockManager.isLocked else { return }
+                    NotificationCenter.default.post(name: WorkspaceView.exportTranscriptNotification, object: nil)
+                }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
                 .disabled(lockManager.isLocked || !activeTabs.contains(where: { $0.id == selectedTabId }))
                 
                 Divider()

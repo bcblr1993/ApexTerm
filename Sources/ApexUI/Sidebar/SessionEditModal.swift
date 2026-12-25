@@ -31,11 +31,15 @@ public struct SessionEditModal: View {
     @State private var selectedVaultKeyId: UUID? = nil
     @State private var jumpServerChain: [UUID] = []
     @State private var forwardAgent: Bool = false
+    @State private var forwardX11: Bool = false
     @State private var compression: Bool = false
     @State private var proxyCommand: String = ""
+    @State private var identityAgentPath: String = ""
+    @State private var customSSHOptionsText: String = ""
     @State private var isAdvancedSSHExpanded: Bool = false
     @State private var folder: String = "常用会话"
     @State private var tags: String = ""
+    @State private var notes: String = ""
     @State private var colorHex: String = "#0A84FF"
     @State private var environmentTier: EnvironmentTier? = nil
     @State private var agentlessMonitor: Bool = true
@@ -756,6 +760,34 @@ public struct SessionEditModal: View {
                             .accessibilityAddTraits(isCur ? .isSelected : [])
                         }
                     }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("主机备注 / 运维手册 (Notes / Runbook)")
+                            .font(.caption)
+                            .foregroundStyle(ApexStyle.secondary)
+                        ZStack(alignment: .topLeading) {
+                            TextEditor(text: $notes)
+                                .font(.system(.callout))
+                                .scrollContentBackground(.hidden)
+                                .padding(4)
+                                .frame(minHeight: 56, maxHeight: 110)
+                                .accessibilityLabel("主机备注与运维手册")
+                                .accessibilityIdentifier("session.notes")
+                            if notes.isEmpty {
+                                Text("记录负责人、业务端口、重启步骤或变更注意事项（支持侧栏与命令面板搜索）")
+                                    .font(.system(.callout))
+                                    .foregroundStyle(ApexStyle.secondary.opacity(0.6))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 6)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
+                                .stroke(ApexStyle.border, lineWidth: 1)
+                        )
+                    }
                 }
                 
                 // 4. 特性与监控
@@ -779,23 +811,115 @@ public struct SessionEditModal: View {
                         .font(.caption)
                         .foregroundStyle(ApexStyle.secondary)
 
-                    DisclosureGroup("高级 SSH 选项 (-A / -C / ProxyCommand)", isExpanded: $isAdvancedSSHExpanded) {
-                        VStack(alignment: .leading, spacing: 8) {
+                    DisclosureGroup("高级 SSH 选项 (-A / -X / -C / IdentityAgent / -o)", isExpanded: $isAdvancedSSHExpanded) {
+                        VStack(alignment: .leading, spacing: 10) {
                             Toggle("SSH Agent 转发 (-A)", isOn: $forwardAgent)
                                 .accessibilityIdentifier("session.forwardAgentToggle")
                             Text("仅在受信任的远端主机启用，开启后远端可使用本机 SSH Agent 密钥认证。")
                                 .font(.caption2)
                                 .foregroundStyle(ApexStyle.secondary)
 
+                            Toggle("X11 图形界面转发 (-X)", isOn: $forwardX11)
+                                .accessibilityIdentifier("session.forwardX11Toggle")
+                            Text("仅在交互式 SSH 会话生效，需本机已运行 XQuartz / X11 服务。")
+                                .font(.caption2)
+                                .foregroundStyle(ApexStyle.secondary)
+
                             Toggle("启用链路压缩 (-C)", isOn: $compression)
                                 .accessibilityIdentifier("session.compressionToggle")
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("IdentityAgent 套接字")
+                                        .font(.caption)
+                                        .foregroundStyle(ApexStyle.secondary)
+                                    Spacer()
+                                    let detected = SSHIdentityAgentPreset.detectedPresets()
+                                    Menu {
+                                        ForEach(SSHIdentityAgentPreset.allCases) { preset in
+                                            let isDetected = detected.contains(preset)
+                                            Button {
+                                                identityAgentPath = preset.portableSocketPath ?? ""
+                                            } label: {
+                                                Text(isDetected ? "\(preset.displayName)（已检测）" : preset.displayName)
+                                            }
+                                        }
+                                        Divider()
+                                        Button("禁用 Agent (none)") {
+                                            identityAgentPath = "none"
+                                        }
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "key.viewfinder")
+                                                .font(.system(size: 10, weight: .semibold))
+                                            Text("快速选择预设…")
+                                                .font(.system(size: 11, weight: .medium))
+                                        }
+                                        .foregroundColor(ApexStyle.accent)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(ApexStyle.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
+                                                .stroke(ApexStyle.accent.opacity(0.25), lineWidth: 0.75)
+                                        )
+                                    }
+                                    .menuStyle(.borderlessButton)
+                                    .menuIndicator(.hidden)
+                                    .fixedSize()
+                                    .accessibilityLabel("选择 IdentityAgent 预设")
+                                    .accessibilityIdentifier("session.identityAgentPresetMenu")
+                                }
+
+                                TextField("留空使用系统默认 SSH_AUTH_SOCK，或填写 1Password / Secretive / 自定义路径", text: $identityAgentPath)
+                                    .accessibilityLabel("IdentityAgent 路径")
+                                    .accessibilityIdentifier("session.identityAgentPath")
+                                    .font(.system(.body, design: .monospaced))
+                            }
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("自定义 OpenSSH 选项 (-o Key=Value，每行一条)")
+                                    .font(.caption)
+                                    .foregroundStyle(ApexStyle.secondary)
+                                ZStack(alignment: .topLeading) {
+                                    TextEditor(text: $customSSHOptionsText)
+                                        .font(.system(.body, design: .monospaced))
+                                        .scrollContentBackground(.hidden)
+                                        .padding(4)
+                                        .frame(minHeight: 52, maxHeight: 92)
+                                        .accessibilityLabel("自定义 OpenSSH 选项")
+                                        .accessibilityIdentifier("session.customSSHOptions")
+                                    if customSSHOptionsText.isEmpty {
+                                        Text("ServerAliveCountMax=3\nConnectTimeout=10")
+                                            .font(.system(.body, design: .monospaced))
+                                            .foregroundStyle(ApexStyle.secondary.opacity(0.6))
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 6)
+                                            .allowsHitTesting(false)
+                                    }
+                                }
+                                .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
+                                        .stroke(customOptionsValidationMessage != nil ? ApexStyle.error : ApexStyle.border, lineWidth: 1)
+                                )
+                                if let optErr = customOptionsValidationMessage {
+                                    Text(optErr)
+                                        .font(.caption2)
+                                        .foregroundStyle(ApexStyle.error)
+                                } else {
+                                    Text("支持安全 OpenSSH 选项；出于安全原因将自动拦截 ProxyCommand、LocalCommand、Include 等命令执行类指令。")
+                                        .font(.caption2)
+                                        .foregroundStyle(ApexStyle.secondary)
+                                }
+                            }
 
                             TextField("自定义 ProxyCommand (如 nc -X 5 -x 127.0.0.1:1080 %h %p)", text: $proxyCommand)
                                 .accessibilityLabel("自定义 ProxyCommand")
                                 .accessibilityIdentifier("session.proxyCommand")
                                 .font(.system(.body, design: .monospaced))
 
-                            if let sandboxWarn = ProxyCommandValidator.sandboxWarning(for: proxyCommand, isAppStore: DistributionChannel.current == .appStore) {
+                            if let sandboxWarn = advancedSSHSandboxAdvisory {
                                 Label(sandboxWarn, systemImage: "exclamationmark.triangle.fill")
                                     .font(.caption2)
                                     .foregroundStyle(ApexStyle.warning)
@@ -893,7 +1017,7 @@ public struct SessionEditModal: View {
                     .help(result.isSuccess ? "连接正常" : (result.errorMessage ?? "连接失败"))
                     .accessibilityIdentifier("session.testResultBanner")
                     .transition(.opacity)
-                } else if let message = saveError ?? jumpCycleMessage ?? authValidationMessage ?? envValidationMessage {
+                } else if let message = saveError ?? jumpCycleMessage ?? authValidationMessage ?? customOptionsValidationMessage ?? envValidationMessage {
                     Text(message)
                         .font(.caption)
                         .foregroundStyle(saveError != nil ? ApexStyle.error : ApexStyle.warning)
@@ -923,7 +1047,7 @@ public struct SessionEditModal: View {
                 ) {
                     saveSession()
                 }
-                .disabled(host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !isValidPort || authValidationMessage != nil || envValidationMessage != nil || jumpCycleMessage != nil)
+                .disabled(host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !isValidPort || authValidationMessage != nil || customOptionsValidationMessage != nil || envValidationMessage != nil || jumpCycleMessage != nil)
                 .keyboardShortcut(.defaultAction)
             }
             .padding(ApexStyle.s4)
@@ -965,8 +1089,11 @@ public struct SessionEditModal: View {
         }
         .onChange(of: jumpServerChain) { _, _ in invalidateTestResult() }
         .onChange(of: forwardAgent) { _, _ in invalidateTestResult() }
+        .onChange(of: forwardX11) { _, _ in invalidateTestResult() }
         .onChange(of: compression) { _, _ in invalidateTestResult() }
         .onChange(of: proxyCommand) { _, _ in invalidateTestResult() }
+        .onChange(of: identityAgentPath) { _, _ in invalidateTestResult() }
+        .onChange(of: customSSHOptionsText) { _, _ in invalidateTestResult() }
     }
 
     @ViewBuilder
@@ -1108,6 +1235,51 @@ public struct SessionEditModal: View {
         Self.environmentValidationMessage(for: environmentVariablesText)
     }
 
+    private var customOptionsValidationMessage: String? {
+        Self.customSSHOptionsValidationMessage(for: customSSHOptionsText)
+    }
+
+    private var advancedSSHSandboxAdvisory: String? {
+        let previewSession = Session(
+            name: name.isEmpty ? "preview" : name,
+            host: host.isEmpty ? "example.com" : host,
+            username: username.isEmpty ? "root" : username,
+            proxyCommand: proxyCommand,
+            identityAgentPath: identityAgentPath,
+            forwardX11: forwardX11 ? true : nil
+        )
+        return ProxyCommandValidator.sandboxAdvisory(
+            for: previewSession,
+            isAppStore: DistributionChannel.current == .appStore
+        )
+    }
+
+    nonisolated public static func parseCustomSSHOptions(_ text: String) -> (valid: [String], invalid: [String]) {
+        var valid: [String] = []
+        var invalid: [String] = []
+        for rawLine in text.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { continue }
+            if let normalized = SSHArgumentBuilder.validateCustomSSHOption(trimmed) {
+                valid.append(normalized)
+            } else {
+                invalid.append(trimmed)
+            }
+        }
+        return (valid, invalid)
+    }
+
+    nonisolated public static func formatCustomSSHOptions(_ options: [String]?) -> String {
+        guard let options, !options.isEmpty else { return "" }
+        return options.joined(separator: "\n")
+    }
+
+    nonisolated public static func customSSHOptionsValidationMessage(for text: String) -> String? {
+        let parsed = parseCustomSSHOptions(text)
+        guard !parsed.invalid.isEmpty else { return nil }
+        return "无效或受限的 SSH 选项：\(parsed.invalid.prefix(2).joined(separator: ", "))（请使用 Key=Value 格式）"
+    }
+
     private var jumpCycleMessage: String? {
         guard !jumpServerChain.isEmpty else { return nil }
         let sessionId = isCloning ? UUID() : (initialSession?.id ?? UUID())
@@ -1192,6 +1364,8 @@ public struct SessionEditModal: View {
         }
 
         let trimmedProxyCmd = proxyCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedIdentityAgent = identityAgentPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedCustomOptions = Self.parseCustomSSHOptions(customSSHOptionsText)
         let candidateSession = Session(
             id: isCloning ? UUID() : (initialSession?.id ?? UUID()),
             name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? trimmedHost : name.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1204,7 +1378,10 @@ public struct SessionEditModal: View {
             jumpServerChain: jumpServerChain,
             forwardAgent: forwardAgent,
             compression: compression,
-            proxyCommand: trimmedProxyCmd.isEmpty ? nil : trimmedProxyCmd
+            proxyCommand: trimmedProxyCmd.isEmpty ? nil : trimmedProxyCmd,
+            identityAgentPath: trimmedIdentityAgent.isEmpty ? nil : trimmedIdentityAgent,
+            customSSHOptions: parsedCustomOptions.valid.isEmpty ? nil : parsedCustomOptions.valid,
+            forwardX11: forwardX11 ? true : nil
         )
 
         let attemptId = UUID()
@@ -1247,6 +1424,7 @@ public struct SessionEditModal: View {
         username = s.username
         folder = SidebarView.normalizedFolder(of: s)
         tags = s.tags.joined(separator: ", ")
+        notes = s.notes ?? ""
         colorHex = s.colorHex ?? "#0A84FF"
         environmentTier = s.environmentTier
         agentlessMonitor = s.agentlessMonitorEnabled
@@ -1259,9 +1437,17 @@ public struct SessionEditModal: View {
         
         jumpServerChain = s.effectiveJumpServerChain
         forwardAgent = s.forwardAgent
+        forwardX11 = s.forwardX11 == true
         compression = s.compression
         proxyCommand = s.proxyCommand ?? ""
-        isAdvancedSSHExpanded = s.forwardAgent || s.compression || !(s.proxyCommand?.isEmpty ?? true)
+        identityAgentPath = s.identityAgentPath ?? ""
+        customSSHOptionsText = Self.formatCustomSSHOptions(s.customSSHOptions)
+        isAdvancedSSHExpanded = s.forwardAgent
+            || s.compression
+            || s.forwardX11 == true
+            || !(s.proxyCommand?.isEmpty ?? true)
+            || !(s.identityAgentPath?.isEmpty ?? true)
+            || !(s.customSSHOptions?.isEmpty ?? true)
         
         switch s.authMethod {
         case .password(let ref):
@@ -1362,8 +1548,15 @@ public struct SessionEditModal: View {
         let trimmedInitDir = initialWorkingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedStartupCmd = startupCommand.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedProxyCmd = proxyCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedIdentityAgent = identityAgentPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedNotes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
         if let jumpCycleMessage {
             saveError = jumpCycleMessage
+            return
+        }
+        let parsedCustomOptions = Self.parseCustomSSHOptions(customSSHOptionsText)
+        if !parsedCustomOptions.invalid.isEmpty {
+            saveError = Self.customSSHOptionsValidationMessage(for: customSSHOptionsText)
             return
         }
         let parsedEnv = SessionStartupHelper.parseEnvLines(environmentVariablesText)
@@ -1406,8 +1599,12 @@ public struct SessionEditModal: View {
         let capturedEnvTier = environmentTier
         let capturedJumpChain = jumpServerChain
         let capturedForwardAgent = forwardAgent
+        let capturedForwardX11: Bool? = forwardX11 ? true : nil
         let capturedCompression = compression
         let capturedProxyCmd = trimmedProxyCmd.isEmpty ? nil : trimmedProxyCmd
+        let capturedIdentityAgent = trimmedIdentityAgent.isEmpty ? nil : trimmedIdentityAgent
+        let capturedCustomOptions: [String]? = parsedCustomOptions.valid.isEmpty ? nil : parsedCustomOptions.valid
+        let capturedNotes: String? = trimmedNotes.isEmpty ? nil : notes
         let capturedMonitor = agentlessMonitor
         let capturedAutoSync = sftpAutoSync
         let capturedKeepAlive = keepAliveInterval
@@ -1481,6 +1678,9 @@ public struct SessionEditModal: View {
                         forwardAgent: capturedForwardAgent,
                         compression: capturedCompression,
                         proxyCommand: capturedProxyCmd,
+                        identityAgentPath: capturedIdentityAgent,
+                        customSSHOptions: capturedCustomOptions,
+                        forwardX11: capturedForwardX11,
                         agentlessMonitorEnabled: capturedMonitor,
                         sftpAutoSyncEnabled: capturedAutoSync,
                         keepAliveIntervalSeconds: capturedKeepAlive,
@@ -1490,6 +1690,7 @@ public struct SessionEditModal: View {
                         environmentVariables: capturedEnvVars,
                         shellIntegrationEnabled: capturedShellInt,
                         tmuxSessionName: capturedTmuxName,
+                        notes: capturedNotes,
                         createdAt: capturedCreatedAt,
                         lastConnectedAt: capturedLastConnectedAt,
                         updatedAt: Date()

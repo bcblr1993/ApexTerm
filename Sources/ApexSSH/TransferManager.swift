@@ -379,6 +379,8 @@ public final class TransferManager: ObservableObject {
             do {
                 _ = try accessResult.get()
             } catch {
+                let sanitized = ApexLog.sanitize(error.localizedDescription)
+                ApexLog.sftp.warning("SFTP upload file-access lease failed: \(sanitized, privacy: .public)")
                 if let index = self.tasks.firstIndex(where: { $0.id == taskId }) {
                     self.tasks[index].status = .failed(error.localizedDescription)
                     self.tasks[index].completedAt = Date()
@@ -499,6 +501,8 @@ public final class TransferManager: ObservableObject {
             do {
                 _ = try accessResult.get()
             } catch {
+                let sanitized = ApexLog.sanitize(error.localizedDescription)
+                ApexLog.sftp.warning("SFTP download file-access lease failed: \(sanitized, privacy: .public)")
                 if let index = self.tasks.firstIndex(where: { $0.id == taskId }) {
                     self.tasks[index].status = .failed(error.localizedDescription)
                     self.tasks[index].completedAt = Date()
@@ -774,6 +778,8 @@ public final class TransferManager: ObservableObject {
               tasks[idx].status != .cancelled else {
             return
         }
+        let sanitized = ApexLog.sanitize(error.localizedDescription)
+        ApexLog.sftp.error("SFTP external transfer failed: \(sanitized, privacy: .public)")
         tasks[idx].status = .failed(error.localizedDescription)
         tasks[idx].completedAt = Date()
         lastSpeedSampleTime.removeValue(forKey: taskId)
@@ -898,6 +904,8 @@ public final class TransferManager: ObservableObject {
                 if Task.isCancelled || error is CancellationError || tasks[finalIdx].status == .cancelled {
                     tasks[finalIdx].status = .cancelled
                 } else {
+                    let sanitized = ApexLog.sanitize(error.localizedDescription)
+                    ApexLog.sftp.error("SFTP upload failed: \(sanitized, privacy: .public)")
                     tasks[finalIdx].status = .failed(error.localizedDescription)
                 }
                 tasks[finalIdx].completedAt = Date()
@@ -1119,6 +1127,8 @@ public final class TransferManager: ObservableObject {
                 if isCancelled {
                     tasks[finalIdx].status = .cancelled
                 } else {
+                    let sanitized = ApexLog.sanitize(error.localizedDescription)
+                    ApexLog.sftp.error("SFTP download failed: \(sanitized, privacy: .public)")
                     tasks[finalIdx].status = .failed(error.localizedDescription)
                 }
                 tasks[finalIdx].completedAt = Date()

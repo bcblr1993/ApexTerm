@@ -60,6 +60,8 @@ public struct CommandPaletteModalView: View {
                     return "在侧边栏新建一个平级会话分组"
                 case .quickConnect:
                     return "聚焦侧边栏快速直连输入框 (user@host[:port])"
+                case .exportTranscript:
+                    return "将当前终端缓冲区导出为纯文本 (.txt) 或原始 ANSI (.ansi)"
                 default:
                     return "功能操作"
                 }
@@ -79,7 +81,17 @@ public struct CommandPaletteModalView: View {
         
         // 2. Sessions
         for s in store.sessions {
-            let sub = s.isLocal ? "本机 Shell (\(s.username))" : "\(s.username)@\(s.host):\(s.port)"
+            let baseSub = s.isLocal ? "本机 Shell (\(s.username))" : "\(s.username)@\(s.host):\(s.port)"
+            let trimmedNote = s.notes?
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let sub: String
+            if let trimmedNote, !trimmedNote.isEmpty {
+                sub = "\(baseSub) · \(trimmedNote)"
+            } else {
+                sub = baseSub
+            }
             items.append(
                 CommandPaletteItem(
                     id: CommandPaletteItem.stableID(for: "session.\(s.id.uuidString)"),

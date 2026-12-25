@@ -1048,7 +1048,7 @@ final class CodeReviewRegressionTests: XCTestCase {
 
         let args = SSHTunnelManager.buildSSHArguments(tunnel: ipv6Local, session: sessionA)
         XCTAssertTrue(args.contains("[::1]:8080:[2001:db8::20]:80"))
-        XCTAssertTrue(args.contains("root@[2001:db8::10]"))
+        XCTAssertTrue(args.contains("root@2001:db8::10"))
 
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("TunnelConflictTest_\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)

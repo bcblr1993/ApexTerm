@@ -1449,7 +1449,8 @@ public struct SidebarView: View {
         return session.name.localizedCaseInsensitiveContains(query) ||
             session.host.localizedCaseInsensitiveContains(query) ||
             session.tags.contains(where: { $0.localizedCaseInsensitiveContains(query) }) ||
-            (session.environmentTier?.badgeText.localizedCaseInsensitiveContains(query) == true)
+            (session.environmentTier?.badgeText.localizedCaseInsensitiveContains(query) == true) ||
+            (session.notes?.localizedCaseInsensitiveContains(query) == true)
     }
 
     public static func matchesSmartFilter(

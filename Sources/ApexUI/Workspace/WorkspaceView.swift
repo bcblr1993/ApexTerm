@@ -75,8 +75,28 @@ public struct WorkspaceView: View {
     public static let requestCloseOtherTabsNotification = Notification.Name("ApexTermRequestCloseOtherTabs")
     public static let moveActiveTabLeftNotification = Notification.Name("ApexTermMoveActiveTabLeft")
     public static let moveActiveTabRightNotification = Notification.Name("ApexTermMoveActiveTabRight")
+    public static let exportTranscriptNotification = Notification.Name("ApexTermExportTranscript")
     public static let toggleSFTPNotification = Notification.Name("TriggerToggleSFTP")
     public static let toggleBroadcastBarNotification = Notification.Name("TriggerToggleBroadcastBar")
+
+    /// Computes the subtle corner watermark label for a terminal pane based on user preference and session tier.
+    nonisolated public static func environmentWatermarkText(
+        for tier: EnvironmentTier?,
+        enabled: Bool
+    ) -> String? {
+        guard enabled, let tier else { return nil }
+        switch tier {
+        case .prod: return "PROD"
+        case .staging: return "STAGING"
+        case .dev: return nil
+        }
+    }
+
+    /// Formats a passive SSH RTT measurement for the compact status bar latency pill.
+    nonisolated public static func formatLatencyPill(ms: Int?) -> String? {
+        guard let ms, ms > 0 else { return nil }
+        return "\(ms)ms"
+    }
     
     // Tab Rename
     @State private var tabToRename: TerminalTabItem?
@@ -423,6 +443,17 @@ public struct WorkspaceView: View {
                         }
                     }
 
+                    if let tab = currentTab,
+                       let rawNotes = resolvedSession(for: tab).notes?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !rawNotes.isEmpty {
+                        SessionNotesPopoverButton(
+                            sessionName: resolvedSession(for: tab).name,
+                            notes: rawNotes,
+                            compact: false
+                        )
+                        .padding(.trailing, activeTabs.count > 1 ? 0 : ApexStyle.s4)
+                    }
+
                     if activeTabs.count > 1 {
                         broadcastBarTogglePill
                             .padding(.trailing, ApexStyle.s4)
@@ -545,6 +576,9 @@ public struct WorkspaceView: View {
                     .disabled(currentTab == nil)
                 Button("") { copyLastCommandOutput() }
                     .keyboardShortcut("c", modifiers: [.command, .option])
+                Button("") { exportActiveTerminalTranscript() }
+                    .keyboardShortcut("s", modifiers: [.command, .shift])
+                    .disabled(currentTab == nil)
             }
             .frame(width: 0, height: 0)
             .opacity(0)
@@ -818,6 +852,10 @@ public struct WorkspaceView: View {
         .onReceive(NotificationCenter.default.publisher(for: Self.moveActiveTabRightNotification)) { _ in
             guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow else { return }
             moveActiveTab(by: 1)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Self.exportTranscriptNotification)) { _ in
+            guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow else { return }
+            exportActiveTerminalTranscript()
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("ApexTermOpenNewSessionModal"))) { _ in
             guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow else { return }
@@ -1257,6 +1295,8 @@ public struct WorkspaceView: View {
                 NotificationCenter.default.post(name: SidebarView.focusQuickConnectNotification, object: nil)
             case .clearScrollback:
                 clearActiveTerminalScrollback()
+            case .exportTranscript:
+                exportActiveTerminalTranscript()
             case .lockApp:
                 AppLockManager.shared.lockNow()
             case .openSettings:
@@ -1873,6 +1913,10 @@ private struct PaneContainerView: View {
                     .accessibilityValue(isFocused ? "当前焦点" : "非活动")
                     .accessibilityAddTraits(isFocused ? .isSelected : [])
 
+                    if let rawNotes = pane.session.notes?.trimmingCharacters(in: .whitespacesAndNewlines), !rawNotes.isEmpty {
+                        SessionNotesPopoverButton(sessionName: pane.session.name, notes: rawNotes, compact: true)
+                    }
+
                     ApexIconButton(
                         icon: "xmark",
                         label: "关闭此分屏",
@@ -2007,6 +2051,15 @@ private struct PaneContainerView: View {
                     multilinePasteGuardEnabled: themeSettings.multilinePasteGuardEnabled,
                     prodPasteGuardEnabled: themeSettings.prodPasteGuardEnabled,
                     isProductionEnvironment: pane.session.environmentTier == .prod,
+                    ligaturesEnabled: themeSettings.ligaturesEnabled,
+                    lineHeightMultiple: CGFloat(themeSettings.lineHeightMultiple),
+                    environmentWatermarkText: WorkspaceView.environmentWatermarkText(
+                        for: pane.session.environmentTier,
+                        enabled: themeSettings.environmentWatermarkEnabled
+                    ),
+                    onExportTranscript: {
+                        NotificationCenter.default.post(name: WorkspaceView.exportTranscriptNotification, object: nil)
+                    },
                     onCloseCurrentSession: {
                         NotificationCenter.default.post(name: WorkspaceView.requestCloseCurrentTabNotification, object: nil)
                     },
@@ -2354,6 +2407,7 @@ private struct WorkspaceBottomStatusBar: View {
             if let pane = tab.activePane ?? tab.panes.first {
                 ConnectionStatusView(tab: tab, pane: pane)
                     .frame(minWidth: 64, alignment: .leading)
+                StatusBarLatencyPillView(pane: pane, isRemoteSSH: !tab.session.isLocal)
             }
             
             Text("UTF-8")

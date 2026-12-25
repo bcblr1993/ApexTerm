@@ -832,6 +832,10 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
             self.storedConnectionState = newState
             return self.stateChangeHandler
         }
+        if case .failed(let reason) = newState {
+            let sanitized = ApexLog.sanitize(reason)
+            ApexLog.ssh.error("SSH session state entered failed: \(sanitized, privacy: .public)")
+        }
         handler?(newState)
     }
 
@@ -1207,6 +1211,8 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         do {
             try await resolvePasswordIfNeeded()
         } catch {
+            let sanitized = ApexLog.sanitize(error.localizedDescription)
+            ApexLog.ssh.error("SSH credential resolution failed: \(sanitized, privacy: .public)")
             releasePoolLeaseIfNeeded(for: attemptId)
             transitionConnectionState(for: attemptId, to: .failed(error.localizedDescription))
             throw error
@@ -1220,6 +1226,8 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         let keyAccess: FileAccessLease?
         do { keyAccess = try acquirePrivateKeyAccess() }
         catch {
+            let sanitized = ApexLog.sanitize(error.localizedDescription)
+            ApexLog.ssh.warning("SSH private key access acquisition failed: \(sanitized, privacy: .public)")
             releasePoolLeaseIfNeeded(for: attemptId)
             transitionConnectionState(for: attemptId, to: .failed(error.localizedDescription))
             throw error

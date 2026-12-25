@@ -41,6 +41,7 @@ public enum CommandPaletteAppAction: String, CaseIterable, Codable, Sendable {
     case newFolder = "new_folder"
     case quickConnect = "quick_connect"
     case clearScrollback = "clear_scrollback"
+    case exportTranscript = "export_transcript"
     case lockApp = "lock_app"
     case openSettings = "open_settings"
     case checkForUpdates = "check_for_updates"
@@ -71,6 +72,7 @@ public enum CommandPaletteAppAction: String, CaseIterable, Codable, Sendable {
         case .newFolder: return "新建会话分组 (New Group)"
         case .quickConnect: return "快速直连 SSH (Quick Connect)"
         case .clearScrollback: return "清除当前终端屏幕与回滚缓冲区"
+        case .exportTranscript: return "导出终端内容…"
         case .lockApp: return "立即锁定应用"
         case .openSettings: return "打开偏好设置"
         case .checkForUpdates: return "检查软件更新"
@@ -103,6 +105,7 @@ public enum CommandPaletteAppAction: String, CaseIterable, Codable, Sendable {
         case .newFolder: return "folder.badge.plus"
         case .quickConnect: return "bolt.horizontal.circle"
         case .clearScrollback: return "trash"
+        case .exportTranscript: return "square.and.arrow.up"
         case .lockApp: return "lock.fill"
         case .openSettings: return "gearshape"
         case .checkForUpdates: return "arrow.clockwise.circle"
@@ -135,6 +138,7 @@ public enum CommandPaletteAppAction: String, CaseIterable, Codable, Sendable {
         case .newFolder: return nil
         case .quickConnect: return nil
         case .clearScrollback: return ApexShortcutRegistry.shortcutHint(for: .clearScrollback)
+        case .exportTranscript: return ApexShortcutRegistry.shortcutHint(for: .exportTranscript)
         case .lockApp: return ApexShortcutRegistry.shortcutHint(for: .lockApp)
         case .openSettings: return ApexShortcutRegistry.shortcutHint(for: .openSettings)
         case .checkForUpdates: return nil

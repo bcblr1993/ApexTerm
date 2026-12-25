@@ -278,14 +278,8 @@ public enum SandboxSSHEnvironment {
         var info = stat()
         guard fstat(fd, &info) == 0,
               info.st_mode & S_IFMT == S_IFREG,
-              info.st_uid == getuid() else {
-            throw CocoaError(.fileWriteNoPermission)
-        }
-        if info.st_mode & 0o077 != 0 {
-            _ = fchmod(fd, 0o600)
-            guard fstat(fd, &info) == 0 else { throw CocoaError(.fileWriteNoPermission) }
-        }
-        guard info.st_mode & 0o077 == 0 else {
+              info.st_uid == getuid(),
+              info.st_mode & 0o077 == 0 else {
             throw CocoaError(.fileWriteNoPermission)
         }
         return knownHosts

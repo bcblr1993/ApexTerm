@@ -382,6 +382,24 @@ private struct AppearanceSettingsTab: View {
                         .frame(width: 45, alignment: .trailing)
                         .font(.monospacedDigit(.body)())
                 }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle("启用编程连字 (Font Ligatures)", isOn: $settings.ligaturesEnabled)
+                        .accessibilityIdentifier("settings.appearance.ligaturesToggle")
+                    Text("搭配 JetBrains Mono、Fira Code 等支持连字的等宽字体时，可将 !=、=>、-> 渲染为连字。")
+                        .font(.caption)
+                        .foregroundStyle(ApexStyle.secondary)
+                }
+
+                HStack {
+                    Text("行高倍数")
+                    Slider(value: $settings.lineHeightMultiple, in: 1.0...1.5, step: 0.05)
+                        .accessibilityLabel("行高倍数")
+                        .accessibilityIdentifier("settings.appearance.lineHeightSlider")
+                    Text(String(format: "%.2f×", settings.lineHeightMultiple))
+                        .frame(width: 48, alignment: .trailing)
+                        .font(.monospacedDigit(.body)())
+                }
             } header: {
                 Text(L10n.fontSettings)
             }
@@ -402,6 +420,13 @@ private struct AppearanceSettingsTab: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Toggle("窗口外观跟随系统", isOn: $settings.followsSystemAppearance)
                     Text("跟随系统时，窗口使用系统明暗外观；终端保留所选配色。")
+                        .font(.caption)
+                        .foregroundStyle(ApexStyle.secondary)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle("终端环境水印角标 (PROD / STAGING)", isOn: $settings.environmentWatermarkEnabled)
+                        .accessibilityIdentifier("settings.appearance.watermarkToggle")
+                    Text("在生产 (PROD) 与预发 (STAGING) 主机终端右下角展示半透明环境水印，降低误操作风险。")
                         .font(.caption)
                         .foregroundStyle(ApexStyle.secondary)
                 }

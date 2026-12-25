@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 import ApexCore
 import ApexSSH
 import ApexTerminal
@@ -93,6 +94,8 @@ public final class TerminalPaneItem: Identifiable, ObservableObject {
     @Published public var isConnectionBannerDismissed: Bool = false
     @Published public var zmodemProgress: ZmodemTransferProgress? = nil
     @Published public var lastCompletedCommand: CommandExecutionRecord? = nil
+    @Published public var lastLatencyMs: Int? = nil
+    private var latencyCancellable: AnyCancellable?
     public var onZmodemToast: ((String, Bool) -> Void)?
     public var onZmodemSendFilePicker: ((@escaping ([URL]?) -> Void) -> Void)?
     public static let zmodemToastNotification = Notification.Name("ApexTermZmodemToast")
@@ -336,6 +339,9 @@ public final class TerminalPaneItem: Identifiable, ObservableObject {
         zmodemProgress = nil
         onZmodemToast = nil
         onZmodemSendFilePicker = nil
+        latencyCancellable?.cancel()
+        latencyCancellable = nil
+        lastLatencyMs = nil
         if let nativeSSH = sshClient as? NativeSSHSession {
             nativeSSH.setZmodemProgressHandler(nil)
             nativeSSH.setZmodemSendRequestHandler(nil)
@@ -404,6 +410,15 @@ public final class TerminalPaneItem: Identifiable, ObservableObject {
             }
         }
         if let nativeSSH = self.sshClient as? NativeSSHSession {
+            self.lastLatencyMs = nativeSSH.lastLatencyMs
+            self.latencyCancellable = nativeSSH.$lastLatencyMs
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] ms in
+                    guard let self, !self.isTornDown else { return }
+                    if self.lastLatencyMs != ms {
+                        self.lastLatencyMs = ms
+                    }
+                }
             nativeSSH.setZmodemProgressHandler { [weak self] progress in
                 Task { @MainActor [weak self] in
                     self?.handleZmodemProgress(progress)

@@ -19,6 +19,7 @@ public struct TerminalRepresentable: NSViewRepresentable {
     public var ligaturesEnabled: Bool = false
     public var lineHeightMultiple: CGFloat = 1.0
     public var environmentWatermarkText: String? = nil
+    public var onExportTranscript: (() -> Void)? = nil
     public var onCloseCurrentSession: (() -> Void)? = nil
     public var onCloseAllSessions: (() -> Void)? = nil
     public let onInput: (Data) -> Void
@@ -38,6 +39,7 @@ public struct TerminalRepresentable: NSViewRepresentable {
         ligaturesEnabled: Bool = false,
         lineHeightMultiple: CGFloat = 1.0,
         environmentWatermarkText: String? = nil,
+        onExportTranscript: (() -> Void)? = nil,
         onCloseCurrentSession: (() -> Void)? = nil,
         onCloseAllSessions: (() -> Void)? = nil,
         onInput: @escaping (Data) -> Void
@@ -56,6 +58,7 @@ public struct TerminalRepresentable: NSViewRepresentable {
         self.ligaturesEnabled = ligaturesEnabled
         self.lineHeightMultiple = lineHeightMultiple
         self.environmentWatermarkText = environmentWatermarkText
+        self.onExportTranscript = onExportTranscript
         self.onCloseCurrentSession = onCloseCurrentSession
         self.onCloseAllSessions = onCloseAllSessions
         self.onInput = onInput
@@ -78,6 +81,7 @@ public struct TerminalRepresentable: NSViewRepresentable {
         scrollView.terminalView.onResize = onResize
         scrollView.terminalView.onFileDrop = onFileDrop
         scrollView.terminalView.onFocus = onFocus
+        scrollView.terminalView.onExportTranscript = onExportTranscript
         scrollView.terminalView.onCloseCurrentSession = onCloseCurrentSession
         scrollView.terminalView.onCloseAllSessions = onCloseAllSessions
         context.coordinator.scrollView = scrollView
@@ -127,6 +131,7 @@ public struct TerminalRepresentable: NSViewRepresentable {
         terminal.onResize = onResize
         terminal.onFileDrop = onFileDrop
         terminal.onFocus = onFocus
+        terminal.onExportTranscript = onExportTranscript
         terminal.onCloseCurrentSession = onCloseCurrentSession
         terminal.onCloseAllSessions = onCloseAllSessions
         
@@ -1028,6 +1033,7 @@ public final class NativeTerminalView: NSTextView {
     public var onResize: ((Int, Int) -> Void)?
     public var onFileDrop: ((URL) -> Void)?
     public var onFocus: (() -> Void)? = nil
+    public var onExportTranscript: (() -> Void)? = nil
     public var onCloseCurrentSession: (() -> Void)? = nil
     public var onCloseAllSessions: (() -> Void)? = nil
     
@@ -1376,7 +1382,23 @@ public final class NativeTerminalView: NSTextView {
         
         if forceLayout {
             let endRange = NSRange(location: storage.length - 1, length: 1)
-            self.layoutManager?.ensureLayout(forCharacterRange: endRange)
+            if let lm = self.layoutManager, let tc = self.textContainer {
+                if storage.length <= 65_536 {
+                    // For normal buffers, ensure exact container layout even when non-contiguous layout is enabled.
+                    lm.ensureLayout(for: tc)
+                } else {
+                    // For very large scrollbacks, avoid full-document layout stalls and lay out only the tail.
+                    lm.ensureLayout(forCharacterRange: endRange)
+                }
+                let measuredHeight = max(lm.usedRect(for: tc).height, lm.extraLineFragmentRect.maxY)
+                let requiredHeight = max(clipHeight, ceil(measuredHeight + self.textContainerInset.height * 2))
+                if abs(self.frame.height - requiredHeight) > 0.5 {
+                    let targetWidth = max(self.frame.width, clipView.bounds.width)
+                    self.setFrameSize(NSSize(width: targetWidth, height: requiredHeight))
+                }
+            } else {
+                self.layoutManager?.ensureLayout(forCharacterRange: endRange)
+            }
         }
         
         let docHeight = self.frame.height
@@ -1758,6 +1780,8 @@ public final class NativeTerminalView: NSTextView {
         self.linkTextAttributes = [.cursor: NSCursor.pointingHand]
         
         // Apply settings initially
+        self.ligaturesEnabled = AppSettings.shared.ligaturesEnabled
+        self.lineHeightMultiple = Self.clampedLineHeightMultiple(CGFloat(AppSettings.shared.lineHeightMultiple))
         applyAppSettings()
         
         // Terminal padding / insets: 10px horizontal and vertical breathing room
@@ -1782,8 +1806,11 @@ public final class NativeTerminalView: NSTextView {
         
         settingsObserver = NotificationCenter.default.addObserver(forName: AppSettings.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.syncTriggerAutoResponseFlag()
-                self?.applyAppSettings()
+                guard let self else { return }
+                self.syncTriggerAutoResponseFlag()
+                self.ligaturesEnabled = AppSettings.shared.ligaturesEnabled
+                self.lineHeightMultiple = Self.clampedLineHeightMultiple(CGFloat(AppSettings.shared.lineHeightMultiple))
+                self.applyAppSettings()
             }
         }
         
@@ -3625,6 +3652,12 @@ public final class NativeTerminalView: NSTextView {
         clearItem.target = self
         menu.addItem(clearItem)
 
+        if onExportTranscript != nil {
+            let exportItem = NSMenuItem(title: "导出终端内容…", action: #selector(exportTranscriptMenuAction(_:)), keyEquivalent: "")
+            exportItem.target = self
+            menu.addItem(exportItem)
+        }
+
         if onCloseCurrentSession != nil || onCloseAllSessions != nil {
             menu.addItem(NSMenuItem.separator())
             if onCloseCurrentSession != nil {
@@ -3684,6 +3717,10 @@ public final class NativeTerminalView: NSTextView {
     
     @objc private func findMenuAction(_ sender: Any?) {
         (self.enclosingScrollView as? NativeTerminalScrollView)?.showFindBar()
+    }
+
+    @objc private func exportTranscriptMenuAction(_ sender: Any?) {
+        onExportTranscript?()
     }
     
     @objc private func copyMenuAction(_ sender: Any?) {
@@ -4288,13 +4325,12 @@ public final class NativeTerminalView: NSTextView {
                     }
                 }
 
-                // Batch scrollback eviction with ~10% hysteresis to avoid per-frame top deletions
-                // and layout invalidations, while still preserving exact bounds on small limits.
+                // Enforce configured scrollback line and character limits cleanly while keeping
+                // top deletions O(1) amortized via `renderedLineHead` and non-contiguous layout.
                 if let storage = textStorage {
                     let lineLimit = renderSnap.maxLines
-                    let lineHysteresis = lineLimit >= 100 ? max(100, lineLimit / 10) : (lineLimit / 10)
                     let currentRenderedLines = renderedCommittedLineLengths.count - renderedLineHead
-                    let needsLineEviction = currentRenderedLines > (lineLimit + lineHysteresis)
+                    let needsLineEviction = currentRenderedLines > lineLimit
                     let needsCharEviction = storage.length > 2_500_000
                     if needsLineEviction || needsCharEviction {
                         let targetLineCount = needsLineEviction ? lineLimit : Int.max

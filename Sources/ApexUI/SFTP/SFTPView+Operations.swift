@@ -382,23 +382,26 @@ extension SFTPView {
         guard let s = session, Self.shouldLoadDirectory(for: connectionState) else { return }
         let parent = (targetItem.path as NSString).deletingLastPathComponent
         let linkPath = parent == "/" ? "/\(trimmed)" : "\(parent)/\(trimmed)"
-        let cmd = SFTPInspectorHelper.buildSymlinkCommand(targetPath: targetItem.path, linkPath: linkPath)
+        guard let cmd = SFTPRemoteOperations.createSymlinkCommand(targetPath: targetItem.path, linkPath: linkPath) else {
+            setNotice("创建软链接失败: 目标路径或链接路径不合法", kind: .warning)
+            return
+        }
         Task {
             do {
                 let result = try await s.executeCommandWithResult(cmd)
                 if let failure = SFTPRemoteOperations.formatCommandFailure(result) {
                     await MainActor.run {
-                        self.setNotice("创建符号链接失败: \(failure)", kind: .error)
+                        self.setNotice("创建软链接失败: \(failure)", kind: .error)
                     }
                     return
                 }
                 await MainActor.run {
-                    self.setNotice("已创建符号链接: \(trimmed)", kind: .success, autoDismissAfter: 3.0)
+                    self.setNotice("已创建软链接: \(trimmed)", kind: .success, autoDismissAfter: 3.0)
                     self.loadDirectory(path: self.currentPath)
                 }
             } catch {
                 await MainActor.run {
-                    self.setNotice("创建符号链接失败: \(error.localizedDescription)", kind: .error)
+                    self.setNotice("创建软链接失败: \(error.localizedDescription)", kind: .error)
                 }
             }
         }
@@ -414,11 +417,10 @@ extension SFTPView {
         )
         let parent = (item.path as NSString).deletingLastPathComponent
         let destPath = parent == "/" ? "/\(dupName)" : "\(parent)/\(dupName)"
-        let cmd = SFTPInspectorHelper.buildServerSideDuplicateCommand(
-            sourcePath: item.path,
-            destinationPath: destPath,
-            isDirectory: item.isDirectory
-        )
+        guard let cmd = SFTPRemoteOperations.duplicateCommand(sourcePath: item.path, destinationPath: destPath) else {
+            setNotice("创建副本失败: 源路径或目标路径不合法", kind: .warning)
+            return
+        }
         Task {
             do {
                 let result = try await s.executeCommandWithResult(cmd)

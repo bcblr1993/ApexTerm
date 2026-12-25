@@ -210,15 +210,16 @@ public final class AgentlessMonitor: Sendable {
     fi
     """
 
-    /// Listening TCP/UDP sockets probe command with automatic multi-OS fallback (`lsof` on Darwin, `ss` or `netstat` on Linux)
+    /// Listening TCP/UDP sockets probe command with automatic multi-OS fallback (`lsof` on Darwin, `ss` or `netstat` on Linux).
+    /// Prioritizes TCP listening sockets ahead of UDP so hosts with many ephemeral UDP sockets never truncate TCP ports (e.g. SSH :22).
     public static let listeningPortsProbeCommand = """
     LC_ALL=C; export LC_ALL
     if [ "$(uname)" = "Darwin" ]; then
-        lsof -iTCP -sTCP:LISTEN -P -n 2>/dev/null | head -80
+        lsof -iTCP -sTCP:LISTEN -P -n 2>/dev/null | head -120
     elif command -v ss >/dev/null 2>&1; then
-        ss -tulpnH 2>/dev/null | head -80
+        ss -tulpnH 2>/dev/null | awk '/^tcp/ { if (++t <= 120) print; next } { if (++u <= 80) udp[u] = $0 } END { for (i = 1; i <= u; i++) print udp[i] }'
     else
-        netstat -tulpn 2>/dev/null | head -80
+        netstat -tulpn 2>/dev/null | awk '/^tcp/ { if (++t <= 120) print; next } { if (++u <= 80) udp[u] = $0 } END { for (i = 1; i <= u; i++) print udp[i] }'
     fi
     """
     

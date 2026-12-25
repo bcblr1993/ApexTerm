@@ -124,6 +124,7 @@ public final class SSHControlMasterPool: @unchecked Sendable {
     private var creationGates: [ConnectionKey: ControlSocketGate] = [:]
     private let directSocketDirectory: URL
     private let teardownHandler: SocketTeardownHandler
+    private let usesCustomTeardownHandler: Bool
 
     public convenience init(directSocketDirectory: URL = URL(fileURLWithPath: "/tmp", isDirectory: true)) {
         self.init(directSocketDirectory: directSocketDirectory, teardownHandler: nil)
@@ -134,6 +135,7 @@ public final class SSHControlMasterPool: @unchecked Sendable {
         teardownHandler: SocketTeardownHandler? = nil
     ) {
         self.directSocketDirectory = directSocketDirectory
+        self.usesCustomTeardownHandler = teardownHandler != nil
         self.teardownHandler = teardownHandler ?? Self.defaultPerformControlSocketExit
     }
 
@@ -297,22 +299,26 @@ public final class SSHControlMasterPool: @unchecked Sendable {
         releaseSocket(for: lease.key, leaseID: lease.id)
     }
 
-    public func releaseSocket(for key: ConnectionKey, leaseID: UUID) {
-        let entryToClose: PoolEntry? = {
-            lock.lock()
-            defer { lock.unlock() }
-            guard var entry = entries[key] else { return nil }
-            guard entry.leaseIDs.remove(leaseID) != nil else { return nil }
-            if entry.leaseIDs.isEmpty {
-                entries.removeValue(forKey: key)
-                creationGates.removeValue(forKey: key)
-                return entry
-            }
-            entries[key] = entry
-            return nil
-        }()
+    public func releaseSocketAsync(_ lease: Lease) async {
+        await releaseSocketAsync(for: lease.key, leaseID: lease.id)
+    }
 
-        if let entry = entryToClose {
+    private func removeLeaseEntry(for key: ConnectionKey, leaseID: UUID) -> PoolEntry? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var entry = entries[key] else { return nil }
+        guard entry.leaseIDs.remove(leaseID) != nil else { return nil }
+        if entry.leaseIDs.isEmpty {
+            entries.removeValue(forKey: key)
+            creationGates.removeValue(forKey: key)
+            return entry
+        }
+        entries[key] = entry
+        return nil
+    }
+
+    public func releaseSocket(for key: ConnectionKey, leaseID: UUID) {
+        if let entry = removeLeaseEntry(for: key, leaseID: leaseID) {
             teardownHandler(
                 entry.socketPath,
                 entry.controlSocketOption,
@@ -322,6 +328,36 @@ public final class SSHControlMasterPool: @unchecked Sendable {
                 entry.bridgeExecutableURL,
                 entry.sandboxPaths
             )
+        }
+    }
+
+    public func releaseSocketAsync(for key: ConnectionKey, leaseID: UUID) async {
+        guard let entry = removeLeaseEntry(for: key, leaseID: leaseID) else { return }
+        if usesCustomTeardownHandler {
+            teardownHandler(
+                entry.socketPath,
+                entry.controlSocketOption,
+                entry.destination,
+                entry.port,
+                entry.distributionChannel,
+                entry.bridgeExecutableURL,
+                entry.sandboxPaths
+            )
+            return
+        }
+        await withCheckedContinuation { continuation in
+            Self.teardownQueue.async {
+                Self.performControlSocketExitSync(
+                    socketPath: entry.socketPath,
+                    controlOption: entry.controlSocketOption,
+                    destination: entry.destination,
+                    port: entry.port,
+                    distributionChannel: entry.distributionChannel,
+                    bridgeExecutableURL: entry.bridgeExecutableURL,
+                    sandboxPaths: entry.sandboxPaths
+                )
+                continuation.resume()
+            }
         }
     }
 
@@ -424,44 +460,67 @@ public final class SSHControlMasterPool: @unchecked Sendable {
             return
         }
         teardownQueue.async {
-            guard FileManager.default.fileExists(atPath: socketPath) else { return }
-            let proc = Process()
-            let args = ["-O", "exit", "-o", controlOption, "-p", "\(port)", "--", destination]
-            var grants: ChildProcessFileGrants?
-            if distributionChannel == .appStore,
-               FileManager.default.isExecutableFile(atPath: bridgeExecutableURL.path) {
-                do {
-                    try sandboxPaths.prepare()
-                    let preparedArgs = try sandboxPaths.arguments(prependingTo: args, tool: "ssh")
-                    let createdGrants = try ChildProcessFileGrants(files: [], authentication: nil)
-                    grants = createdGrants
-                    proc.executableURL = bridgeExecutableURL
-                    proc.arguments = ["--tool", "ssh"] + preparedArgs
-                    var env = ProcessInfo.processInfo.environment
-                    env[ChildProcessFileGrants.environmentKey] = createdGrants.fileURL.path
-                    proc.environment = env
-                } catch {
-                    proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-                    proc.arguments = args
-                }
-            } else {
+            Self.performControlSocketExitSync(
+                socketPath: socketPath,
+                controlOption: controlOption,
+                destination: destination,
+                port: port,
+                distributionChannel: distributionChannel,
+                bridgeExecutableURL: bridgeExecutableURL,
+                sandboxPaths: sandboxPaths
+            )
+        }
+    }
+
+    private static func performControlSocketExitSync(
+        socketPath: String,
+        controlOption: String,
+        destination: String,
+        port: Int,
+        distributionChannel: DistributionChannel,
+        bridgeExecutableURL: URL,
+        sandboxPaths: SandboxSSHPaths
+    ) {
+        guard controlOption != "ControlPath=none",
+              FileManager.default.fileExists(atPath: socketPath) else {
+            return
+        }
+        let proc = Process()
+        let args = ["-O", "exit", "-o", controlOption, "-p", "\(port)", "--", destination]
+        var grants: ChildProcessFileGrants?
+        if distributionChannel == .appStore,
+           FileManager.default.isExecutableFile(atPath: bridgeExecutableURL.path) {
+            do {
+                try sandboxPaths.prepare()
+                let preparedArgs = try sandboxPaths.arguments(prependingTo: args, tool: "ssh")
+                let createdGrants = try ChildProcessFileGrants(files: [], authentication: nil)
+                grants = createdGrants
+                proc.executableURL = bridgeExecutableURL
+                proc.arguments = ["--tool", "ssh"] + preparedArgs
+                var env = ProcessInfo.processInfo.environment
+                env[ChildProcessFileGrants.environmentKey] = createdGrants.fileURL.path
+                proc.environment = env
+            } catch {
                 proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
                 proc.arguments = args
             }
-            defer { grants?.close() }
-            proc.standardInput = FileHandle.nullDevice
-            proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = FileHandle.nullDevice
-            if (try? proc.run()) != nil {
-                for _ in 0..<30 where proc.isRunning {
-                    usleep(10_000)
-                }
-                if proc.isRunning {
-                    kill(proc.processIdentifier, SIGKILL)
-                    proc.waitUntilExit()
-                }
-            }
-            try? FileManager.default.removeItem(atPath: socketPath)
+        } else {
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+            proc.arguments = args
         }
+        defer { grants?.close() }
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        if (try? proc.run()) != nil {
+            for _ in 0..<30 where proc.isRunning {
+                usleep(10_000)
+            }
+            if proc.isRunning {
+                kill(proc.processIdentifier, SIGKILL)
+                proc.waitUntilExit()
+            }
+        }
+        try? FileManager.default.removeItem(atPath: socketPath)
     }
 }

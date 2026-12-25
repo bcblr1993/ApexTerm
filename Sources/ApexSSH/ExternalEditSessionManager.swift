@@ -964,7 +964,6 @@ public final class ExternalEditSessionManager: ObservableObject {
     }
 
     public static func defaultRemoteMetadataProbe(session: any SSHSessionProtocol, remotePath: String) async -> RemoteFileMetadata? {
-        guard session.isConnected else { return nil }
         let quoted = SFTPRemoteOperations.shellQuotedRemotePath(remotePath)
         let cmd = "stat -c '%Y %s' \(quoted) 2>/dev/null || stat -f '%m %z' \(quoted) 2>/dev/null"
         guard let result = try? await session.executeCommandWithResult(cmd),

@@ -1789,6 +1789,10 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
                     return nil
                 }
                 self.remoteHomeDirectory = home
+                guard self.lastReportedDirectory == nil else {
+                    return nil
+                }
+                self.lastReportedDirectory = home
                 return (home, self.directoryChangeHandler)
             }
             if let dispatchHome {
@@ -2383,7 +2387,7 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         }
         source?.cancel()
         if stateLock.withLock({ pooledLease != nil }) {
-            releasePoolLeaseIfNeeded()
+            await releasePoolLeaseIfNeededAsync()
         } else {
             await cleanupControlSocketAsync()
         }
@@ -2722,6 +2726,20 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         }
         if let lease {
             controlPool.releaseSocket(lease)
+        }
+    }
+
+    func releasePoolLeaseIfNeededAsync(for attemptId: UUID? = nil) async {
+        let lease: SSHControlMasterPool.Lease? = stateLock.withLock {
+            if let attemptId, self.activeAttemptId != attemptId {
+                return nil
+            }
+            let l = pooledLease
+            pooledLease = nil
+            return l
+        }
+        if let lease {
+            await controlPool.releaseSocketAsync(lease)
         }
     }
 
@@ -3822,17 +3840,25 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         let jumpArgs = self.advancedConnectionArgs(channel: .nonInteractiveSSH)
         
         let probeCommand = "uname -s -m 2>/dev/null || echo ok"
-        let baseSSHArgs = [
+        var baseSSHArgs = [
             "-o", "StrictHostKeyChecking=accept-new",
             "-o", "ConnectTimeout=\(timeoutSeconds)",
             "-o", "NumberOfPasswordPrompts=1",
             "-o", "ControlMaster=no",
-        ] + authArgs + jumpArgs + [
+            "-o", "ControlPath=none",
+        ]
+        if case .password = self.session.authMethod {
+            baseSSHArgs.append(contentsOf: [
+                "-o", "PubkeyAuthentication=no",
+                "-o", "PreferredAuthentications=keyboard-interactive,password",
+            ])
+        }
+        baseSSHArgs.append(contentsOf: authArgs + jumpArgs + [
             "-p", "\(self.session.port)",
             "--",
             "\(self.session.username)@\(self.sshDestinationHost)",
             probeCommand
-        ]
+        ])
         
         let pw = stateLock.withLock { self.resolvedPassword }
         let hasStoreAuth = self.distributionChannel == .appStore && !(pw?.isEmpty ?? true)

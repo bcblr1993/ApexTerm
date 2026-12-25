@@ -1096,7 +1096,9 @@ final class LiveServerComprehensiveE2ETests: XCTestCase {
             credentialStore: credentialStore
         )
 
-        // 2. Device A populates sessions (with local proxyCommand), snippets, and folders -> push
+        // 2. Device A populates sessions (with embedded ProxyCommand secret & sensitive env var), snippets, and folders -> push
+        let localProxyA = "ssh -W %h:%p https://alice:secret_device_a_999@bastion.example.com"
+        let localProxyB = "ssh -W %h:%p https://alice:secret_device_b_777@bastion.example.com"
         let sharedHostA1 = Session(
             name: "LiveSync-Core-A1",
             host: "198.51.100.11",
@@ -1105,7 +1107,8 @@ final class LiveServerComprehensiveE2ETests: XCTestCase {
             authMethod: .agent,
             folder: "SyncFolderA",
             tags: ["core", "sync"],
-            proxyCommand: "ssh -W %h:%p bastion-a.local"
+            proxyCommand: localProxyA,
+            environmentVariables: ["APP_ENV": "prod", "API_TOKEN": "tok_live_secret_a"]
         )
         let snippetA1 = Snippet(title: "LiveSync Check A1", command: "uptime && df -h", category: "运维")
         _ = storeA.createFolder(name: "SyncFolderA")
@@ -1122,21 +1125,28 @@ final class LiveServerComprehensiveE2ETests: XCTestCase {
         )
         XCTAssertEqual(permOut.trimmingCharacters(in: .whitespacesAndNewlines), "600", "Remote cloud vault must have 600 permissions")
 
-        // Verify cloud payload does NOT contain plaintext local proxyCommand
+        // Verify cloud payload scrubs embedded ProxyCommand credentials & sensitive env vars before upload
         let rawCloudText = try await probeClient.executeCommand("cat -- \(quotedVault)")
         XCTAssertTrue(rawCloudText.contains("LiveSync-Core-A1"))
-        XCTAssertFalse(rawCloudText.contains("bastion-a.local"), "Local proxyCommand must be stripped before cloud upload")
+        XCTAssertTrue(rawCloudText.contains("<REDACTED>"), "Cloud payload must redact embedded ProxyCommand credentials")
+        XCTAssertFalse(rawCloudText.contains("secret_device_a_999"), "Embedded ProxyCommand password must not leak to cloud")
+        XCTAssertFalse(rawCloudText.contains("tok_live_secret_a"), "Sensitive API_TOKEN env var must not leak to cloud")
 
-        // 3. Device B pulls -> matches Device A sessions, snippets, and folders
+        // 3. Device B pulls -> matches Device A sessions, snippets, and folders with sanitized credentials
         _ = try await managerB.syncNow()
         XCTAssertTrue(storeB.sessions.contains(where: { $0.id == sharedHostA1.id && $0.name == "LiveSync-Core-A1" }))
         XCTAssertTrue(storeB.snippets.contains(where: { $0.id == snippetA1.id && $0.title == "LiveSync Check A1" }))
         XCTAssertTrue(storeB.folders.contains("SyncFolderA"))
-        XCTAssertNil(storeB.sessions.first(where: { $0.id == sharedHostA1.id })?.proxyCommand)
+        XCTAssertEqual(
+            storeB.sessions.first(where: { $0.id == sharedHostA1.id })?.proxyCommand,
+            "ssh -W %h:%p https://alice:<REDACTED>@bastion.example.com"
+        )
+        XCTAssertNil(storeB.sessions.first(where: { $0.id == sharedHostA1.id })?.environmentVariables["API_TOKEN"])
 
-        // 4. Concurrent edits on Device A and Device B + local proxyCommand preservation on both devices
+        // 4. Concurrent edits on Device A and Device B + device-local ProxyCommand/env secret preservation on both devices
         if var bCopyOfA1 = storeB.sessions.first(where: { $0.id == sharedHostA1.id }) {
-            bCopyOfA1.proxyCommand = "ssh -W %h:%p bastion-b.local"
+            bCopyOfA1.proxyCommand = localProxyB
+            bCopyOfA1.notes = "Updated on Live Device B"
             bCopyOfA1.updatedAt = Date().addingTimeInterval(5)
             storeB.updateSession(bCopyOfA1)
         }
@@ -1151,14 +1161,14 @@ final class LiveServerComprehensiveE2ETests: XCTestCase {
 
         // Device A pushes first (creates first .bak backup on overwrite)
         _ = try await managerA.syncNow()
-        // Device B smart-merges concurrent edits (preserves A2 & B2 and keeps B's local proxyCommand)
+        // Device B smart-merges concurrent edits (preserves A2 & B2 and keeps B's local proxyCommand credential)
         _ = try await managerB.syncNow()
-        // Device A pulls back B's concurrent additions (keeps A's local proxyCommand)
+        // Device A pulls back B's concurrent additions (keeps A's local proxyCommand credential & API_TOKEN)
         _ = try await managerA.syncNow()
 
         for (label, store, expectedProxy) in [
-            ("DeviceA", storeA, "ssh -W %h:%p bastion-a.local"),
-            ("DeviceB", storeB, "ssh -W %h:%p bastion-b.local")
+            ("DeviceA", storeA, localProxyA),
+            ("DeviceB", storeB, localProxyB)
         ] {
             let ids = Set(store.sessions.map(\.id))
             XCTAssertTrue(ids.contains(sharedHostA1.id), "\(label) lost A1")
@@ -1169,11 +1179,25 @@ final class LiveServerComprehensiveE2ETests: XCTestCase {
             XCTAssertTrue(store.folders.contains("SyncFolderA"), "\(label) lost SyncFolderA")
             XCTAssertTrue(store.folders.contains("SyncFolderB"), "\(label) lost SyncFolderB")
             XCTAssertEqual(
+                store.sessions.first(where: { $0.id == sharedHostA1.id })?.notes,
+                "Updated on Live Device B",
+                "\(label) must receive non-secret metadata update from Device B"
+            )
+            XCTAssertEqual(
                 store.sessions.first(where: { $0.id == sharedHostA1.id })?.proxyCommand,
                 expectedProxy,
-                "\(label) must preserve its device-local proxyCommand across Smart Merge"
+                "\(label) must preserve its device-local proxyCommand credential across Smart Merge"
             )
         }
+        XCTAssertEqual(
+            storeA.sessions.first(where: { $0.id == sharedHostA1.id })?.environmentVariables["API_TOKEN"],
+            "tok_live_secret_a",
+            "DeviceA must preserve its local sensitive env var across Smart Merge"
+        )
+        let finalCloudText = try await probeClient.executeCommand("cat -- \(quotedVault)")
+        XCTAssertFalse(finalCloudText.contains("secret_device_a_999"))
+        XCTAssertFalse(finalCloudText.contains("secret_device_b_777"))
+        XCTAssertFalse(finalCloudText.contains("tok_live_secret_a"))
 
         // Verify remote atomic backup (.bak) exists with 600 permissions
         let quotedBak = SFTPRemoteOperations.shellQuotedRemotePath("\(remoteVaultPath).bak")

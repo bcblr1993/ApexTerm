@@ -119,6 +119,49 @@ public enum TitlebarZoomHelper {
 @MainActor
 final class WindowReference {
     weak var window: NSWindow?
+
+    /// Returns true when the hosted window is currently the key window.
+    /// Falls back to true only when no window is key (e.g. headless unit-test hosting).
+    var isKeyWindow: Bool {
+        if let window {
+            return window === NSApp.keyWindow
+        }
+        return NSApp.keyWindow == nil
+    }
+}
+
+/// Tracks live connected remote session IDs per workspace window so closing or updating
+/// one window never wipes another window's online badges in `SidebarView`.
+@MainActor
+final class WorkspaceConnectedSessionsRegistry {
+    static let shared = WorkspaceConnectedSessionsRegistry()
+    private var sessionsByWindow: [UUID: Set<UUID>] = [:]
+
+    private init() {}
+
+    @discardableResult
+    func update(windowID: UUID, sessionIDs: Set<UUID>) -> Set<UUID> {
+        if sessionIDs.isEmpty {
+            sessionsByWindow.removeValue(forKey: windowID)
+        } else {
+            sessionsByWindow[windowID] = sessionIDs
+        }
+        return mergedSessionIDs
+    }
+
+    @discardableResult
+    func remove(windowID: UUID) -> Set<UUID> {
+        sessionsByWindow.removeValue(forKey: windowID)
+        return mergedSessionIDs
+    }
+
+    var mergedSessionIDs: Set<UUID> {
+        var union: Set<UUID> = []
+        for ids in sessionsByWindow.values {
+            union.formUnion(ids)
+        }
+        return union
+    }
 }
 
 struct WindowReferenceView: NSViewRepresentable {

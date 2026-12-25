@@ -258,6 +258,7 @@ public struct WorkspaceMainAreaWithMetricsDock: View {
     @Binding var metricsDockDragStartWidth: CGFloat?
     let transferPresentation: TransferDrawerPresentation
     var isTabActive: Bool = true
+    @State private var stagedMetricsDockWidth: CGFloat?
 
     nonisolated public static func clampedDockedWidth(preferred: CGFloat, availableTotalWidth: CGFloat) -> CGFloat {
         let dividerWidth: CGFloat = 8
@@ -272,8 +273,9 @@ public struct WorkspaceMainAreaWithMetricsDock: View {
 
     public var body: some View {
         GeometryReader { geo in
+            let preferredDockWidth = stagedMetricsDockWidth ?? metricsDockWidth
             let effectiveDockedWidth = metricsPresentation.showsDockedPanel
-                ? Self.clampedDockedWidth(preferred: metricsDockWidth, availableTotalWidth: geo.size.width)
+                ? Self.clampedDockedWidth(preferred: preferredDockWidth, availableTotalWidth: geo.size.width)
                 : 0
             HStack(spacing: 0) {
                 WorkspaceActiveTabSplitView(
@@ -320,12 +322,16 @@ public struct WorkspaceMainAreaWithMetricsDock: View {
                                         metricsDockDragStartWidth = start
                                     }
                                     let proposed = start - value.translation.width
-                                    metricsDockWidth = Self.clampedDockedWidth(
+                                    stagedMetricsDockWidth = Self.clampedDockedWidth(
                                         preferred: proposed,
                                         availableTotalWidth: geo.size.width
                                     )
                                 }
                                 .onEnded { _ in
+                                    if let finalWidth = stagedMetricsDockWidth {
+                                        metricsDockWidth = finalWidth
+                                    }
+                                    stagedMetricsDockWidth = nil
                                     metricsDockDragStartWidth = nil
                                 }
                         )
@@ -1119,11 +1125,7 @@ struct ConnectionStatusView: View {
     var body: some View {
         HStack(spacing: 6) {
             if case .connecting = pane.connectionState {
-                ProgressView()
-                    .controlSize(.mini)
-                    .fixedSize()
-                    .scaleEffect(0.75)
-                    .frame(width: 9, height: 9)
+                ApexMiniSpinner(size: 9, lineWidth: 1.5, tint: ApexStyle.warning)
             } else {
                 Circle()
                     .fill(statusColor)
@@ -1185,6 +1187,7 @@ struct TabButton: View {
     let onCloseOthers: () -> Void
     let onCloseRight: () -> Void
     let onCloseAll: () -> Void
+    var isDropTarget: Bool = false
     
     @State private var isHovered: Bool = false
     @State private var isCloseHovered: Bool = false
@@ -1215,11 +1218,7 @@ struct TabButton: View {
         HStack(spacing: 7) {
             HStack(spacing: 7) {
                 if case .connecting = tab.connectionState {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .fixedSize()
-                        .scaleEffect(0.65)
-                        .frame(width: 8, height: 8)
+                    ApexMiniSpinner(size: 8, lineWidth: 1.4, tint: ApexStyle.warning)
                 } else {
                     Circle()
                         .fill(dotColor)
@@ -1281,12 +1280,23 @@ struct TabButton: View {
         .overlay(
             RoundedRectangle(cornerRadius: 7)
                 .stroke(
-                    isSelected
-                        ? (themeSettings.followsSystemAppearance ? ApexStyle.border : ApexStyle.accent.opacity(0.35))
-                        : (isHovered ? ApexStyle.border.opacity(0.5) : Color.clear),
-                    lineWidth: 0.75
+                    isDropTarget
+                        ? ApexStyle.accent
+                        : (isSelected
+                            ? (themeSettings.followsSystemAppearance ? ApexStyle.border : ApexStyle.accent.opacity(0.35))
+                            : (isHovered ? ApexStyle.border.opacity(0.5) : Color.clear)),
+                    lineWidth: isDropTarget ? 1.5 : 0.75
                 )
         )
+        .overlay(alignment: .leading) {
+            if isDropTarget {
+                Capsule()
+                    .fill(ApexStyle.accent)
+                    .frame(width: 3, height: 18)
+                    .offset(x: -3)
+                    .transition(.opacity)
+            }
+        }
         .shadow(color: isSelected ? Color.black.opacity(0.06) : Color.clear, radius: 3, x: 0, y: 1)
         .scaleEffect(isHovered && !isSelected ? 1.015 : 1.0)
         .animation(ApexStyle.springSnappy, value: isHovered)

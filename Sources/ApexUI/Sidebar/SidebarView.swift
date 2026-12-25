@@ -75,7 +75,7 @@ public struct SidebarView: View {
     
     @State private var searchFilter = ""
     @State private var smartFilter: SidebarSmartFilter = .all
-    @State private var hoveredSmartFilter: SidebarSmartFilter?
+    @State private var windowReference = WindowReference()
     @State private var quickConnectInput = ""
     @State private var quickConnectError: String?
     @FocusState private var isQuickConnectFocused: Bool
@@ -89,6 +89,7 @@ public struct SidebarView: View {
     @State private var cloningSession: Session?
     @State private var sessionToDelete: Session?
     @AppStorage("sidebar.collapsedFoldersJSON") private var collapsedFoldersJSON: String = "[]"
+    @State private var collapsedFoldersCache: Set<String>
     @State private var showingFolderManager = false
     @State private var newSessionInFolderRequest: NewSessionInFolderRequest?
     @State private var folderStyleRequest: FolderStyleEditorRequest?
@@ -130,10 +131,144 @@ public struct SidebarView: View {
         self._selectedSession = selectedSession
         self.onConnect = onConnect
         self.onRunSnippet = onRunSnippet
-        self._liveConnectedSessionIDs = State(initialValue: initialConnectedSessionIDs)
+        let initialConnected = initialConnectedSessionIDs.isEmpty
+            ? WorkspaceConnectedSessionsRegistry.shared.mergedSessionIDs
+            : initialConnectedSessionIDs
+        self._liveConnectedSessionIDs = State(initialValue: initialConnected)
+        let savedJSON = UserDefaults.standard.string(forKey: "sidebar.collapsedFoldersJSON") ?? "[]"
+        self._collapsedFoldersCache = State(initialValue: Self.decodeCollapsedFolders(from: savedJSON))
+    }
+
+    private struct DisplayBuckets {
+        let orderedFolders: [String]
+        let sessionsByLowerFolder: [String: [Session]]
+        let filterCounts: [SidebarSmartFilter: Int]
+
+        func sessions(for folder: String) -> [Session] {
+            sessionsByLowerFolder[folder.lowercased()] ?? []
+        }
+
+        func count(for filter: SidebarSmartFilter) -> Int? {
+            guard filter != .all, let c = filterCounts[filter], c > 0 else { return nil }
+            return c
+        }
+    }
+
+    private static func decodeCollapsedFolders(from json: String) -> Set<String> {
+        guard let data = json.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        return Set(decoded)
+    }
+
+    private static func buildDisplayBuckets(
+        sessions: [Session],
+        folderRecords: [SessionFolder],
+        extraFolders: [String],
+        searchFilter: String,
+        smartFilter: SidebarSmartFilter,
+        connectedSessionIDs: Set<UUID>
+    ) -> DisplayBuckets {
+        var counts: [SidebarSmartFilter: Int] = [:]
+        var matching: [Session] = []
+        matching.reserveCapacity(sessions.count)
+
+        let query = searchFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        for session in sessions {
+            if session.isPinned { counts[.pinned, default: 0] += 1 }
+            if session.lastConnectedAt != nil { counts[.recent, default: 0] += 1 }
+            if connectedSessionIDs.contains(session.id) { counts[.online, default: 0] += 1 }
+            if let tier = session.environmentTier {
+                switch tier {
+                case .prod: counts[.prod, default: 0] += 1
+                case .staging: counts[.staging, default: 0] += 1
+                case .dev: counts[.dev, default: 0] += 1
+                }
+            }
+            if (query.isEmpty || matchesSearch(session, filter: query)) &&
+                matchesSmartFilter(session, filter: smartFilter, connectedSessionIDs: connectedSessionIDs) {
+                matching.append(session)
+            }
+        }
+
+        var canonicalByLower: [String: String] = [:]
+        var rawBuckets: [String: [Session]] = [:]
+        for session in matching {
+            let folderName = normalizedFolder(of: session)
+            let key = folderName.lowercased()
+            if canonicalByLower[key] == nil {
+                canonicalByLower[key] = folderName
+            }
+            rawBuckets[key, default: []].append(session)
+        }
+
+        let isUnfiltered = query.isEmpty && smartFilter == .all
+        if isUnfiltered {
+            for extra in extraFolders {
+                let clean = SessionFolder.normalizedName(extra)
+                if !clean.isEmpty {
+                    let key = clean.lowercased()
+                    if canonicalByLower[key] == nil {
+                        canonicalByLower[key] = clean
+                    }
+                }
+            }
+        }
+
+        var orderMap: [String: Int] = [:]
+        var canonicalRecordMap: [String: String] = [:]
+        for record in folderRecords {
+            let clean = SessionFolder.normalizedName(record.name)
+            guard !clean.isEmpty else { continue }
+            let key = clean.lowercased()
+            orderMap[key] = record.sortOrder
+            canonicalRecordMap[key] = clean
+            if isUnfiltered && canonicalByLower[key] == nil {
+                canonicalByLower[key] = clean
+            }
+        }
+
+        let orderedFolders = canonicalByLower.map { key, fallback in
+            canonicalRecordMap[key] ?? fallback
+        }.sorted { lhs, rhs in
+            let lOrder = orderMap[lhs.lowercased()]
+            let rOrder = orderMap[rhs.lowercased()]
+            switch (lOrder, rOrder) {
+            case (.some(let l), .some(let r)) where l != r:
+                return l < r
+            case (.some, .none):
+                return true
+            case (.none, .some):
+                return false
+            default:
+                return lhs.localizedCaseInsensitiveCompare(rhs) == .orderedAscending
+            }
+        }
+
+        var sortedBuckets: [String: [Session]] = [:]
+        sortedBuckets.reserveCapacity(rawBuckets.count)
+        for (key, list) in rawBuckets {
+            sortedBuckets[key] = sortedSessions(list, filter: smartFilter, connectedSessionIDs: connectedSessionIDs)
+        }
+
+        return DisplayBuckets(
+            orderedFolders: orderedFolders,
+            sessionsByLowerFolder: sortedBuckets,
+            filterCounts: counts
+        )
     }
     
     public var body: some View {
+        let buckets = Self.buildDisplayBuckets(
+            sessions: store.sessions,
+            folderRecords: store.folderRecords,
+            extraFolders: store.folders,
+            searchFilter: searchFilter,
+            smartFilter: smartFilter,
+            connectedSessionIDs: liveConnectedSessionIDs
+        )
+        let collapsedFolders = collapsedFoldersCache
         VStack(spacing: 0) {
             HStack(alignment: .firstTextBaseline) {
                 Text("会话")
@@ -246,7 +381,7 @@ public struct SidebarView: View {
                 .padding(.horizontal, ApexStyle.s4)
                 .padding(.bottom, ApexStyle.s2)
 
-            smartFilterBar
+            smartFilterBar(buckets: buckets)
                 .padding(.horizontal, ApexStyle.s4)
                 .padding(.bottom, ApexStyle.s2)
             
@@ -289,7 +424,7 @@ public struct SidebarView: View {
             } else {
                 // Session tree
                 let matchesLocalRow = smartFilter == .all && (searchFilter.isEmpty || "本地终端".localizedCaseInsensitiveContains(searchFilter) || "local".localizedCaseInsensitiveContains(searchFilter))
-                let hasAnyMatchingRemote = !groupedFolders.isEmpty
+                let hasAnyMatchingRemote = !buckets.orderedFolders.isEmpty
                 List(selection: selectedSessionID) {
                     if matchesLocalRow {
                         Section(header: Label("本地环境", systemImage: "laptopcomputer").font(.caption).fontWeight(.semibold)) {
@@ -309,11 +444,12 @@ public struct SidebarView: View {
                         }
                     }
                     
-                    Section(header: sessionsSectionHeader) {
-                        ForEach(groupedFolders, id: \.self) { folder in
+                    Section(header: sessionsSectionHeader(folders: buckets.orderedFolders, collapsedFolders: collapsedFolders)) {
+                        ForEach(buckets.orderedFolders, id: \.self) { folder in
+                            let folderSessions = buckets.sessions(for: folder)
                             DisclosureGroup(
                                 isExpanded: Binding(
-                                    get: { !collapsedFoldersSet.contains(folder) || !searchFilter.isEmpty || smartFilter != .all },
+                                    get: { !collapsedFolders.contains(folder) || !searchFilter.isEmpty || smartFilter != .all },
                                     set: { expanded in
                                         updateCollapsedFolders { set in
                                             if expanded { set.remove(folder) }
@@ -322,7 +458,7 @@ public struct SidebarView: View {
                                     }
                                 ),
                                 content: {
-                                    ForEach(sessionsInFolder(folder)) { session in
+                                    ForEach(folderSessions) { session in
                                         let rowSelected = selectedSession?.id == session.id
                                         SessionRow(
                                             session: session,
@@ -382,7 +518,7 @@ public struct SidebarView: View {
                                             .lineLimit(1)
                                             .truncationMode(.tail)
                                         Spacer(minLength: ApexStyle.s1)
-                                        Text("\(sessionsInFolder(folder).count)")
+                                        Text("\(folderSessions.count)")
                                             .font(.system(size: 10, weight: .medium))
                                             .monospacedDigit()
                                             .foregroundColor(ApexStyle.secondary)
@@ -452,12 +588,12 @@ public struct SidebarView: View {
                                         Divider()
 
                                         Button("向该分组批量执行 / 分发...") {
-                                            let targetIDs = sessionsInFolder(folder)
+                                            let targetIDs = folderSessions
                                                 .filter { !$0.isLocal }
                                                 .map(\.id)
                                             CommandPaletteItem.postOpenBatchOperations(sessionIDs: targetIDs, folder: folder)
                                         }
-                                        .disabled(sessionsInFolder(folder).allSatisfy { $0.isLocal })
+                                        .disabled(folderSessions.allSatisfy { $0.isLocal })
 
                                         Divider()
 
@@ -644,13 +780,17 @@ public struct SidebarView: View {
                 shareImportRequest = GroupShareImportRequest(fileURL: pendingURL)
             }
         }
+        .background(WindowReferenceView(reference: windowReference).frame(width: 0, height: 0))
+        .onChange(of: collapsedFoldersJSON) { _, newJSON in
+            collapsedFoldersCache = Self.decodeCollapsedFolders(from: newJSON)
+        }
         .onChange(of: shareCoordinator.openImportTrigger) { _, _ in
-            guard !lockManager.isLocked else { return }
+            guard !lockManager.isLocked, windowReference.isKeyWindow else { return }
             let url = shareCoordinator.consumePendingImportURL()
             shareImportRequest = GroupShareImportRequest(fileURL: url)
         }
         .onChange(of: shareCoordinator.openExportTrigger) { _, _ in
-            guard !lockManager.isLocked else { return }
+            guard !lockManager.isLocked, windowReference.isKeyWindow else { return }
             exportRequest = GroupShareExportRequest(folder: nil, sessionIDs: nil)
         }
         .onChange(of: store.sessions) { _, updated in
@@ -659,7 +799,7 @@ public struct SidebarView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: Self.focusQuickConnectNotification)) { _ in
-            guard !lockManager.isLocked else { return }
+            guard !lockManager.isLocked, windowReference.isKeyWindow else { return }
             isQuickConnectFocused = true
         }
         .onReceive(NotificationCenter.default.publisher(for: Self.connectedSessionsChangedNotification)) { notif in
@@ -668,11 +808,11 @@ public struct SidebarView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: Self.openFolderManagerNotification)) { _ in
-            guard !lockManager.isLocked else { return }
+            guard !lockManager.isLocked, windowReference.isKeyWindow else { return }
             showingFolderManager = true
         }
         .onReceive(NotificationCenter.default.publisher(for: Self.createNewFolderNotification)) { _ in
-            guard !lockManager.isLocked else { return }
+            guard !lockManager.isLocked, windowReference.isKeyWindow else { return }
             moveNewFolderTargetSession = nil
             newFolderNameInput = ""
             showingCreateFolderAlert = true
@@ -880,16 +1020,13 @@ public struct SidebarView: View {
     }
     
     private var collapsedFoldersSet: Set<String> {
-        guard let data = collapsedFoldersJSON.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode([String].self, from: data) else {
-            return []
-        }
-        return Set(decoded)
+        collapsedFoldersCache
     }
 
     private func updateCollapsedFolders(_ mutate: (inout Set<String>) -> Void) {
-        var next = collapsedFoldersSet
+        var next = collapsedFoldersCache
         mutate(&next)
+        collapsedFoldersCache = next
         if let data = try? JSONEncoder().encode(Array(next).sorted()),
            let encoded = String(data: data, encoding: .utf8) {
             collapsedFoldersJSON = encoded
@@ -909,14 +1046,14 @@ public struct SidebarView: View {
     }
 
     @ViewBuilder
-    private var sessionsSectionHeader: some View {
+    private func sessionsSectionHeader(folders: [String], collapsedFolders: Set<String>) -> some View {
         HStack(spacing: 4) {
             Label(L10n.sessionsHeader, systemImage: "server.rack")
                 .font(.caption)
                 .fontWeight(.semibold)
             Spacer(minLength: 4)
-            if !groupedFolders.isEmpty {
-                let allCollapsed = groupedFolders.allSatisfy { collapsedFoldersSet.contains($0) }
+            if !folders.isEmpty {
+                let allCollapsed = folders.allSatisfy { collapsedFolders.contains($0) }
                 ApexIconButton(
                     icon: allCollapsed ? "chevron.down.square" : "chevron.up.square",
                     label: allCollapsed ? L10n.expandAllFoldersAction : L10n.collapseAllFoldersAction,
@@ -925,9 +1062,9 @@ public struct SidebarView: View {
                 ) {
                     updateCollapsedFolders { set in
                         if allCollapsed {
-                            set.subtract(groupedFolders)
+                            set.subtract(folders)
                         } else {
-                            set.formUnion(groupedFolders)
+                            set.formUnion(folders)
                         }
                     }
                 }
@@ -1170,56 +1307,19 @@ public struct SidebarView: View {
     }
 
     @ViewBuilder
-    private var smartFilterBar: some View {
+    private func smartFilterBar(buckets: DisplayBuckets) -> some View {
         HStack(spacing: ApexStyle.sCompact) {
             HStack(spacing: 2) {
                 ForEach(SidebarSmartFilter.primaryFilters) { filter in
-                    let isSelected = smartFilter == filter
-                    let isHovered = hoveredSmartFilter == filter
-                    let filterCount = countForSmartFilter(filter)
-                    Button {
+                    SidebarFilterPillButton(
+                        filter: filter,
+                        isSelected: smartFilter == filter,
+                        count: buckets.count(for: filter)
+                    ) {
                         withAnimation(ApexStyle.springSnappy) {
                             smartFilter = filter
                         }
-                    } label: {
-                        HStack(spacing: 3) {
-                            if filter == .online, (filterCount ?? 0) > 0 {
-                                Circle()
-                                    .fill(ApexStyle.success)
-                                    .frame(width: 5, height: 5)
-                            }
-                            Text(filter.rawValue)
-                                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .contentShape(Rectangle())
-                        .background(
-                            RoundedRectangle(cornerRadius: max(4, ApexStyle.controlRadius - 2))
-                                .fill(
-                                    isSelected
-                                        ? ApexStyle.accent.opacity(0.16)
-                                        : (isHovered ? ApexStyle.primary.opacity(0.06) : Color.clear)
-                                )
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: max(4, ApexStyle.controlRadius - 2))
-                                .stroke(isSelected ? ApexStyle.accent.opacity(0.35) : Color.clear, lineWidth: 0.75)
-                        )
-                        .foregroundColor(
-                            isSelected
-                                ? ApexStyle.accent
-                                : (isHovered ? ApexStyle.primary : ApexStyle.secondary)
-                        )
                     }
-                    .buttonStyle(.plain)
-                    .onHover { hovering in
-                        hoveredSmartFilter = hovering ? filter : (hoveredSmartFilter == filter ? nil : hoveredSmartFilter)
-                    }
-                    .help(filterCount.map { "\(filter.rawValue) (\($0))" } ?? filter.rawValue)
-                    .accessibilityLabel("筛选会话：\(filter.rawValue)")
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
             .padding(2)
@@ -1250,7 +1350,7 @@ public struct SidebarView: View {
                 Divider()
 
                 ForEach(SidebarSmartFilter.environmentFilters) { envFilter in
-                    let envCount = countForSmartFilter(envFilter)
+                    let envCount = buckets.count(for: envFilter)
                     Button {
                         withAnimation(ApexStyle.springSnappy) {
                             smartFilter = envFilter
@@ -1542,6 +1642,56 @@ public struct SidebarView: View {
 
     private func folderIcon(for folder: String) -> String {
         SessionFolder.defaultIcon(for: folder)
+    }
+}
+
+private struct SidebarFilterPillButton: View {
+    let filter: SidebarSmartFilter
+    let isSelected: Bool
+    let count: Int?
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                if filter == .online, (count ?? 0) > 0 {
+                    Circle()
+                        .fill(ApexStyle.success)
+                        .frame(width: 5, height: 5)
+                }
+                Text(filter.rawValue)
+                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .background(
+                RoundedRectangle(cornerRadius: max(4, ApexStyle.controlRadius - 2))
+                    .fill(
+                        isSelected
+                            ? ApexStyle.accent.opacity(0.16)
+                            : (isHovered ? ApexStyle.primary.opacity(0.06) : Color.clear)
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: max(4, ApexStyle.controlRadius - 2))
+                    .stroke(isSelected ? ApexStyle.accent.opacity(0.35) : Color.clear, lineWidth: 0.75)
+            )
+            .foregroundColor(
+                isSelected
+                    ? ApexStyle.accent
+                    : (isHovered ? ApexStyle.primary : ApexStyle.secondary)
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .help(count.map { "\(filter.rawValue) (\($0))" } ?? filter.rawValue)
+        .accessibilityLabel("筛选会话：\(filter.rawValue)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 

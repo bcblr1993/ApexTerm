@@ -705,10 +705,7 @@ extension SFTPView {
     private func remoteSearchActionControls(compact: Bool) -> some View {
         HStack(spacing: 6) {
             if isSearchingRemote {
-                ProgressView()
-                    .controlSize(.mini)
-                    .fixedSize()
-                    .scaleEffect(0.75)
+                ApexMiniSpinner(size: 12, lineWidth: 1.6, tint: ApexStyle.accent)
                     .frame(width: 16, height: 16)
                 if compact {
                     ApexIconButton(icon: "stop.circle", label: "取消搜索", size: 24, iconSize: 11) {

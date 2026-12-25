@@ -59,6 +59,8 @@ public struct BatchOperationsSheet: View {
     @State private var resultFilter: ResultFilter = .all
     @State private var resultViewMode: ResultViewMode = .hostList
     @State private var normalizationOptions: BatchOutputNormalizationOptions = .default
+    @State private var cachedClusteringReport: BatchOutputClusteringReport = BatchOutputClusterer.cluster(samples: [], options: .default)
+    @State private var clusteringTask: Task<Void, Never>? = nil
     @State private var expandedClusterIDs: Set<String> = []
     @State private var selectedDiffHostIDByCluster: [String: UUID] = [:]
     @State private var toastMessage: String?
@@ -195,7 +197,9 @@ public struct BatchOperationsSheet: View {
         BatchCommandTemplate.interpolate(commandText, context: templateVariables)
     }
 
-    private var clusteringReport: BatchOutputClusteringReport {
+    private func scheduleClusteringRecompute(immediate: Bool = false) {
+        clusteringTask?.cancel()
+        guard resultViewMode == .clustering else { return }
         let samples = manager.results
             .filter { $0.status.isTerminal }
             .map {
@@ -209,7 +213,18 @@ public struct BatchOperationsSheet: View {
                     isSucceeded: $0.status == .succeeded
                 )
             }
-        return BatchOutputClusterer.cluster(samples: samples, options: normalizationOptions)
+        let options = normalizationOptions
+        clusteringTask = Task { @MainActor in
+            if !immediate {
+                try? await Task.sleep(for: .milliseconds(80))
+            }
+            guard !Task.isCancelled else { return }
+            let report = await Task.detached(priority: .userInitiated) {
+                BatchOutputClusterer.cluster(samples: samples, options: options)
+            }.value
+            guard !Task.isCancelled else { return }
+            cachedClusteringReport = report
+        }
     }
 
     private var filteredResults: [BatchHostResult] {
@@ -299,6 +314,34 @@ public struct BatchOperationsSheet: View {
         .sheet(isPresented: $showingVariablePromptSheet) {
             variablePromptSheet
                 .apexTheme()
+        }
+        .onAppear {
+            if resultViewMode == .clustering {
+                scheduleClusteringRecompute(immediate: true)
+            }
+        }
+        .onChange(of: resultViewMode) { _, mode in
+            if mode == .clustering {
+                scheduleClusteringRecompute(immediate: true)
+            } else {
+                clusteringTask?.cancel()
+                clusteringTask = nil
+            }
+        }
+        .onChange(of: normalizationOptions) { _, _ in
+            scheduleClusteringRecompute(immediate: true)
+        }
+        .onChange(of: manager.completedCount) { _, _ in
+            scheduleClusteringRecompute(immediate: false)
+        }
+        .onChange(of: manager.isRunning) { _, running in
+            if !running {
+                scheduleClusteringRecompute(immediate: true)
+            }
+        }
+        .onDisappear {
+            clusteringTask?.cancel()
+            clusteringTask = nil
         }
     }
 
@@ -908,7 +951,7 @@ public struct BatchOperationsSheet: View {
     }
 
     private var clusteringResultsView: some View {
-        let report = clusteringReport
+        let report = cachedClusteringReport
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 HStack(spacing: 4) {

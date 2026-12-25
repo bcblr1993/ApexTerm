@@ -572,6 +572,7 @@ private struct TransferTaskRow: View {
     var isResumed: Bool = false
     var onRetry: (() -> Void)? = nil
     let onCancel: () -> Void
+    @State private var localFileExists: Bool = false
 
     private static let timeFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -732,7 +733,7 @@ private struct TransferTaskRow: View {
                 } else if task.status == .completed {
                     HStack(spacing: 6) {
                         // Reveal in Finder button for downloads
-                        if task.direction == .download && FileManager.default.fileExists(atPath: task.localURL.path) {
+                        if task.direction == .download && localFileExists {
                             ApexIconButton(
                                 icon: "magnifyingglass",
                                 label: "在访达中显示此文件",
@@ -835,6 +836,18 @@ private struct TransferTaskRow: View {
                 .stroke(ApexStyle.border.opacity(0.45), lineWidth: 0.75)
         )
         .clipShape(RoundedRectangle(cornerRadius: 8))
+        .task(id: "\(task.id.uuidString)-\(task.status == .completed)-\(task.localURL.path)") {
+            guard task.status == .completed, task.direction == .download else {
+                localFileExists = false
+                return
+            }
+            let path = task.localURL.path
+            let exists = await Task.detached(priority: .utility) {
+                FileManager.default.fileExists(atPath: path)
+            }.value
+            guard !Task.isCancelled else { return }
+            localFileExists = exists
+        }
     }
 
     private var checksumBadge: (text: String, color: Color)? {

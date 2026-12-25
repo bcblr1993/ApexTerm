@@ -51,6 +51,7 @@ public struct SessionEditModal: View {
     @State private var testAttemptId: UUID = UUID()
     @State private var testResult: SSHTestConnectionResult?
     @State private var cachedCertificateInfo = SSHCertificateInfo(isValid: false, keyType: nil, comment: nil)
+    @State private var certInspectTask: Task<Void, Never>? = nil
     
     public enum AuthType: String, CaseIterable, Identifiable, Sendable {
         case password = "密码认证"
@@ -956,7 +957,11 @@ public struct SessionEditModal: View {
         .onChange(of: passphrase) { _, _ in invalidateTestResult() }
         .onChange(of: certificatePath) { _, newValue in
             invalidateTestResult()
-            cachedCertificateInfo = Self.inspectCertificateFile(atPath: newValue)
+            scheduleCertificateInspection(for: newValue)
+        }
+        .onDisappear {
+            certInspectTask?.cancel()
+            certInspectTask = nil
         }
         .onChange(of: jumpServerChain) { _, _ in invalidateTestResult() }
         .onChange(of: forwardAgent) { _, _ in invalidateTestResult() }
@@ -1036,6 +1041,22 @@ public struct SessionEditModal: View {
             }
         } else {
             isPassphraseVisible = true
+        }
+    }
+
+    private func scheduleCertificateInspection(for rawPath: String) {
+        certInspectTask?.cancel()
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            cachedCertificateInfo = SSHCertificateInfo(isValid: false, keyType: nil, comment: nil)
+            return
+        }
+        certInspectTask = Task { @MainActor in
+            let info = await Task.detached(priority: .utility) {
+                Self.inspectCertificateFile(atPath: rawPath)
+            }.value
+            guard !Task.isCancelled, self.certificatePath == rawPath else { return }
+            self.cachedCertificateInfo = info
         }
     }
 
@@ -1304,7 +1325,7 @@ public struct SessionEditModal: View {
             didLoadInitialPassphraseValue = false
             privateKeyPath = keyPath
             certificatePath = certPath
-            cachedCertificateInfo = Self.inspectCertificateFile(atPath: certPath)
+            scheduleCertificateInspection(for: certPath)
             selectedVaultKeyId = Self.matchedVaultKeyId(forPrivateKeyPath: keyPath, keys: SSHKeyVaultManager.shared.keys)
             if let ref = passRef, !ref.isEmpty {
                 didFinishLoadingInitialPassphrase = false

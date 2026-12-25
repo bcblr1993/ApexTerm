@@ -67,12 +67,14 @@ public struct SSHKeyVaultSettingsView: View {
     @State private var backupExportPassphraseCopiedHint: String?
     @State private var backupExportError: String?
     @State private var isAuthorizingBackupAction: Bool = false
+    @State private var isExportingBackup: Bool = false
 
     @State private var showingBackupRestoreSheet: Bool = false
     @State private var pendingRestoreData: Data?
     @State private var pendingRestoreHeader: AetherKeyVaultBackupEnvelope?
     @State private var backupRestorePassphrase: String = ""
     @State private var backupRestoreError: String?
+    @State private var isRestoringBackup: Bool = false
     
     public init() {}
     
@@ -700,12 +702,14 @@ public struct SSHKeyVaultSettingsView: View {
                 ApexActionButton("取消", tint: ApexStyle.secondary, size: .regular) {
                     showingBackupExportSheet = false
                 }
+                .disabled(isExportingBackup)
                 .keyboardShortcut(.cancelAction)
 
-                ApexActionButton("导出加密备份 (.aetherkeyvault)", icon: "square.and.arrow.up", tint: ApexStyle.accent, size: .regular, isProminent: true) {
+                ApexActionButton("导出加密备份 (.aetherkeyvault)", icon: "square.and.arrow.up", tint: ApexStyle.accent, size: .regular, isProminent: true, isLoading: isExportingBackup) {
                     performBackupExport()
                 }
-                .disabled(backupExportPassphrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                .disabled(isExportingBackup ||
+                          backupExportPassphrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                           backupExportPassphrase != backupExportConfirm)
                 .keyboardShortcut(.defaultAction)
             }
@@ -747,12 +751,13 @@ public struct SSHKeyVaultSettingsView: View {
                 ApexActionButton("取消", tint: ApexStyle.secondary, size: .regular) {
                     showingBackupRestoreSheet = false
                 }
+                .disabled(isRestoringBackup)
                 .keyboardShortcut(.cancelAction)
 
-                ApexActionButton("恢复密钥库备份", icon: "checkmark.shield", tint: ApexStyle.accent, size: .regular, isProminent: true) {
+                ApexActionButton("恢复密钥库备份", icon: "checkmark.shield", tint: ApexStyle.accent, size: .regular, isProminent: true, isLoading: isRestoringBackup) {
                     performBackupRestore()
                 }
-                .disabled(backupRestorePassphrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(isRestoringBackup || backupRestorePassphrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .keyboardShortcut(.defaultAction)
             }
         }
@@ -781,24 +786,101 @@ public struct SSHKeyVaultSettingsView: View {
     }
 
     private func performBackupExport() {
+        guard !isExportingBackup else { return }
         guard backupExportPassphrase == backupExportConfirm else {
             backupExportError = "两次输入的加密口令不一致"
             return
         }
-        do {
-            let bundleData = try vaultManager.exportEncryptedVaultBackup(passphrase: backupExportPassphrase)
-            let savePanel = NSSavePanel()
-            savePanel.nameFieldStringValue = "AetherTerm-KeyVault.aetherkeyvault"
-            savePanel.allowedContentTypes = [UTType(filenameExtension: "aetherkeyvault") ?? .data]
-            savePanel.prompt = "保存加密备份"
-            guard savePanel.runModal() == .OK, let url = savePanel.url else { return }
-            try SSHKeyVaultManager.writePrivateKeyFileAtomically(bundleData, to: url)
-            showingBackupExportSheet = false
-            backupExportPassphrase = ""
-            backupExportConfirm = ""
-            showToast("已导出加密密钥库备份：\(url.lastPathComponent)")
-        } catch {
-            backupExportError = error.localizedDescription
+        let keysSnapshot = vaultManager.keys
+        guard !keysSnapshot.isEmpty else {
+            backupExportError = SSHKeyVaultError.backupEmptyVault.localizedDescription
+            return
+        }
+        let passphrase = backupExportPassphrase
+        let cleanPassphrase = passphrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPassphrase.isEmpty else {
+            backupExportError = SharePackCryptoError.emptyPassphraseNotAllowed.localizedDescription
+            return
+        }
+
+        let savePanel = NSSavePanel()
+        savePanel.nameFieldStringValue = "AetherTerm-KeyVault.aetherkeyvault"
+        savePanel.allowedContentTypes = [UTType(filenameExtension: "aetherkeyvault") ?? .data]
+        savePanel.prompt = "保存加密备份"
+        guard savePanel.runModal() == .OK, let url = savePanel.url else { return }
+
+        backupExportError = nil
+        isExportingBackup = true
+
+        Task {
+            let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+                Result {
+                    var records: [SharePackVaultKeyRecord] = []
+                    records.reserveCapacity(keysSnapshot.count)
+                    for key in keysSnapshot {
+                        let privatePEM: String
+                        do {
+                            privatePEM = try KeychainStore.shared.getSync(key: key.keychainPrivateKeyRef)
+                        } catch {
+                            throw SSHKeyVaultError.missingPrivateKeyMaterial(key.name)
+                        }
+                        guard !privatePEM.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                            throw SSHKeyVaultError.missingPrivateKeyMaterial(key.name)
+                        }
+                        var keyPassphrase: String? = nil
+                        if let passRef = key.keychainPassphraseRef, !passRef.isEmpty {
+                            keyPassphrase = try? KeychainStore.shared.getSync(key: passRef)
+                        }
+                        records.append(SharePackVaultKeyRecord(
+                            originalPrivateKeyRef: key.keychainPrivateKeyRef,
+                            name: key.name,
+                            publicKeyOpenSSH: key.publicKeyOpenSSH,
+                            privateKeyPEM: privatePEM,
+                            passphrase: keyPassphrase
+                        ))
+                    }
+
+                    let bundle = SharePackSecretBundle(
+                        pack: AetherSharePack(),
+                        credentials: SharePackCredentialPayload(embeddedVaultKeys: records)
+                    )
+                    let header = AetherShareEnvelopeHeader(
+                        groupNames: ["SSH Key Vault"],
+                        sessionCount: 0,
+                        tunnelCount: 0,
+                        includesCredentials: true
+                    )
+                    let encryptedEnvelope = try SharePackCrypto.encryptBundle(
+                        bundle,
+                        mode: .passphrase,
+                        passphrase: passphrase,
+                        header: header
+                    )
+                    let backupEnvelope = AetherKeyVaultBackupEnvelope(
+                        keyCount: records.count,
+                        keyNames: records.map(\.name),
+                        encryptedEnvelope: encryptedEnvelope
+                    )
+                    let encoder = JSONEncoder()
+                    encoder.dateEncodingStrategy = .iso8601
+                    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                    let bundleData = try encoder.encode(backupEnvelope)
+                    try SSHKeyVaultManager.writePrivateKeyFileAtomically(bundleData, to: url)
+                }
+            }.value
+
+            await MainActor.run {
+                isExportingBackup = false
+                switch result {
+                case .success:
+                    showingBackupExportSheet = false
+                    backupExportPassphrase = ""
+                    backupExportConfirm = ""
+                    showToast("已导出加密密钥库备份：\(url.lastPathComponent)")
+                case .failure(let error):
+                    backupExportError = error.localizedDescription
+                }
+            }
         }
     }
 
@@ -820,8 +902,11 @@ public struct SSHKeyVaultSettingsView: View {
             openPanel.allowsMultipleSelection = false
             openPanel.prompt = "选择备份文件"
             guard openPanel.runModal() == .OK, let url = openPanel.url else { return }
+            let dataResult: Result<Data, Error> = await Task.detached(priority: .userInitiated) {
+                Result { try Data(contentsOf: url) }
+            }.value
             do {
-                let data = try Data(contentsOf: url)
+                let data = try dataResult.get()
                 let header = try SSHKeyVaultManager.inspectEncryptedVaultBackup(data)
                 pendingRestoreData = data
                 pendingRestoreHeader = header
@@ -835,16 +920,66 @@ public struct SSHKeyVaultSettingsView: View {
     }
 
     private func performBackupRestore() {
-        guard let data = pendingRestoreData else { return }
+        guard !isRestoringBackup, let data = pendingRestoreData else { return }
+        let passphrase = backupRestorePassphrase
+        let backupEnvelope: AetherKeyVaultBackupEnvelope
         do {
-            let report = try vaultManager.importEncryptedVaultBackup(data, passphrase: backupRestorePassphrase)
-            showingBackupRestoreSheet = false
-            backupRestorePassphrase = ""
-            pendingRestoreData = nil
-            pendingRestoreHeader = nil
-            showToast(report.summaryText)
+            backupEnvelope = try SSHKeyVaultManager.inspectEncryptedVaultBackup(data)
+            guard backupEnvelope.encryptedEnvelope.protectionMode == .passphrase else {
+                throw SSHKeyVaultError.invalidBackupEnvelope("密钥库备份必须使用口令加密保护。")
+            }
         } catch {
             backupRestoreError = error.localizedDescription
+            return
+        }
+
+        backupRestoreError = nil
+        isRestoringBackup = true
+        let encryptedEnvelope = backupEnvelope.encryptedEnvelope
+
+        Task {
+            let decryptResult: Result<SharePackSecretBundle, Error> = await Task.detached(priority: .userInitiated) {
+                Result {
+                    try SharePackCrypto.decryptEnvelope(encryptedEnvelope, passphrase: passphrase)
+                }
+            }.value
+
+            await MainActor.run {
+                do {
+                    let decryptedBundle = try decryptResult.get()
+                    var importedCount = 0
+                    var skippedDuplicateCount = 0
+                    var importedNames: [String] = []
+                    for record in decryptedBundle.credentials.embeddedVaultKeys {
+                        do {
+                            let imported = try vaultManager.importKey(
+                                name: record.name,
+                                privateKeyPEM: record.privateKeyPEM,
+                                publicKeyOpenSSH: record.publicKeyOpenSSH,
+                                passphrase: record.passphrase
+                            )
+                            importedCount += 1
+                            importedNames.append(imported.name)
+                        } catch SSHKeyVaultError.duplicateKey {
+                            skippedDuplicateCount += 1
+                        }
+                    }
+                    let report = KeyVaultBackupImportReport(
+                        importedCount: importedCount,
+                        skippedDuplicateCount: skippedDuplicateCount,
+                        importedKeyNames: importedNames
+                    )
+                    isRestoringBackup = false
+                    showingBackupRestoreSheet = false
+                    backupRestorePassphrase = ""
+                    pendingRestoreData = nil
+                    pendingRestoreHeader = nil
+                    showToast(report.summaryText)
+                } catch {
+                    isRestoringBackup = false
+                    backupRestoreError = error.localizedDescription
+                }
+            }
         }
     }
 }

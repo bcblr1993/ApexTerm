@@ -44,6 +44,10 @@ public struct GroupShareImportSheet: View {
     @State private var includeTriggers = true
     @State private var includeBookmarks = true
     @State private var isImporting = false
+    @State private var isLoadingFile = false
+    @State private var isDecrypting = false
+    @State private var fileLoadTask: Task<Void, Never>?
+    @State private var decryptTask: Task<Void, Never>?
 
     public init(
         store: SessionStore,
@@ -84,7 +88,15 @@ public struct GroupShareImportSheet: View {
             Divider()
 
             Group {
-                if let bundle = decryptedBundle {
+                if isLoadingFile {
+                    VStack(spacing: 12) {
+                        ApexMiniSpinner(size: 24, lineWidth: 2.2, tint: ApexStyle.accent)
+                        Text("正在读取并校验分享包…")
+                            .font(.subheadline)
+                            .foregroundColor(ApexStyle.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let bundle = decryptedBundle {
                     previewAndOptionsView(bundle: bundle)
                 } else if let inspection, inspection.requiresPassphrase {
                     passphrasePromptView(inspection: inspection)
@@ -114,6 +126,12 @@ public struct GroupShareImportSheet: View {
             if loadedURL == nil, let url = initialFileURL {
                 loadShareFile(from: url)
             }
+        }
+        .onDisappear {
+            fileLoadTask?.cancel()
+            fileLoadTask = nil
+            decryptTask?.cancel()
+            decryptTask = nil
         }
     }
 
@@ -190,11 +208,12 @@ public struct GroupShareImportSheet: View {
                     icon: "lock.open.fill",
                     tint: ApexStyle.accent,
                     size: .regular,
-                    isProminent: true
+                    isProminent: true,
+                    isLoading: isDecrypting
                 ) {
                     unlockPassphraseProtectedPack()
                 }
-                .disabled(passphraseInput.isEmpty)
+                .disabled(passphraseInput.isEmpty || isDecrypting)
                 .keyboardShortcut(.defaultAction)
             } else {
                 ApexActionButton("选择分享文件...", icon: "doc.badge.plus", tint: ApexStyle.accent, size: .regular, isProminent: true) {
@@ -597,6 +616,10 @@ public struct GroupShareImportSheet: View {
     }
 
     private func loadShareFile(from url: URL) {
+        fileLoadTask?.cancel()
+        decryptTask?.cancel()
+        decryptTask = nil
+        isDecrypting = false
         loadError = nil
         decryptError = nil
         passphraseInput = ""
@@ -609,41 +632,66 @@ public struct GroupShareImportSheet: View {
         includeSnippets = true
         includeTriggers = true
         includeBookmarks = true
+        isLoadingFile = true
 
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer {
-            if scoped { url.stopAccessingSecurityScopedResource() }
-        }
+        fileLoadTask = Task { @MainActor in
+            let loadResult: Result<(Data, SharePackInspection), Error> = await Task.detached(priority: .userInitiated) {
+                Result {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer {
+                        if scoped { url.stopAccessingSecurityScopedResource() }
+                    }
+                    let data = try Data(contentsOf: url)
+                    let inspection = try SessionBundleExporter.inspectSharePackData(data)
+                    return (data, inspection)
+                }
+            }.value
 
-        do {
-            let data = try Data(contentsOf: url)
-            let result = try SessionBundleExporter.inspectSharePackData(data)
-            self.loadedURL = url
-            self.fileData = data
-            self.inspection = result
-            if let bundle = result.decryptedBundle {
-                applyUnlockedBundle(bundle, header: result.header)
-            } else {
+            guard !Task.isCancelled else { return }
+            isLoadingFile = false
+
+            switch loadResult {
+            case .success(let (data, result)):
+                self.loadedURL = url
+                self.fileData = data
+                self.inspection = result
+                if let bundle = result.decryptedBundle {
+                    applyUnlockedBundle(bundle, header: result.header)
+                } else {
+                    self.decryptedBundle = nil
+                }
+            case .failure(let error):
+                self.loadedURL = nil
+                self.fileData = nil
+                self.inspection = nil
                 self.decryptedBundle = nil
+                self.selectedSessionIDs = []
+                self.loadError = error.localizedDescription
             }
-        } catch {
-            self.loadedURL = nil
-            self.fileData = nil
-            self.inspection = nil
-            self.decryptedBundle = nil
-            self.selectedSessionIDs = []
-            self.loadError = error.localizedDescription
         }
     }
 
     private func unlockPassphraseProtectedPack() {
-        guard let data = fileData, let header = inspection?.header else { return }
+        guard !isDecrypting, let data = fileData, let header = inspection?.header else { return }
+        let passphrase = passphraseInput
         decryptError = nil
-        do {
-            let bundle = try SessionBundleExporter.decryptSharePackData(data, passphrase: passphraseInput)
-            applyUnlockedBundle(bundle, header: header)
-        } catch {
-            decryptError = error.localizedDescription
+        isDecrypting = true
+        decryptTask?.cancel()
+        decryptTask = Task { @MainActor in
+            let result: Result<SharePackSecretBundle, Error> = await Task.detached(priority: .userInitiated) {
+                Result {
+                    try SessionBundleExporter.decryptSharePackData(data, passphrase: passphrase)
+                }
+            }.value
+
+            guard !Task.isCancelled else { return }
+            isDecrypting = false
+            switch result {
+            case .success(let bundle):
+                applyUnlockedBundle(bundle, header: header)
+            case .failure(let error):
+                decryptError = error.localizedDescription
+            }
         }
     }
 
@@ -660,33 +708,37 @@ public struct GroupShareImportSheet: View {
     }
 
     private func performImport(bundle: SharePackSecretBundle) {
+        guard !isImporting else { return }
         isImporting = true
         loadError = nil
-        do {
-            let options = SharePackImportOptions(
-                selectedSessionIDs: selectedSessionIDs,
-                includeTunnels: includeTunnels,
-                includeSnippets: includeSnippets,
-                includeTriggers: includeTriggers,
-                includeBookmarks: includeBookmarks,
-                conflictStrategy: conflictStrategy,
-                targetFolderMode: effectiveTargetFolderMode,
-                importCredentials: importCredentials
-            )
-            let result = try SessionBundleExporter.importDecryptedBundle(
-                bundle,
-                into: store,
-                options: options,
-                bookmarkManager: bookmarkManager,
-                tunnelManager: tunnelManager,
-                vaultManager: vaultManager
-            )
-            isImporting = false
-            onImported?(result)
-            dismiss()
-        } catch {
-            isImporting = false
-            loadError = error.localizedDescription
+        let options = SharePackImportOptions(
+            selectedSessionIDs: selectedSessionIDs,
+            includeTunnels: includeTunnels,
+            includeSnippets: includeSnippets,
+            includeTriggers: includeTriggers,
+            includeBookmarks: includeBookmarks,
+            conflictStrategy: conflictStrategy,
+            targetFolderMode: effectiveTargetFolderMode,
+            importCredentials: importCredentials
+        )
+        Task { @MainActor in
+            await Task.yield()
+            do {
+                let result = try SessionBundleExporter.importDecryptedBundle(
+                    bundle,
+                    into: store,
+                    options: options,
+                    bookmarkManager: bookmarkManager,
+                    tunnelManager: tunnelManager,
+                    vaultManager: vaultManager
+                )
+                isImporting = false
+                onImported?(result)
+                dismiss()
+            } catch {
+                isImporting = false
+                loadError = error.localizedDescription
+            }
         }
     }
 

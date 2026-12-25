@@ -55,6 +55,10 @@ public struct WorkspaceView: View {
     /// Owned here without observation so toggling the transfer drawer never triggers toolbar rebuilds.
     @State private var transferDrawer = TransferDrawerPresentation()
     @State private var workspaceContentSize: CGSize = .zero
+    @State var windowReference = WindowReference()
+    @State var workspaceInstanceID = UUID()
+    @State private var draggedTabID: UUID?
+    @State private var dropTargetTabID: UUID?
     @State var hudToastMessage: String?
     @State var hudToastToken = UUID()
     @State var hudToastIsWarning: Bool = false
@@ -69,6 +73,8 @@ public struct WorkspaceView: View {
     public static let requestCloseTabsToTheLeftNotification = Notification.Name("ApexTermRequestCloseTabsToTheLeft")
     public static let requestCloseTabsToTheRightNotification = Notification.Name("ApexTermRequestCloseTabsToTheRight")
     public static let requestCloseOtherTabsNotification = Notification.Name("ApexTermRequestCloseOtherTabs")
+    public static let moveActiveTabLeftNotification = Notification.Name("ApexTermMoveActiveTabLeft")
+    public static let moveActiveTabRightNotification = Notification.Name("ApexTermMoveActiveTabRight")
     public static let toggleSFTPNotification = Notification.Name("TriggerToggleSFTP")
     public static let toggleBroadcastBarNotification = Notification.Name("TriggerToggleBroadcastBar")
     
@@ -335,9 +341,45 @@ public struct WorkspaceView: View {
                                         onCloseLeft: { closeTabsToTheLeft(tab) },
                                         onCloseOthers: { closeOtherTabs(tab) },
                                         onCloseRight: { closeTabsToTheRight(tab) },
-                                        onCloseAll: { closeAllTabs() }
+                                        onCloseAll: { closeAllTabs() },
+                                        isDropTarget: dropTargetTabID == tab.id && draggedTabID != tab.id
                                     )
                                     .id(tab.id)
+                                    .draggable(tab.id.uuidString) {
+                                        Text(tab.displayTitle)
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: 7))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 7)
+                                                    .stroke(ApexStyle.accent.opacity(0.6), lineWidth: 1)
+                                            )
+                                            .onAppear {
+                                                draggedTabID = tab.id
+                                            }
+                                    }
+                                    .dropDestination(for: String.self) { items, _ in
+                                        defer {
+                                            draggedTabID = nil
+                                            dropTargetTabID = nil
+                                        }
+                                        guard let rawID = items.first,
+                                              let sourceID = UUID(uuidString: rawID),
+                                              sourceID != tab.id else {
+                                            return false
+                                        }
+                                        withAnimation(ApexStyle.springSnappy) {
+                                            _ = Self.moveTab(fromID: sourceID, toID: tab.id, in: &activeTabs)
+                                        }
+                                        return true
+                                    } isTargeted: { targeted in
+                                        if targeted {
+                                            dropTargetTabID = tab.id
+                                        } else if dropTargetTabID == tab.id {
+                                            dropTargetTabID = nil
+                                        }
+                                    }
                                 }
                                 
                                 // + Button to duplicate current session or open new tab
@@ -465,6 +507,10 @@ public struct WorkspaceView: View {
                     .keyboardShortcut("]", modifiers: [.command, .shift])
                 Button("") { selectPreviousTab() }
                     .keyboardShortcut("[", modifiers: [.command, .shift])
+                Button("") { moveActiveTab(by: -1) }
+                    .keyboardShortcut(.leftArrow, modifiers: [.command, .control])
+                Button("") { moveActiveTab(by: 1) }
+                    .keyboardShortcut(.rightArrow, modifiers: [.command, .control])
                 Button("") { currentTab?.toggleMaximizeActivePane() }
                     .keyboardShortcut(.return, modifiers: [.command, .shift])
                 Button("") { currentTab?.focusNextPane() }
@@ -657,10 +703,19 @@ public struct WorkspaceView: View {
                 )
             }
         }
+        .background(WindowReferenceView(reference: windowReference).frame(width: 0, height: 0))
         .onAppear {
             Self.syncActiveTabs(activeTabs, with: store.sessions)
             DesktopNotificationManager.shared.trackedActiveTabID = currentTab?.id
             syncConnectedSessionsState()
+        }
+        .onDisappear {
+            let merged = WorkspaceConnectedSessionsRegistry.shared.remove(windowID: workspaceInstanceID)
+            NotificationCenter.default.post(
+                name: SidebarView.connectedSessionsChangedNotification,
+                object: nil,
+                userInfo: ["sessionIDs": merged]
+            )
         }
         .onChange(of: store.sessions) { _, updatedSessions in
             Self.syncActiveTabs(activeTabs, with: updatedSessions)
@@ -737,74 +792,88 @@ public struct WorkspaceView: View {
             dismissModalsOnLock()
         }
         .onReceive(NotificationCenter.default.publisher(for: Self.requestCloseCurrentTabNotification)) { _ in
-            guard !AppLockManager.shared.isLocked else { return }
+            guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow else { return }
             closeCurrentTabOrPane()
         }
         .onReceive(NotificationCenter.default.publisher(for: Self.requestCloseAllTabsNotification)) { _ in
-            guard !AppLockManager.shared.isLocked else { return }
+            guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow else { return }
             closeAllTabs()
         }
         .onReceive(NotificationCenter.default.publisher(for: Self.requestCloseTabsToTheLeftNotification)) { _ in
-            guard !AppLockManager.shared.isLocked, let current = currentTab else { return }
+            guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow, let current = currentTab else { return }
             closeTabsToTheLeft(current)
         }
         .onReceive(NotificationCenter.default.publisher(for: Self.requestCloseTabsToTheRightNotification)) { _ in
-            guard !AppLockManager.shared.isLocked, let current = currentTab else { return }
+            guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow, let current = currentTab else { return }
             closeTabsToTheRight(current)
         }
         .onReceive(NotificationCenter.default.publisher(for: Self.requestCloseOtherTabsNotification)) { _ in
-            guard !AppLockManager.shared.isLocked, let current = currentTab else { return }
+            guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow, let current = currentTab else { return }
             closeOtherTabs(current)
         }
+        .onReceive(NotificationCenter.default.publisher(for: Self.moveActiveTabLeftNotification)) { _ in
+            guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow else { return }
+            moveActiveTab(by: -1)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Self.moveActiveTabRightNotification)) { _ in
+            guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow else { return }
+            moveActiveTab(by: 1)
+        }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("ApexTermOpenNewSessionModal"))) { _ in
-            guard !AppLockManager.shared.isLocked else { return }
+            guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow else { return }
             isNewSessionSheetPresented = true
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("ApexTermOpenSSHConfigImport"))) { _ in
-            guard !AppLockManager.shared.isLocked else { return }
+            guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow else { return }
             isSSHConfigImportPresented = true
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("TriggerCommandPalette"))) { _ in
-            guard !AppLockManager.shared.isLocked else { return }
+            guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow else { return }
             isCommandPalettePresented = true
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("TriggerSSHTunnels"))) { _ in
-            guard !AppLockManager.shared.isLocked else { return }
+            guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow else { return }
             isTunnelModalPresented = true
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("TriggerQuickCommandBar"))) { _ in
-            guard !AppLockManager.shared.isLocked else { return }
+            guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow else { return }
             isQuickCommandBarVisible.toggle()
         }
         .onReceive(NotificationCenter.default.publisher(for: Self.toggleSFTPNotification)) { _ in
-            guard !AppLockManager.shared.isLocked, currentTab != nil else { return }
+            guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow, currentTab != nil else { return }
             isSFTPVisible.toggle()
         }
         .onReceive(NotificationCenter.default.publisher(for: Self.toggleBroadcastBarNotification)) { _ in
-            guard !AppLockManager.shared.isLocked else { return }
+            guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow else { return }
             toggleBroadcastBarVisibility()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("TriggerProcessInspector"))) { _ in
-            guard !AppLockManager.shared.isLocked, currentTab != nil else { return }
+            guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow, currentTab != nil else { return }
             isProcessInspectorPresented = true
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("TriggerCopyLastCommandOutput"))) { _ in
-            guard !AppLockManager.shared.isLocked else { return }
+            guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow else { return }
             copyLastCommandOutput()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("ShowStatusToast"))) { notif in
+            guard windowReference.isKeyWindow else { return }
             if let msg = notif.object as? String {
                 showHUDToast(msg)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: TerminalPaneItem.zmodemToastNotification)) { notif in
+            if let paneID = notif.userInfo?["paneId"] as? UUID {
+                guard activeTabs.contains(where: { $0.panes.contains(where: { $0.id == paneID }) }) else { return }
+            } else {
+                guard windowReference.isKeyWindow else { return }
+            }
             if let message = notif.userInfo?["message"] as? String {
                 let isWarning = (notif.userInfo?["isWarning"] as? Bool) ?? false
                 showHUDToast(message, isWarning: isWarning)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: Self.executeSnippetNotification)) { notif in
-            guard !AppLockManager.shared.isLocked else { return }
+            guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow else { return }
             if let snippet = notif.object as? Snippet {
                 executeSnippet(snippet)
             }
@@ -813,18 +882,19 @@ public struct WorkspaceView: View {
             handleFocusTabNotification(notif)
         }
         .onReceive(NotificationCenter.default.publisher(for: CommandPaletteItem.openBatchOperationsNotification)) { notif in
+            guard windowReference.isKeyWindow else { return }
             handleOpenBatchOperationsNotification(notif)
         }
         .onReceive(NotificationCenter.default.publisher(for: NativeTerminalView.openDetectedFilePathNotification)) { notif in
-            guard !AppLockManager.shared.isLocked else { return }
+            guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow else { return }
             handleOpenDetectedFilePathNotification(notif)
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("ApexTermOpenTriggerManager"))) { _ in
-            guard !AppLockManager.shared.isLocked else { return }
+            guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow else { return }
             isTriggerManagerPresented = true
         }
         .onReceive(NotificationCenter.default.publisher(for: IncomingURLRouter.rejectedURLNotification)) { notif in
-            guard !AppLockManager.shared.isLocked else { return }
+            guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow else { return }
             let reason = (notif.userInfo?["reason"] as? String) ?? (notif.object as? String) ?? "无效的 URL 请求"
             showHUDToast("URL 连接被安全拦截：\(reason)", isWarning: true)
         }
@@ -960,11 +1030,19 @@ public struct WorkspaceView: View {
                             isCommandPalettePresented = false
                         }
                     
+                    let activeHistory = Array(
+                        (currentTab?.activePane ?? currentTab?.panes.first)?
+                            .ringBuffer.shellIntegration.allRecords().reversed() ?? []
+                    )
                     CommandPaletteModalView(
                         store: store,
                         isPresented: $isCommandPalettePresented,
+                        commandHistory: activeHistory,
                         onSelectAction: { action in
                             handleCommandPaletteAction(action)
+                        },
+                        onCommandHistoryAction: { historyAction in
+                            handleCommandPaletteHistoryAction(historyAction)
                         }
                     )
                     .padding(.top, workspaceContentSize.height > 0 && workspaceContentSize.height < 420 ? 12 : 36)
@@ -1334,7 +1412,7 @@ public struct WorkspaceView: View {
         sendRawCommandPayload(payload, tab: tab)
     }
 
-    private func sendRawCommandPayload(_ payload: String, tab: TerminalTabItem) {
+    func sendRawCommandPayload(_ payload: String, tab: TerminalTabItem) {
         guard let pane = tab.activePane ?? tab.panes.first,
               let data = payload.data(using: .utf8) else {
             return
@@ -1450,6 +1528,9 @@ struct WorkspaceActiveTabSplitView: View {
     @Binding var splitDragStartRatio: CGFloat?
     let transferPresentation: TransferDrawerPresentation
     let isTabActive: Bool
+    @State private var stagedSplitRatio: CGFloat?
+    @State private var stagedPaneSplitRatio: CGFloat?
+    @State private var stagedSecondaryPaneSplitRatio: CGFloat?
     @State private var paneDragStartRatio: CGFloat?
     @State private var secondaryPaneDragStartRatio: CGFloat?
 
@@ -1465,8 +1546,9 @@ struct WorkspaceActiveTabSplitView: View {
     
     var body: some View {
         GeometryReader { geometry in
+            let activeSplitRatio = stagedSplitRatio ?? splitRatio
             let renderedSplitRatio = isSFTPVisible
-                ? Self.clampedSplitRatio(splitRatio, availableHeight: geometry.size.height)
+                ? Self.clampedSplitRatio(activeSplitRatio, availableHeight: geometry.size.height)
                 : 1.0
             let terminalHeight = isSFTPVisible
                 ? floor(geometry.size.height * renderedSplitRatio)
@@ -1492,17 +1574,19 @@ struct WorkspaceActiveTabSplitView: View {
                     }()
                     let isSplit = effectivePreset != .single
                     let visiblePaneId = (tab.activePane ?? tab.panes.first)?.id
+                    let activePaneSplitRatio = stagedPaneSplitRatio ?? tab.paneSplitRatio
+                    let activeSecondaryPaneSplitRatio = stagedSecondaryPaneSplitRatio ?? tab.secondaryPaneSplitRatio
 
                     let usableW = max(0, totalW - 8)
                     let minPaneW = min(80, usableW / 2)
-                    let leftW = min(max(minPaneW, usableW * tab.paneSplitRatio), max(minPaneW, usableW - minPaneW))
+                    let leftW = min(max(minPaneW, usableW * activePaneSplitRatio), max(minPaneW, usableW - minPaneW))
                     let rightW = max(0, usableW - leftW)
 
                     let usableH = max(0, totalH - 8)
                     let minPaneH = min(60, usableH / 2)
-                    let primaryH = min(max(minPaneH, usableH * tab.paneSplitRatio), max(minPaneH, usableH - minPaneH))
+                    let primaryH = min(max(minPaneH, usableH * activePaneSplitRatio), max(minPaneH, usableH - minPaneH))
                     let primaryBottomH = max(0, usableH - primaryH)
-                    let secondaryTopH = min(max(minPaneH, usableH * tab.secondaryPaneSplitRatio), max(minPaneH, usableH - minPaneH))
+                    let secondaryTopH = min(max(minPaneH, usableH * activeSecondaryPaneSplitRatio), max(minPaneH, usableH - minPaneH))
                     let secondaryBottomH = max(0, usableH - secondaryTopH)
 
                     ZStack(alignment: .topLeading) {
@@ -1580,12 +1664,18 @@ struct WorkspaceActiveTabSplitView: View {
                                     .gesture(
                                         DragGesture()
                                             .onChanged { val in
-                                                let start = paneDragStartRatio ?? tab.paneSplitRatio
+                                                let start = paneDragStartRatio ?? activePaneSplitRatio
                                                 if paneDragStartRatio == nil { paneDragStartRatio = start }
                                                 let newRatio = start + val.translation.width / max(usableW, 100)
-                                                tab.paneSplitRatio = min(max(newRatio, 0.15), 0.85)
+                                                stagedPaneSplitRatio = min(max(newRatio, 0.15), 0.85)
                                             }
-                                            .onEnded { _ in paneDragStartRatio = nil }
+                                            .onEnded { _ in
+                                                if let finalRatio = stagedPaneSplitRatio {
+                                                    tab.paneSplitRatio = finalRatio
+                                                }
+                                                stagedPaneSplitRatio = nil
+                                                paneDragStartRatio = nil
+                                            }
                                     )
                             }
                             if effectivePreset == .twoRows {
@@ -1594,7 +1684,7 @@ struct WorkspaceActiveTabSplitView: View {
                                     .offset(x: 0, y: primaryH)
                                     .accessibilityElement(children: .ignore)
                                     .accessibilityLabel("上下终端分屏比例")
-                                    .accessibilityValue("\(Int(tab.paneSplitRatio * 100))%")
+                                    .accessibilityValue("\(Int(activePaneSplitRatio * 100))%")
                                     .accessibilityAdjustableAction { direction in
                                         switch direction {
                                         case .increment: tab.paneSplitRatio = min(0.85, tab.paneSplitRatio + 0.05)
@@ -1605,12 +1695,18 @@ struct WorkspaceActiveTabSplitView: View {
                                     .gesture(
                                         DragGesture()
                                             .onChanged { val in
-                                                let start = paneDragStartRatio ?? tab.paneSplitRatio
+                                                let start = paneDragStartRatio ?? activePaneSplitRatio
                                                 if paneDragStartRatio == nil { paneDragStartRatio = start }
                                                 let newRatio = start + val.translation.height / max(usableH, 80)
-                                                tab.paneSplitRatio = min(max(newRatio, 0.15), 0.85)
+                                                stagedPaneSplitRatio = min(max(newRatio, 0.15), 0.85)
                                             }
-                                            .onEnded { _ in paneDragStartRatio = nil }
+                                            .onEnded { _ in
+                                                if let finalRatio = stagedPaneSplitRatio {
+                                                    tab.paneSplitRatio = finalRatio
+                                                }
+                                                stagedPaneSplitRatio = nil
+                                                paneDragStartRatio = nil
+                                            }
                                     )
                             }
                             if effectivePreset == .mainPlusTwo || effectivePreset == .grid2x2 {
@@ -1621,7 +1717,7 @@ struct WorkspaceActiveTabSplitView: View {
                                     .offset(x: hDividerX, y: secondaryTopH)
                                     .accessibilityElement(children: .ignore)
                                     .accessibilityLabel("上下子窗格比例")
-                                    .accessibilityValue("\(Int(tab.secondaryPaneSplitRatio * 100))%")
+                                    .accessibilityValue("\(Int(activeSecondaryPaneSplitRatio * 100))%")
                                     .accessibilityAdjustableAction { direction in
                                         switch direction {
                                         case .increment: tab.secondaryPaneSplitRatio = min(0.85, tab.secondaryPaneSplitRatio + 0.05)
@@ -1632,12 +1728,18 @@ struct WorkspaceActiveTabSplitView: View {
                                     .gesture(
                                         DragGesture()
                                             .onChanged { val in
-                                                let start = secondaryPaneDragStartRatio ?? tab.secondaryPaneSplitRatio
+                                                let start = secondaryPaneDragStartRatio ?? activeSecondaryPaneSplitRatio
                                                 if secondaryPaneDragStartRatio == nil { secondaryPaneDragStartRatio = start }
                                                 let newRatio = start + val.translation.height / max(usableH, 80)
-                                                tab.secondaryPaneSplitRatio = min(max(newRatio, 0.15), 0.85)
+                                                stagedSecondaryPaneSplitRatio = min(max(newRatio, 0.15), 0.85)
                                             }
-                                            .onEnded { _ in secondaryPaneDragStartRatio = nil }
+                                            .onEnded { _ in
+                                                if let finalRatio = stagedSecondaryPaneSplitRatio {
+                                                    tab.secondaryPaneSplitRatio = finalRatio
+                                                }
+                                                stagedSecondaryPaneSplitRatio = nil
+                                                secondaryPaneDragStartRatio = nil
+                                            }
                                     )
                             }
                         }
@@ -1666,9 +1768,15 @@ struct WorkspaceActiveTabSplitView: View {
                                 let start = splitDragStartRatio ?? renderedSplitRatio
                                 if splitDragStartRatio == nil { splitDragStartRatio = start }
                                 let newRatio = start + value.translation.height / max(geometry.size.height, 1)
-                                splitRatio = Self.clampedSplitRatio(newRatio, availableHeight: geometry.size.height)
+                                stagedSplitRatio = Self.clampedSplitRatio(newRatio, availableHeight: geometry.size.height)
                             }
-                            .onEnded { _ in splitDragStartRatio = nil }
+                            .onEnded { _ in
+                                if let finalRatio = stagedSplitRatio {
+                                    splitRatio = finalRatio
+                                }
+                                stagedSplitRatio = nil
+                                splitDragStartRatio = nil
+                            }
                     )
                     
                     // Integrated SFTP Panel with live observed bindings
@@ -2253,75 +2361,8 @@ private struct WorkspaceBottomStatusBar: View {
                 .lineLimit(1)
                 .fixedSize()
             
-            if let pane = tab.activePane ?? tab.panes.first,
-               let lastRecord = pane.ringBuffer.shellIntegration.lastCompletedRecord {
-                Divider().frame(height: 12)
-                Menu {
-                    let records = Array(pane.ringBuffer.shellIntegration.allRecords().suffix(10).reversed())
-                    ForEach(records) { rec in
-                        let titleCmd = rec.commandText ?? "Shell 命令"
-                        let statusBadge = rec.isFailed ? "✗ Exit \(rec.exitCode ?? 1)" : "✓"
-                        Menu("\(statusBadge) \(titleCmd) (\(rec.formattedDuration))") {
-                            if let cmd = rec.commandText, !cmd.isEmpty {
-                                Button("复制命令文本") {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(cmd, forType: .string)
-                                }
-                            }
-                            Button("复制此命令输出") {
-                                if let out = pane.ringBuffer.extractOSC133CommandOutput(for: rec) {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(out, forType: .string)
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: lastRecord.isFailed ? "xmark.circle.fill" : "checkmark.circle.fill")
-                            .font(.system(size: 10))
-                            .foregroundColor(lastRecord.isFailed ? ApexStyle.error : ApexStyle.success)
-                        Text(lastRecord.isFailed ? "Exit \(lastRecord.exitCode ?? 1) · \(lastRecord.formattedDuration)" : lastRecord.formattedDuration)
-                            .font(.caption.monospaced())
-                            .monospacedDigit()
-                            .lineLimit(1)
-                            .foregroundColor(lastRecord.isFailed ? ApexStyle.error : ApexStyle.secondary)
-                    }
-                }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("OSC 133 Shell 集成：最近命令执行状态与耗时记录")
-
-                if lastRecord.isFailed {
-                    Button {
-                        let output = pane.ringBuffer.extractLastOSC133CommandOutput()
-                            ?? CommandBoundaryDetector.extractLastCommandOutput(from: pane.ringBuffer.allLines())
-                            ?? lastRecord.commandText
-                        if let output, !output.isEmpty {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(output, forType: .string)
-                            NotificationCenter.default.post(
-                                name: NSNotification.Name("ShowStatusToast"),
-                                object: "已复制失败命令输出 (\(output.count) 字符)"
-                            )
-                        }
-                    } label: {
-                        Text("复制输出")
-                            .font(.caption)
-                            .lineLimit(1)
-                            .fixedSize()
-                            .foregroundColor(ApexStyle.error)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(ApexStyle.error.opacity(0.14), in: Capsule())
-                            .overlay(Capsule().stroke(ApexStyle.error.opacity(0.35), lineWidth: 0.75))
-                    }
-                    .buttonStyle(.plain)
-                    .help("点击复制失败命令完整输出 (⌘⌥C)")
-                    .accessibilityLabel("复制失败命令输出")
-                }
+            if let pane = tab.activePane ?? tab.panes.first {
+                StatusBarLastCommandView(pane: pane)
             }
             
             if showsDirectoryControls {
@@ -2374,5 +2415,81 @@ private struct WorkspaceBottomStatusBar: View {
         .frame(height: 34)
         .background(ApexStyle.surface)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { barWidth = $0 }
+    }
+}
+
+private struct StatusBarLastCommandView: View {
+    @ObservedObject var pane: TerminalPaneItem
+
+    var body: some View {
+        if let lastRecord = pane.lastCompletedCommand ?? pane.ringBuffer.shellIntegration.lastCompletedRecord {
+            Divider().frame(height: 12)
+            Menu {
+                let records = Array(pane.ringBuffer.shellIntegration.allRecords().suffix(10).reversed())
+                ForEach(records) { rec in
+                    let titleCmd = rec.commandText ?? "Shell 命令"
+                    let statusBadge = rec.isFailed ? "✗ Exit \(rec.exitCode ?? 1)" : "✓"
+                    Menu("\(statusBadge) \(titleCmd) (\(rec.formattedDuration))") {
+                        if let cmd = rec.commandText, !cmd.isEmpty {
+                            Button("复制命令文本") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(cmd, forType: .string)
+                            }
+                        }
+                        Button("复制此命令输出") {
+                            if let out = pane.ringBuffer.extractOSC133CommandOutput(for: rec) {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(out, forType: .string)
+                            }
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: lastRecord.isFailed ? "xmark.circle.fill" : "checkmark.circle.fill")
+                        .font(.system(size: 10))
+                        .foregroundColor(lastRecord.isFailed ? ApexStyle.error : ApexStyle.success)
+                    Text(lastRecord.isFailed ? "Exit \(lastRecord.exitCode ?? 1) · \(lastRecord.formattedDuration)" : lastRecord.formattedDuration)
+                        .font(.caption.monospaced())
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .foregroundColor(lastRecord.isFailed ? ApexStyle.error : ApexStyle.secondary)
+                }
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("OSC 133 Shell 集成：最近命令执行状态与耗时记录")
+
+            if lastRecord.isFailed {
+                Button {
+                    let output = pane.ringBuffer.extractLastOSC133CommandOutput()
+                        ?? CommandBoundaryDetector.extractLastCommandOutput(from: pane.ringBuffer.allLines())
+                        ?? lastRecord.commandText
+                    if let output, !output.isEmpty {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(output, forType: .string)
+                        NotificationCenter.default.post(
+                            name: NSNotification.Name("ShowStatusToast"),
+                            object: "已复制失败命令输出 (\(output.count) 字符)"
+                        )
+                    }
+                } label: {
+                    Text("复制输出")
+                        .font(.caption)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .foregroundColor(ApexStyle.error)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(ApexStyle.error.opacity(0.14), in: Capsule())
+                        .overlay(Capsule().stroke(ApexStyle.error.opacity(0.35), lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+                .help("点击复制失败命令完整输出 (⌘⌥C)")
+                .accessibilityLabel("复制失败命令输出")
+            }
+        }
     }
 }

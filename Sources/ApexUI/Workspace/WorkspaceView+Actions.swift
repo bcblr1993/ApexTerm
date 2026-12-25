@@ -36,11 +36,83 @@ extension WorkspaceView {
             }
         }
         markedConnectedTabIDs = markedConnectedTabIDs.intersection(activeConnectedTabIDs)
+        let merged = WorkspaceConnectedSessionsRegistry.shared.update(
+            windowID: workspaceInstanceID,
+            sessionIDs: connectedIDs
+        )
         NotificationCenter.default.post(
             name: SidebarView.connectedSessionsChangedNotification,
             object: nil,
-            userInfo: ["sessionIDs": connectedIDs]
+            userInfo: ["sessionIDs": merged]
         )
+    }
+
+    @discardableResult
+    public static func moveTab(fromID: UUID, toID: UUID, in tabs: inout [TerminalTabItem]) -> Bool {
+        guard fromID != toID,
+              let fromIdx = tabs.firstIndex(where: { $0.id == fromID }),
+              let toIdx = tabs.firstIndex(where: { $0.id == toID }) else {
+            return false
+        }
+        let moved = tabs.remove(at: fromIdx)
+        tabs.insert(moved, at: toIdx)
+        return true
+    }
+
+    @discardableResult
+    public static func moveTab(id: UUID, by delta: Int, in tabs: inout [TerminalTabItem]) -> Bool {
+        guard delta != 0,
+              tabs.count > 1,
+              let idx = tabs.firstIndex(where: { $0.id == id }) else {
+            return false
+        }
+        let targetIdx = min(max(0, idx + delta), tabs.count - 1)
+        guard targetIdx != idx else { return false }
+        let moved = tabs.remove(at: idx)
+        tabs.insert(moved, at: targetIdx)
+        return true
+    }
+
+    func moveActiveTab(by delta: Int) {
+        guard let current = currentTab else { return }
+        withAnimation(ApexStyle.springSnappy) {
+            _ = Self.moveTab(id: current.id, by: delta, in: &activeTabs)
+        }
+    }
+
+    func handleCommandPaletteHistoryAction(_ action: CommandPaletteHistoryAction) {
+        guard let tab = currentTab, let pane = tab.activePane ?? tab.panes.first else { return }
+        switch action {
+        case .rerun(let record):
+            guard let cmd = record.commandText?.trimmingCharacters(in: .whitespacesAndNewlines), !cmd.isEmpty else {
+                showHUDToast("该记录缺少可重新运行的命令文本", isWarning: true)
+                return
+            }
+            sendRawCommandPayload(cmd + "\n", tab: tab)
+        case .copyOutput(let record):
+            let output = pane.ringBuffer.extractOSC133CommandOutput(for: record)
+                ?? record.commandText
+            if let output, !output.isEmpty {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(output, forType: .string)
+                showHUDToast("已复制命令输出 (\(output.count) 字符)")
+            } else {
+                showHUDToast("未找到该命令的输出内容", isWarning: true)
+            }
+        case .saveAsSnippet(let record):
+            guard let cmd = record.commandText?.trimmingCharacters(in: .whitespacesAndNewlines), !cmd.isEmpty else {
+                showHUDToast("该记录缺少命令文本，无法保存为快捷命令", isWarning: true)
+                return
+            }
+            if store.snippets.contains(where: { $0.command.trimmingCharacters(in: .whitespacesAndNewlines) == cmd }) {
+                showHUDToast("快捷命令库中已存在相同命令")
+                return
+            }
+            let title = cmd.count > 36 ? String(cmd.prefix(36)) + "…" : cmd
+            let snippet = Snippet(title: title, command: cmd, category: "历史收藏")
+            store.addSnippet(snippet)
+            showHUDToast("已保存为快捷命令「\(title)」")
+        }
     }
 
     var broadcastTargetItems: [BroadcastTargetItem] {
@@ -315,7 +387,7 @@ extension WorkspaceView {
         }
         selectedTabId = targetTabID
         NSApp?.activate(ignoringOtherApps: true)
-        if let window = NSApp?.windows.first(where: { $0.isVisible || $0.isMiniaturized }) ?? NSApp?.mainWindow {
+        if let window = windowReference.window ?? NSApp?.windows.first(where: { $0.isVisible || $0.isMiniaturized }) ?? NSApp?.mainWindow {
             if window.isMiniaturized {
                 window.deminiaturize(nil)
             }

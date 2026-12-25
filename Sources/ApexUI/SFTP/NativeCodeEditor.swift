@@ -104,12 +104,16 @@ struct NativeCodeEditor: NSViewRepresentable {
         context.coordinator.parent = self
         guard let editor = scroll.documentView as? NSTextView else { return }
         var textReplaced = false
-        if !editor.hasMarkedText(), editor.string != text {
-            let selection = editor.selectedRange()
-            editor.string = text
-            editor.setSelectedRange(NSRange(location: min(selection.location, (text as NSString).length), length: 0))
-            context.coordinator.ruler?.reindex()
-            textReplaced = true
+        if !editor.hasMarkedText(), context.coordinator.lastSyncedText != text {
+            context.coordinator.lastSyncedText = text
+            context.coordinator.textVersion &+= 1
+            if editor.string != text {
+                let selection = editor.selectedRange()
+                editor.string = text
+                editor.setSelectedRange(NSRange(location: min(selection.location, (text as NSString).length), length: 0))
+                context.coordinator.ruler?.reindex()
+                textReplaced = true
+            }
         }
         editor.isEditable = !isReloading
         let background = palette?.background ?? .textBackgroundColor
@@ -192,19 +196,60 @@ struct NativeCodeEditor: NSViewRepresentable {
         var lastLanguage: SyntaxLanguage = .plain
         var lastPaletteKey: String = ""
         var didJumpToInitialLine = false
+        var lastSyncedText: String? = nil
+        var textVersion: UInt64 = 0
+        private var pendingEditRange: NSRange?
+        private var pendingReplacementText: String?
+        private var pendingRemovedHadNewline: Bool = false
 
         init(_ parent: NativeCodeEditor) { self.parent = parent }
 
+        func textView(_ textView: NSTextView, shouldChangeTextIn affectedCharRange: NSRange, replacementString: String?) -> Bool {
+            pendingEditRange = affectedCharRange
+            pendingReplacementText = replacementString
+            if affectedCharRange.length > 0, let storage = textView.textStorage {
+                let ns = storage.string as NSString
+                let clampedLoc = min(affectedCharRange.location, ns.length)
+                let clampedLen = min(affectedCharRange.length, max(0, ns.length - clampedLoc))
+                if clampedLen > 0 {
+                    let removed = ns.substring(with: NSRange(location: clampedLoc, length: clampedLen))
+                    pendingRemovedHadNewline = removed.utf16.contains(10)
+                } else {
+                    pendingRemovedHadNewline = false
+                }
+            } else {
+                pendingRemovedHadNewline = false
+            }
+            return true
+        }
+
         func textDidChange(_ notification: Notification) {
             guard let editor = notification.object as? NSTextView else { return }
-            parent.text = editor.string
-            ruler?.reindex()
+            let updated = editor.string
+            lastSyncedText = updated
+            textVersion &+= 1
+            parent.text = updated
+            if let editRange = pendingEditRange, let replacement = pendingReplacementText {
+                let replacementHasNewline = replacement.utf16.contains(10)
+                if !pendingRemovedHadNewline && !replacementHasNewline {
+                    let delta = (replacement as NSString).length - editRange.length
+                    ruler?.shiftLineStarts(after: editRange.location, by: delta)
+                } else {
+                    ruler?.reindex()
+                }
+            } else {
+                ruler?.reindex()
+            }
+            pendingEditRange = nil
+            pendingReplacementText = nil
+            pendingRemovedHadNewline = false
             scheduleHighlighting(for: editor)
         }
 
         func scheduleHighlighting(for editor: NSTextView, immediate: Bool = false) {
             highlightTask?.cancel()
-            let textSnapshot = editor.string
+            let textSnapshot = lastSyncedText ?? editor.string
+            let capturedVersion = textVersion
             let lang = parent.language
             let isDark = parent.isDarkTheme
             let activePalette = parent.highlightPalette
@@ -216,13 +261,13 @@ struct NativeCodeEditor: NSViewRepresentable {
                 if !immediate {
                     try? await Task.sleep(for: .milliseconds(90))
                 }
-                guard !Task.isCancelled, self != nil else { return }
+                guard !Task.isCancelled, let self, self.textVersion == capturedVersion else { return }
                 let tokens = await Task.detached(priority: .userInitiated) {
                     SyntaxHighlighter.tokenize(textSnapshot, language: lang)
                 }.value
                 guard !Task.isCancelled,
+                      self.textVersion == capturedVersion,
                       let editor,
-                      editor.string == textSnapshot,
                       let layoutManager = editor.layoutManager,
                       let storage = editor.textStorage else { return }
 
@@ -257,6 +302,25 @@ final class CodeLineRuler: NSRulerView {
         ruleThickness = 48
     }
     required init(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func shiftLineStarts(after editLocation: Int, by delta: Int) {
+        guard delta != 0 else { return }
+        var low = 0
+        var high = lineStarts.count
+        while low < high {
+            let mid = (low + high) / 2
+            if lineStarts[mid] <= editLocation {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        guard low < lineStarts.count else { return }
+        for idx in low..<lineStarts.count {
+            lineStarts[idx] += delta
+        }
+        needsDisplay = true
+    }
 
     func reindex() {
         lineStarts = [0]

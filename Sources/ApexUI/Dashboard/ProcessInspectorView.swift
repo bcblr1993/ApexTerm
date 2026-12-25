@@ -34,6 +34,7 @@ public struct ProcessInspectorView: View {
     @State private var showingAllSystemdServices: Bool = false
     @State private var pendingSystemdTarget: SystemdServiceItem? = nil
     @State private var fetchTask: Task<Void, Never>? = nil
+    @State private var mutationTask: Task<Void, Never>? = nil
 
     public enum InspectorMode: String, CaseIterable, Identifiable {
         case processes = "活跃进程"
@@ -120,6 +121,8 @@ public struct ProcessInspectorView: View {
         .onDisappear {
             fetchTask?.cancel()
             fetchTask = nil
+            mutationTask?.cancel()
+            mutationTask = nil
         }
         .confirmationDialog(
             "终止进程确认",
@@ -938,13 +941,16 @@ public struct ProcessInspectorView: View {
     }
 
     private func sendKillSignal(to proc: ProcessDetailItem, signal: ProcessSignal) {
-        Task {
+        mutationTask?.cancel()
+        mutationTask = Task {
             let feedback = await Self.performKillSignal(to: proc, signal: signal, client: sshClient)
+            guard !Task.isCancelled else { return }
             await MainActor.run {
                 self.statusFeedback = feedback
             }
             if feedback.hasPrefix("已向 PID") {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled else { return }
                 fetchProcessData()
             }
         }
@@ -960,14 +966,17 @@ public struct ProcessInspectorView: View {
             return
         }
         isLoading = true
-        Task {
+        mutationTask?.cancel()
+        mutationTask = Task {
             do {
                 let result = try await client.executeCommandWithResult(cmd)
+                guard !Task.isCancelled else { return }
                 let combined = [result.stdout, result.stderr]
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }
                     .joined(separator: "\n")
                 await MainActor.run {
+                    guard !Task.isCancelled else { return }
                     self.isLoading = false
                     if result.exitCode == 0 {
                         self.statusFeedback = combined.isEmpty
@@ -978,11 +987,14 @@ public struct ProcessInspectorView: View {
                         self.statusFeedback = "容器操作失败: \(reason)"
                     }
                 }
-                if result.exitCode == 0 {
+                if result.exitCode == 0, !Task.isCancelled {
                     fetchProcessData()
                 }
+            } catch is CancellationError {
+                await MainActor.run { self.isLoading = false }
             } catch {
                 await MainActor.run {
+                    guard !Task.isCancelled else { return }
                     self.isLoading = false
                     self.statusFeedback = "容器操作失败: \(error.localizedDescription)"
                 }

@@ -9,12 +9,8 @@ struct TransferActivitySymbol: View {
 
     var body: some View {
         if isActive && !reduceMotion {
-            ProgressView()
-                .controlSize(.mini)
-                .fixedSize()
-                .scaleEffect(0.75)
+            ApexMiniSpinner(size: 11, lineWidth: 1.5, tint: ApexStyle.accent)
                 .frame(width: 12, height: 12)
-                .tint(ApexStyle.accent)
         } else {
             Image(systemName: isActive ? "arrow.triangle.2.circlepath" : inactiveSystemName)
                 .font(.system(size: 11, weight: .medium))

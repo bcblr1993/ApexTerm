@@ -110,8 +110,7 @@ public struct UpdateSheetView: View {
     // MARK: - Checking View
     private var checkingView: some View {
         VStack(spacing: 16) {
-            ProgressView()
-                .scaleEffect(1.2)
+            ApexMiniSpinner(size: 28, lineWidth: 2.5, tint: ApexStyle.accent)
             Text(L10n.checkingForUpdates)
                 .font(.system(size: 14, weight: .medium))
                 .foregroundColor(ApexStyle.secondary)
@@ -279,8 +278,7 @@ public struct UpdateSheetView: View {
     // MARK: - Preparing View
     private func preparingView(message: String) -> some View {
         VStack(spacing: 16) {
-            ProgressView()
-                .scaleEffect(1.2)
+            ApexMiniSpinner(size: 28, lineWidth: 2.5, tint: ApexStyle.accent)
             Text(L10n.preparingUpdate)
                 .font(.headline)
             Text(message)

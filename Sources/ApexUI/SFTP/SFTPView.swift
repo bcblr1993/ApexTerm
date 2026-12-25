@@ -286,10 +286,7 @@ public struct SFTPView: View {
             }
 
             if isLoading {
-                ProgressView()
-                    .controlSize(.mini)
-                    .fixedSize()
-                    .scaleEffect(0.75)
+                ApexMiniSpinner(size: 12, lineWidth: 1.6, tint: ApexStyle.accent)
                     .frame(width: 24, height: 24)
             } else {
                 ApexIconButton(
@@ -964,6 +961,7 @@ public struct SFTPView: View {
             }
         }
         .onChange(of: paneID) { _, _ in
+            symlinkTargetKinds.removeAll()
             loadDirectory(path: currentPath)
         }
         .onChange(of: isTabActive) { _, active in
@@ -989,6 +987,7 @@ public struct SFTPView: View {
         .onChange(of: currentPath) { oldPath, newPath in
             // Focus alone is not an edit: follow directory changes until a draft differs.
             if !isPathFocused || pathInput == oldPath { pathInput = newPath }
+            symlinkTargetKinds.removeAll()
             loadDirectory(path: newPath)
         }
         .onChange(of: connectionState == .connected) { wasConnected, isNowConnected in
@@ -1007,6 +1006,7 @@ public struct SFTPView: View {
                 if !items.isEmpty { items = [] }
                 if !displayItems.isEmpty { displayItems = [] }
                 if !selectedPaths.isEmpty { selectedPaths = [] }
+                if !symlinkTargetKinds.isEmpty { symlinkTargetKinds.removeAll() }
                 isDropTargeted = false
             }
         }

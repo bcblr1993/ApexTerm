@@ -92,6 +92,7 @@ public final class TerminalPaneItem: Identifiable, ObservableObject {
     @Published public var dropTransferIsError: Bool = false
     @Published public var isConnectionBannerDismissed: Bool = false
     @Published public var zmodemProgress: ZmodemTransferProgress? = nil
+    @Published public var lastCompletedCommand: CommandExecutionRecord? = nil
     public var onZmodemToast: ((String, Bool) -> Void)?
     public var onZmodemSendFilePicker: ((@escaping ([URL]?) -> Void) -> Void)?
     public static let zmodemToastNotification = Notification.Name("ApexTermZmodemToast")
@@ -581,9 +582,10 @@ public final class TerminalTabItem: Identifiable, ObservableObject {
                 pane.sshClient.sendInputSync(data)
             }
         }
-        pane.ringBuffer.shellIntegration.onCommandCompleted = { [weak self] record in
-            Task { @MainActor [weak self] in
+        pane.ringBuffer.shellIntegration.onCommandCompleted = { [weak self, weak pane] record in
+            Task { @MainActor [weak self, weak pane] in
                 guard let self, !self.isTornDown else { return }
+                pane?.lastCompletedCommand = record
                 DesktopNotificationManager.shared.handleCommandCompleted(
                     record: record,
                     tabID: tabID,
@@ -842,6 +844,11 @@ public final class TerminalTabItem: Identifiable, ObservableObject {
     public func closePane(id: UUID) {
         guard let idx = panes.firstIndex(where: { $0.id == id }) else { return }
         let wasPrimary = idx == 0
+        if wasPrimary {
+            terminfoProbeTask?.cancel()
+            terminfoProbeTask = nil
+            terminfoWarning = nil
+        }
         let pane = panes[idx]
         pane.tearDown()
         panes.remove(at: idx)

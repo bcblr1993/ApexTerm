@@ -28,6 +28,10 @@ public struct AuditLogViewerSheet: View {
     @State private var fileFilter: String = ""
     @State private var contentSearch: String = ""
     @State private var tailPreviewText: String = ""
+    @State private var isLoadingFiles = false
+    @State private var isLoadingTail = false
+    @State private var listTask: Task<Void, Never>?
+    @State private var tailTask: Task<Void, Never>?
     @State private var toastMessage: String?
     @State private var toastToken = UUID()
     @State private var confirmingClearAll = false
@@ -212,6 +216,17 @@ public struct AuditLogViewerSheet: View {
                             systemImage: "doc.plaintext",
                             description: Text("支持尾部预览最近 500 行内容，敏感密钥与凭据在写入时已自动脱敏。")
                         )
+                    } else if isLoadingTail {
+                        VStack(spacing: 10) {
+                            Spacer()
+                            ApexMiniSpinner(size: 20, lineWidth: 2, tint: ApexStyle.accent)
+                            Text("正在读取日志尾部内容…")
+                                .font(.caption)
+                                .foregroundStyle(ApexStyle.secondary)
+                            Spacer()
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(ApexStyle.surface)
                     } else {
                         ScrollView([.vertical, .horizontal]) {
                             Text(displayedPreview.isEmpty ? "（无匹配日志行）" : displayedPreview)
@@ -246,6 +261,12 @@ public struct AuditLogViewerSheet: View {
         .onAppear {
             reloadFiles()
         }
+        .onDisappear {
+            listTask?.cancel()
+            listTask = nil
+            tailTask?.cancel()
+            tailTask = nil
+        }
         .onChange(of: selectedFile?.id) { _, _ in
             loadSelectedTail()
         }
@@ -274,10 +295,16 @@ public struct AuditLogViewerSheet: View {
             presenting: fileToDelete
         ) { item in
             Button("永久删除", role: .destructive) {
-                try? FileManager.default.removeItem(at: item.url)
+                let targetURL = item.url
+                let targetName = item.fileName
                 fileToDelete = nil
-                reloadFiles()
-                showToast("已删除日志：\(item.fileName)")
+                Task { @MainActor in
+                    await Task.detached(priority: .userInitiated) {
+                        try? FileManager.default.removeItem(at: targetURL)
+                    }.value
+                    reloadFiles()
+                    showToast("已删除日志：\(targetName)")
+                }
             }
             Button("取消", role: .cancel) {
                 fileToDelete = nil
@@ -288,27 +315,54 @@ public struct AuditLogViewerSheet: View {
     // MARK: - Helpers
 
     private func reloadFiles() {
-        files = Self.listLogFiles(in: expandedDirectoryURL)
-        if selectedFileID == nil || !files.contains(where: { $0.id == selectedFileID }) {
-            selectedFileID = files.first?.id
+        listTask?.cancel()
+        let dir = expandedDirectoryURL
+        isLoadingFiles = true
+        listTask = Task { @MainActor in
+            let loaded = await Task.detached(priority: .userInitiated) {
+                Self.listLogFiles(in: dir)
+            }.value
+            guard !Task.isCancelled else { return }
+            isLoadingFiles = false
+            files = loaded
+            if selectedFileID == nil || !loaded.contains(where: { $0.id == selectedFileID }) {
+                selectedFileID = loaded.first?.id
+            }
+            loadSelectedTail()
         }
-        loadSelectedTail()
     }
 
     private func loadSelectedTail() {
+        tailTask?.cancel()
         guard let file = selectedFile else {
+            isLoadingTail = false
             tailPreviewText = ""
             return
         }
-        tailPreviewText = Self.readTail(of: file.url)
+        let targetURL = file.url
+        let targetID = file.id
+        isLoadingTail = true
+        tailTask = Task { @MainActor in
+            let text = await Task.detached(priority: .userInitiated) {
+                Self.readTail(of: targetURL)
+            }.value
+            guard !Task.isCancelled, selectedFile?.id == targetID else { return }
+            isLoadingTail = false
+            tailPreviewText = text
+        }
     }
 
     private func clearAllLogs() {
-        for item in files {
-            try? FileManager.default.removeItem(at: item.url)
+        let urls = files.map(\.url)
+        Task { @MainActor in
+            await Task.detached(priority: .userInitiated) {
+                for url in urls {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }.value
+            reloadFiles()
+            showToast("已清空全部审计日志")
         }
-        reloadFiles()
-        showToast("已清空全部审计日志")
     }
 
     private func showToast(_ msg: String) {
@@ -322,7 +376,7 @@ public struct AuditLogViewerSheet: View {
         }
     }
 
-    public static func listLogFiles(in directory: URL) -> [AuditLogFileItem] {
+    nonisolated public static func listLogFiles(in directory: URL) -> [AuditLogFileItem] {
         guard let urls = try? FileManager.default.contentsOfDirectory(
             at: directory,
             includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey],
@@ -347,7 +401,7 @@ public struct AuditLogViewerSheet: View {
         return items.sorted { $0.modifiedAt > $1.modifiedAt }
     }
 
-    public static func readTail(of fileURL: URL, maxLines: Int = 500, maxBytes: UInt64 = 256 * 1024) -> String {
+    nonisolated public static func readTail(of fileURL: URL, maxLines: Int = 500, maxBytes: UInt64 = 256 * 1024) -> String {
         guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
             return ""
         }
@@ -369,7 +423,7 @@ public struct AuditLogViewerSheet: View {
         return text
     }
 
-    public static func filterLines(in text: String, query: String) -> String {
+    nonisolated public static func filterLines(in text: String, query: String) -> String {
         let clean = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return text }
         return text

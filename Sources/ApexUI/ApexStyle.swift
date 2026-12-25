@@ -350,9 +350,11 @@ public struct ApexActionButton: View {
         }) {
             HStack(spacing: size == .small ? 4 : 6) {
                 if isLoading {
-                    ProgressView()
-                        .controlSize(size == .small ? .mini : .small)
-                        .scaleEffect(size == .small ? 0.7 : 0.85)
+                    ApexMiniSpinner(
+                        size: size == .small ? 10 : 12,
+                        lineWidth: size == .small ? 1.5 : 1.75,
+                        tint: isProminent ? prominentForeground : tint
+                    )
                 } else if let icon = icon {
                     Image(systemName: icon)
                         .font(.system(size: size == .small ? 9.5 : 12, weight: .semibold))
@@ -385,6 +387,49 @@ public struct ApexActionButton: View {
                 }
             }
         }
+    }
+}
+
+/// Pure-SwiftUI mini activity spinner avoiding `AppKitPlatformViewHost<AppKitProgressView>`
+/// constraint inversions caused by fractional `.scaleEffect` + `.fixedSize()` on macOS 27+.
+public struct ApexMiniSpinner: View {
+    public let size: CGFloat
+    public let lineWidth: CGFloat
+    public let tint: Color
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isSpinning = false
+
+    public init(
+        size: CGFloat = 10,
+        lineWidth: CGFloat = 1.5,
+        tint: Color = ApexStyle.accent
+    ) {
+        self.size = size
+        self.lineWidth = lineWidth
+        self.tint = tint
+    }
+
+    public var body: some View {
+        ZStack {
+            Circle()
+                .stroke(tint.opacity(0.22), lineWidth: lineWidth)
+            Circle()
+                .trim(from: 0.08, to: 0.78)
+                .stroke(tint, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+                .rotationEffect(.degrees(isSpinning ? 360 : 0))
+        }
+        .frame(width: size, height: size)
+        .onAppear {
+            guard !reduceMotion else { return }
+            withAnimation(.linear(duration: 0.85).repeatForever(autoreverses: false)) {
+                isSpinning = true
+            }
+        }
+        .onDisappear {
+            isSpinning = false
+        }
+        .accessibilityHidden(true)
     }
 }
 

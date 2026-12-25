@@ -224,6 +224,7 @@ struct RemoteLogViewerSheet: View {
     @State private var pendingSystemdAction: SystemdServiceAction? = nil
     @State private var showSystemdActionConfirm: Bool = false
     @State private var logTask: Task<Void, Never>? = nil
+    @State private var mutationTask: Task<Void, Never>? = nil
 
     private var filteredLogLines: String {
         let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -423,6 +424,8 @@ struct RemoteLogViewerSheet: View {
         .onDisappear {
             logTask?.cancel()
             logTask = nil
+            mutationTask?.cancel()
+            mutationTask = nil
         }
         .confirmationDialog(
             "Systemd 服务操作确认",
@@ -517,14 +520,17 @@ struct RemoteLogViewerSheet: View {
             return
         }
         isLoading = true
-        Task {
+        mutationTask?.cancel()
+        mutationTask = Task {
             do {
                 let result = try await client.executeCommandWithResult(cmd)
+                guard !Task.isCancelled else { return }
                 let combined = [result.stdout, result.stderr]
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }
                     .joined(separator: "\n")
                 await MainActor.run {
+                    guard !Task.isCancelled else { return }
                     self.isLoading = false
                     if result.exitCode == 0 {
                         self.actionFeedback = combined.isEmpty ? "已执行 systemctl \(action.rawValue) \(svc.name)" : combined
@@ -535,8 +541,11 @@ struct RemoteLogViewerSheet: View {
                         self.actionFeedback = "执行失败: \(reason)"
                     }
                 }
+            } catch is CancellationError {
+                await MainActor.run { self.isLoading = false }
             } catch {
                 await MainActor.run {
+                    guard !Task.isCancelled else { return }
                     self.isLoading = false
                     self.actionFeedback = "执行失败: \(error.localizedDescription)"
                 }

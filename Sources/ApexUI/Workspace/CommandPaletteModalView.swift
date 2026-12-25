@@ -1,5 +1,12 @@
 import SwiftUI
 import ApexCore
+import ApexTerminal
+
+public enum CommandPaletteHistoryAction: Sendable {
+    case rerun(CommandExecutionRecord)
+    case copyOutput(CommandExecutionRecord)
+    case saveAsSnippet(CommandExecutionRecord)
+}
 
 /// Spotlight-style Command Palette modal overlay for quick fuzzy navigation and action triggering
 public struct CommandPaletteModalView: View {
@@ -8,6 +15,8 @@ public struct CommandPaletteModalView: View {
     @ObservedObject public var store: SessionStore
     @Binding public var isPresented: Bool
     public let onSelectAction: (CommandPaletteAction) -> Void
+    public let commandHistory: [CommandExecutionRecord]
+    public let onCommandHistoryAction: ((CommandPaletteHistoryAction) -> Void)?
     
     @State private var searchQuery: String = ""
     @State private var selectedIndex: Int = 0
@@ -16,11 +25,15 @@ public struct CommandPaletteModalView: View {
     public init(
         store: SessionStore,
         isPresented: Binding<Bool>,
-        onSelectAction: @escaping (CommandPaletteAction) -> Void
+        commandHistory: [CommandExecutionRecord] = [],
+        onSelectAction: @escaping (CommandPaletteAction) -> Void,
+        onCommandHistoryAction: ((CommandPaletteHistoryAction) -> Void)? = nil
     ) {
         self.store = store
         self._isPresented = isPresented
+        self.commandHistory = commandHistory
         self.onSelectAction = onSelectAction
+        self.onCommandHistoryAction = onCommandHistoryAction
     }
     
     private var allItems: [CommandPaletteItem] {
@@ -128,8 +141,60 @@ public struct CommandPaletteModalView: View {
         return items
     }
     
+    private var isHistoryMode: Bool {
+        searchQuery.trimmingCharacters(in: .whitespaces).hasPrefix("!")
+    }
+
     private var filteredItems: [CommandPaletteItem] {
-        CommandPaletteSearchEngine.search(items: allItems, query: searchQuery, maxResults: 40)
+        guard !isHistoryMode else { return [] }
+        return CommandPaletteSearchEngine.search(items: allItems, query: searchQuery, maxResults: 40)
+    }
+
+    private var filteredHistoryRecords: [CommandExecutionRecord] {
+        guard isHistoryMode else { return [] }
+        return Self.filterCommandHistory(commandHistory, query: searchQuery, maxResults: 50)
+    }
+
+    private var currentResultCount: Int {
+        isHistoryMode ? filteredHistoryRecords.count : filteredItems.count
+    }
+
+    /// Filters OSC 133 command execution records when the Command Palette query starts with `!`.
+    public static func filterCommandHistory(
+        _ records: [CommandExecutionRecord],
+        query: String,
+        maxResults: Int = 50
+    ) -> [CommandExecutionRecord] {
+        guard maxResults > 0 else { return [] }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = trimmed.hasPrefix("!") ? String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
+        let tokens = stripped
+            .split(whereSeparator: \.isWhitespace)
+            .map { String($0).lowercased() }
+            .filter { !$0.isEmpty }
+
+        if tokens.isEmpty {
+            return Array(records.prefix(maxResults))
+        }
+
+        var matched: [CommandExecutionRecord] = []
+        matched.reserveCapacity(min(records.count, maxResults))
+        for rec in records {
+            let cmd = (rec.commandText ?? "").lowercased()
+            let dir = (rec.workingDirectory ?? "").lowercased()
+            let statusStr: String
+            if let code = rec.exitCode {
+                statusStr = code == 0 ? "ok success 0" : "exit \(code) fail failed error 失败"
+            } else {
+                statusStr = ""
+            }
+            let haystack = "\(cmd) \(dir) \(statusStr)"
+            if tokens.allSatisfy({ haystack.contains($0) }) {
+                matched.append(rec)
+                if matched.count >= maxResults { break }
+            }
+        }
+        return matched
     }
     
     public var body: some View {
@@ -151,7 +216,7 @@ public struct CommandPaletteModalView: View {
                         .foregroundColor(ApexStyle.accent)
                         .accessibilityHidden(true)
                     
-                    TextField("搜索会话、SFTP路径、快捷命令或功能... (可输入 > @ / # 快速过滤)", text: $searchQuery)
+                    TextField("搜索会话、SFTP路径、快捷命令或功能... (输入 > @ / # ! 快速过滤)", text: $searchQuery)
                         .font(.system(size: 14))
                         .textFieldStyle(.plain)
                         .focused($isInputFocused)
@@ -184,7 +249,60 @@ public struct CommandPaletteModalView: View {
                 Divider()
                 
                 // Search Results List
-                if filteredItems.isEmpty {
+                if isHistoryMode {
+                    if filteredHistoryRecords.isEmpty {
+                        VStack(spacing: ApexStyle.s2) {
+                            Spacer()
+                            Image(systemName: "clock.arrow.circlepath")
+                                .font(.system(size: 30))
+                                .foregroundColor(ApexStyle.secondary.opacity(0.6))
+                            Text(commandHistory.isEmpty ? "当前窗格暂无 OSC 133 命令执行记录" : "未找到匹配的命令历史")
+                                .font(.subheadline)
+                                .foregroundColor(ApexStyle.secondary)
+                            if commandHistory.isEmpty {
+                                Text("在支持 OSC 133 Shell 集成的终端执行命令后，将自动记录于此")
+                                    .font(.caption)
+                                    .foregroundColor(ApexStyle.secondary.opacity(0.8))
+                            }
+                            Spacer()
+                        }
+                        .frame(height: min(220, maxListHeight))
+                    } else {
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                LazyVStack(spacing: 2) {
+                                    ForEach(Array(filteredHistoryRecords.enumerated()), id: \.element.id) { index, record in
+                                        HistoryRecordRowView(
+                                            record: record,
+                                            isSelected: index == selectedIndex,
+                                            onRerun: {
+                                                selectedIndex = index
+                                                triggerHistoryAction(.rerun(record), dismissAfter: true)
+                                            },
+                                            onCopyOutput: {
+                                                triggerHistoryAction(.copyOutput(record), dismissAfter: true)
+                                            },
+                                            onSaveSnippet: {
+                                                triggerHistoryAction(.saveAsSnippet(record), dismissAfter: true)
+                                            }
+                                        )
+                                        .id(record.id)
+                                    }
+                                }
+                                .padding(.vertical, 6)
+                                .padding(.horizontal, 6)
+                            }
+                            .frame(maxHeight: maxListHeight)
+                            .onChange(of: selectedIndex) { _, newIndex in
+                                if filteredHistoryRecords.indices.contains(newIndex) {
+                                    withAnimation(.easeInOut(duration: 0.1)) {
+                                        proxy.scrollTo(filteredHistoryRecords[newIndex].id, anchor: .center)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if filteredItems.isEmpty {
                     VStack(spacing: ApexStyle.s2) {
                         Spacer()
                         Image(systemName: "text.magnifyingglass")
@@ -247,7 +365,7 @@ public struct CommandPaletteModalView: View {
                 isInputFocused = true
             }
         }
-        .onChange(of: filteredItems.count) { _, newCount in
+        .onChange(of: currentResultCount) { _, newCount in
             if newCount == 0 {
                 selectedIndex = 0
             } else if selectedIndex >= newCount {
@@ -279,7 +397,7 @@ public struct CommandPaletteModalView: View {
             }
             HStack(spacing: 4) {
                 Text("↵").apexKeycap()
-                Text("确认执行").font(.caption2).foregroundColor(ApexStyle.secondary).lineLimit(1)
+                Text(isHistoryMode ? "重新运行" : "确认执行").font(.caption2).foregroundColor(ApexStyle.secondary).lineLimit(1)
             }
         }
         let prefixHints = HStack(spacing: 6) {
@@ -287,8 +405,9 @@ public struct CommandPaletteModalView: View {
             Text("@ 主机").apexKeycap()
             Text("/ 目录").apexKeycap()
             Text("# 命令").apexKeycap()
+            Text("! 历史").apexKeycap()
         }
-        let countText = Text("共 \(filteredItems.count) 条结果")
+        let countText = Text("共 \(currentResultCount) 条结果")
             .font(.caption2)
             .monospacedDigit()
             .foregroundColor(ApexStyle.secondary)
@@ -319,11 +438,12 @@ public struct CommandPaletteModalView: View {
     }
     
     private func moveSelection(by delta: Int) {
-        guard !filteredItems.isEmpty else { return }
+        let count = currentResultCount
+        guard count > 0 else { return }
         let next = selectedIndex + delta
         if next < 0 {
-            selectedIndex = filteredItems.count - 1
-        } else if next >= filteredItems.count {
+            selectedIndex = count - 1
+        } else if next >= count {
             selectedIndex = 0
         } else {
             selectedIndex = next
@@ -331,10 +451,160 @@ public struct CommandPaletteModalView: View {
     }
     
     private func executeCurrentSelection() {
+        if isHistoryMode {
+            guard filteredHistoryRecords.indices.contains(selectedIndex) else { return }
+            let record = filteredHistoryRecords[selectedIndex]
+            triggerHistoryAction(.rerun(record), dismissAfter: true)
+            return
+        }
         guard filteredItems.indices.contains(selectedIndex) else { return }
         let item = filteredItems[selectedIndex]
         isPresented = false
         onSelectAction(item.action)
+    }
+
+    private func triggerHistoryAction(_ action: CommandPaletteHistoryAction, dismissAfter: Bool) {
+        if dismissAfter {
+            isPresented = false
+        }
+        onCommandHistoryAction?(action)
+    }
+}
+
+private struct HistoryRecordRowView: View {
+    let record: CommandExecutionRecord
+    let isSelected: Bool
+    let onRerun: () -> Void
+    let onCopyOutput: () -> Void
+    let onSaveSnippet: () -> Void
+    @State private var isHovered: Bool = false
+
+    private var statusColor: Color {
+        if record.isFailed { return ApexStyle.error }
+        if record.exitCode == 0 { return ApexStyle.success }
+        return ApexStyle.accent
+    }
+
+    private var statusIcon: String {
+        if record.isFailed { return "xmark.circle.fill" }
+        if record.exitCode == 0 { return "checkmark.circle.fill" }
+        return "clock.arrow.circlepath"
+    }
+
+    private var statusBadgeText: String {
+        if record.isFailed { return "Exit \(record.exitCode ?? 1)" }
+        if record.exitCode == 0 { return "Exit 0" }
+        return "历史"
+    }
+
+    private var commandDisplay: String {
+        let trimmed = (record.commandText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Shell 命令" : trimmed
+    }
+
+    private var hasCommandText: Bool {
+        !(record.commandText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    var body: some View {
+        HStack(spacing: ApexStyle.s2) {
+            Button(action: onRerun) {
+                HStack(spacing: ApexStyle.s3) {
+                    Image(systemName: statusIcon)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(statusColor)
+                        .frame(width: 26, height: 26)
+                        .background(statusColor.opacity(0.12), in: RoundedRectangle(cornerRadius: ApexStyle.badgeRadius))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(commandDisplay)
+                                .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular, design: .monospaced))
+                                .foregroundColor(ApexStyle.primary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+
+                            Text(statusBadgeText)
+                                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(statusColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 3))
+                                .foregroundColor(statusColor)
+                        }
+
+                        HStack(spacing: 8) {
+                            Text(record.formattedDuration)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundColor(ApexStyle.secondary)
+
+                            if let cwd = record.workingDirectory, !cwd.isEmpty {
+                                Text(cwd)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundColor(ApexStyle.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!hasCommandText)
+
+            HStack(spacing: 4) {
+                if hasCommandText {
+                    ApexIconButton(
+                        icon: "play.fill",
+                        label: "重新运行此命令",
+                        size: 22,
+                        iconSize: 9.5,
+                        tint: ApexStyle.accent,
+                        action: onRerun
+                    )
+                }
+
+                ApexIconButton(
+                    icon: "doc.on.doc",
+                    label: "复制此命令输出",
+                    size: 22,
+                    iconSize: 10,
+                    action: onCopyOutput
+                )
+
+                if hasCommandText {
+                    ApexIconButton(
+                        icon: "bookmark.fill",
+                        label: "保存为快捷命令",
+                        size: 22,
+                        iconSize: 9.5,
+                        tint: ApexStyle.success,
+                        action: onSaveSnippet
+                    )
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            isSelected ? ApexStyle.accent.opacity(0.15) : (isHovered ? ApexStyle.subtleSurface : Color.clear),
+            in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
+                .stroke(isSelected ? ApexStyle.accent.opacity(0.4) : Color.clear, lineWidth: 0.75)
+        )
+        .offset(x: isSelected ? 2 : 0)
+        .animation(ApexStyle.springSnappy, value: isSelected)
+        .animation(ApexStyle.hoverTransition, value: isHovered)
+        .onHover { isHovered = $0 }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("命令历史：\(commandDisplay)，\(statusBadgeText)，耗时 \(record.formattedDuration)")
     }
 }
 

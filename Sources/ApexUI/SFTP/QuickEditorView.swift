@@ -390,10 +390,7 @@ public struct QuickEditorView: View {
                 
                 // Reload button
                 if isReloading {
-                    ProgressView()
-                        .controlSize(.small)
-                        .fixedSize()
-                        .scaleEffect(0.65)
+                    ApexMiniSpinner(size: 12, lineWidth: 1.6, tint: ApexStyle.accent)
                         .frame(width: 24, height: 24)
                 } else {
                     ApexIconButton(

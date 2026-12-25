@@ -90,6 +90,16 @@ private final class ApexTermAppDelegate: NSObject, NSApplicationDelegate, UNUser
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         SSHKeyVaultManager.cleanupStaleMaterializedKeys()
+        if UserDefaults.standard.bool(forKey: "icloud.sync.autoEnabled") {
+            let syncManager = iCloudSyncManager.shared
+            if syncManager.isAutoSyncEnabled && ProcessInfo.processInfo.environment["APEX_UI_TEST_REOPEN"] != "1" {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    guard !AppLockManager.shared.isLocked, syncManager.isAutoSyncEnabled else { return }
+                    _ = try? await syncManager.syncNow()
+                }
+            }
+        }
         UpdateManager.shared.onBeforeTerminateForUpdate = { [weak self] in
             self?.performTerminationCleanup()
         }
@@ -692,6 +702,20 @@ struct ApexTermApp: App {
                     selectPreviousTab()
                 }
                 .keyboardShortcut("[", modifiers: [.command, .shift])
+                .disabled(lockManager.isLocked || activeTabs.count < 2)
+
+                Button("向左移动标签页") {
+                    guard !lockManager.isLocked else { return }
+                    NotificationCenter.default.post(name: WorkspaceView.moveActiveTabLeftNotification, object: nil)
+                }
+                .keyboardShortcut(.leftArrow, modifiers: [.command, .control])
+                .disabled(lockManager.isLocked || activeTabs.count < 2)
+
+                Button("向右移动标签页") {
+                    guard !lockManager.isLocked else { return }
+                    NotificationCenter.default.post(name: WorkspaceView.moveActiveTabRightNotification, object: nil)
+                }
+                .keyboardShortcut(.rightArrow, modifiers: [.command, .control])
                 .disabled(lockManager.isLocked || activeTabs.count < 2)
 
                 Menu(L10n.menuSwitchTabSubmenu) {

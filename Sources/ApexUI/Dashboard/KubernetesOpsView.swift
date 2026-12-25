@@ -25,6 +25,7 @@ public struct KubernetesOpsView: View {
     @State private var pendingPodAction: (pod: KubernetesPodItem, kind: PodMutationKind)? = nil
     @State private var showPodActionConfirm: Bool = false
     @State private var loadTask: Task<Void, Never>? = nil
+    @State private var mutationTask: Task<Void, Never>? = nil
     @State private var isSyncingSelection: Bool = false
 
     private enum PodMutationKind: String {
@@ -83,6 +84,8 @@ public struct KubernetesOpsView: View {
         .onDisappear {
             loadTask?.cancel()
             loadTask = nil
+            mutationTask?.cancel()
+            mutationTask = nil
         }
         .confirmationDialog(
             pendingPodAction?.kind.title ?? "Pod 操作确认",
@@ -496,7 +499,8 @@ public struct KubernetesOpsView: View {
         let ctx = activeContextArgument
         isLoading = true
 
-        Task {
+        mutationTask?.cancel()
+        mutationTask = Task {
             let result: KubernetesOperationResult
             switch kind {
             case .restart:
@@ -514,8 +518,10 @@ public struct KubernetesOpsView: View {
                     context: ctx
                 )
             }
+            guard !Task.isCancelled else { return }
 
             await MainActor.run {
+                guard !Task.isCancelled else { return }
                 self.isLoading = false
                 self.onStatusFeedback?(result.output)
                 if result.succeeded {

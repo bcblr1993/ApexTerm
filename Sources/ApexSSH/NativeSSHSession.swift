@@ -1199,7 +1199,7 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
             directoryStream = DirectoryChangeStreamParser()
             alternateScreenTracker.reset()
             recentPromptBuffer = ""
-            lastReportedDirectory = ""
+            lastReportedDirectory = nil
             hasPendingCommandExecution = false
             didInjectShellIntegrationForAttempt = false
             guard storedConnectionState != initialStep else { return nil }
@@ -1789,7 +1789,7 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
                     return nil
                 }
                 self.remoteHomeDirectory = home
-                guard self.lastReportedDirectory == nil else {
+                guard self.lastReportedDirectory?.isEmpty != false else {
                     return nil
                 }
                 self.lastReportedDirectory = home
@@ -2629,6 +2629,7 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
             hasUserSentInputSinceConnect = false
             didInjectShellIntegrationForAttempt = false
             recentInputLineBuffer = ""
+            lastReportedDirectory = nil
             alternateScreenTracker.reset()
             return previous
         }

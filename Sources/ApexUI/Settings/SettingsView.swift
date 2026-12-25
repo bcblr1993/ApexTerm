@@ -650,7 +650,7 @@ private struct AppearanceSettingsTab: View {
                                     )
                             }
 
-                            Text("ops@10.0.1.42:22")
+                            Text("ops@198.51.100.42:22")
                                 .font(ApexStyle.scaledFont(size: 10.5, weight: .regular, design: .monospaced, scale: settings.uiFontScale))
                                 .foregroundColor(Color(hex: palette.secondary) ?? ApexStyle.secondary)
                                 .lineLimit(1)

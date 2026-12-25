@@ -16,14 +16,14 @@ final class TerminalFontShortcutTests: XCTestCase {
             let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0, windowNumber: 0, context: nil, characters: character, charactersIgnoringModifiers: character, isARepeat: false, keyCode: 0))
             terminal.keyDown(with: event)
         }
-        settings.fontSize = 22
+        settings.fontSize = 32
         try press("=")
-        XCTAssertEqual(settings.fontSize, 22)
+        XCTAssertEqual(settings.fontSize, 32)
         try press("-")
-        XCTAssertEqual(settings.fontSize, 21)
-        settings.fontSize = 10
+        XCTAssertEqual(settings.fontSize, 31)
+        settings.fontSize = 9
         try press("-")
-        XCTAssertEqual(settings.fontSize, 10)
+        XCTAssertEqual(settings.fontSize, 9)
         try press("0")
         XCTAssertEqual(settings.fontSize, 13)
         XCTAssertTrue(sent.isEmpty)

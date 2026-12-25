@@ -131,6 +131,12 @@ struct WorkspaceMetricsToolbarHost: View {
     }
 }
 
+struct WorkspaceSyncStatusToolbarHost: View {
+    var body: some View {
+        SyncStatusTitlebarPill()
+    }
+}
+
 struct WorkspaceMetricsDetailHost: View {
     let presentation: MetricsDetailPresentation
     @ObservedObject var tab: TerminalTabItem

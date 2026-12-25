@@ -30,6 +30,11 @@ private struct SettingsOpenerBridge: View {
                 guard !AppLockManager.shared.isLocked else { return }
                 openSettings()
             }
+            .onReceive(NotificationCenter.default.publisher(for: .aetherTermOpenCloudSyncSettings)) { _ in
+                guard !AppLockManager.shared.isLocked else { return }
+                SettingsView.requestTabSelection(SettingsView.backupTabIndex)
+                openSettings()
+            }
     }
 }
 
@@ -91,7 +96,9 @@ private final class ApexTermAppDelegate: NSObject, NSApplicationDelegate, UNUser
     func applicationDidFinishLaunching(_ notification: Notification) {
         SSHKeyVaultManager.cleanupStaleMaterializedKeys()
         SessionStore.shared.pruneStaleRemotePathDefaults()
-        if UserDefaults.standard.bool(forKey: "icloud.sync.autoEnabled") {
+        let syncConfig = SyncSourceConfiguration.load(from: .standard)
+        let autoSyncEnabled = UserDefaults.standard.bool(forKey: "icloud.sync.autoEnabled")
+        if autoSyncEnabled || syncConfig.pushOnChangeEnabled {
             let syncManager = iCloudSyncManager.shared
             if syncManager.isAutoSyncEnabled && ProcessInfo.processInfo.environment["APEX_UI_TEST_REOPEN"] != "1" {
                 Task { @MainActor in

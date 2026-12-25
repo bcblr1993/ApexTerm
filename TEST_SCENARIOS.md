@@ -406,6 +406,23 @@
 | **TC-LIVE-10** | `RemoteLogTailStreamer` 实机 `tail -F` 实时追加、过滤与清理 | P0 | 启动远端日志实时流，通过 `executeCommand` 追加新行，校验实时到达与关键词过滤，停止流 | 新追加行实时送达，过滤精确，取消后进程干净退出 | `LiveServerComprehensiveE2ETests.testTC_LIVE_10_RemoteLogTailStreamer_LiveAppend_Filter_And_Cleanup` |
 | **TC-LIVE-11** | `SSHTunnelManager` 实机本地转发 (`-L`) 与动态 SOCKS5 (`-D`) | P0 | 启动 `-L` 转发并用原始 TCP 读取 `SSH-2.0-` 横幅；启动 `-D` 并完成 `[0x05,0x01,0x00]` -> `[0x05,0x00]` 握手；执行 `stopAll()` | 双隧道真实数据面贯通，停止后状态全部回归 `.stopped` | `LiveServerComprehensiveE2ETests.testTC_LIVE_11_SSHTunnels_LocalForwardAndDynamicSOCKS5` |
 | **TC-LIVE-12** | 批量执行 (`Snippet` 插值 + 聚类 + CSV/Markdown 导出) 与 Docker/K8s/ZMODEM 能力探测 | P0 | 运行带 `{{token}}`/`{{date}}` 的批量命令并验证聚类与导出，无损探测远端容器、`kubectl` 与 `sz`/`rz` | 批量执行、聚类与报告导出全通，可选工具缺失时不误报失败 | `LiveServerComprehensiveE2ETests.testTC_LIVE_12_BatchOps_QuickCommands_And_OptionalDockerK8sZmodem` |
+| **TC-LIVE-13** | 自定义 SFTP 多源云同步实机连通测试、推拉与并发 Smart Merge 闭环 | P0 | 使用 `SFTPSyncBackend` 指向 `/tmp/aetherterm_live_e2e_<UUID>/cloud_vault.json` 执行 `testConnection()`、Device A 推送与 `chmod 600` 校验、Device B 拉取、双端并发修改 + 本地 `proxyCommand` 保留 + `.bak` 原子备份与 `defer` 清理 | 双端数据零丢失，本地 `proxyCommand` 不泄漏云端且双端各自保留，远端主文件与 `.bak` 均为 `600` 权限，退出后临时目录彻底清除 | `LiveServerComprehensiveE2ETests.testTC_LIVE_13_CustomSFTPCloudSync_RealServerPushPullMergeRoundtrip` |
+
+---
+
+### 模块 23：多源云端同步可靠性与终端/全局字体排版矩阵 (Multi-Source Cloud Sync & Typography / UI Font Scale Matrix)
+
+| 用例 ID | 场景描述 | 优先级 | 测试步骤 / 验证方法 | 预期结果 | 自动化覆盖 / 状态 |
+| :--- | :--- | :---: | :--- | :--- | :--- |
+| **TC-SYNC-01** | 多轮多设备往返同步与并发 `syncNow()` 合并零丢单 | P0 | 双设备连续 6 轮增改同步；在写操作进行中并发触发多次 `syncNow()` 及本地新增/编辑 | 全部会话/片段/文件夹/隧道无丢失，并发请求合并排队不丢单，同步中本地编辑自动触发后续推送 | `MultiSourceSyncAndReliabilityTests` |
+| **TC-SYNC-02** | 本地凭据/`proxyCommand` 保留、写失败隔离与 `.corrupted` 容灾备份 | P0 | 验证远端写失败不破坏本地 baseline；远端损坏/截断 JSON 自动归档 `.corrupted.<timestamp>` (`0o600`) | 绝不泄漏凭据或 `proxyCommand` 至云端，异常远端内容不污染本地库且保留取证备份 | `MultiSourceSyncAndReliabilityTests` |
+| **TC-SYNC-03** | 变更后 4 秒防抖自动推送、防回环与可配置定时周期 | P0 | 短时间高频修改本地库验证合并为单次推送；远端下发应用时不反向触发二次推送；校验 15m/30m/60m/手动周期 | 高频编辑零同步风暴，彻底避免远端应用回环，定时调度精确响应开关与周期切换 | `MultiSourceSyncAndReliabilityTests` |
+| **TC-SYNC-04** | GitHub 仓库同步源：URL 解析、路径安全、Contents API SHA 乐观锁与错误诊断 | P0 | 解析 `https://`/`git@`/`owner/repo`，拦截 `..` 与非 HTTPS；通过 `MockURLProtocol` 验证 404 创建、200 更新、409/422 冲突失效与 401/403 诊断 | 完整支持私有仓库安全同步，PAT 仅存 Keychain，冲突与鉴权错误提示清晰准确 | `MultiSourceSyncAndReliabilityTests` |
+| **TC-SYNC-05** | 自定义 SFTP 同步源：路径防注入、`$HOME` 引号转义与原子写入 | P0 | 校验路径穿越与 Shell 元字符拦截、`~/...` 保留 `$HOME` 展开、`.tmp.<UUID>` + `chmod 600` + `.bak` + `mv -f` 与 `sshpass -f` 零明文 argv | 原子落盘无半截文件，凭据绝不出现在进程参数表，支持已有会话与自定义端点双模式 | `MultiSourceSyncAndReliabilityTests` |
+| **TC-SYNC-06** | 多源切换、标题栏同步状态胶囊与直达设置联动 | P0 | 切换 iCloud/SFTP/GitHub 源，验证标题栏 `SyncStatusTitlebarPill` 同步中/绿灯脉冲/冲突/失败状态流转及 `.aetherTermOpenCloudSyncSettings` 跳转至备份同步标签页 | 状态反馈即时醒目，标题栏右侧对齐且不破坏双栏分屏与双击缩放 (`RG-08`) | `MultiSourceSyncAndReliabilityTests`, `TitlebarZoomAndUIRegressionTests` |
+| **TC-TYPO-01** | 终端字号 `9.0–32.0pt` 缩放、快捷键 (`⌘+`/`⌘-`/`⌘0`) 与选区/滚动保真 | P0 | 测试 `9–32pt` 边界钳制、快速预设 (`12/13/14/16/18pt`)、终端视图与菜单快捷键缩放及不向远端 PTY 发送字符 | 字号严格钳制在 `9...32pt`，实时重排并保留选区/滚动位置，绝不透传远端输入 | `TypographyAndFontScaleTests`, `TerminalFontShortcutTests` |
+| **TC-TYPO-02** | 终端 5 档等宽字重 (`TerminalFontWeight`) 与粗体 ANSI 派生 | P0 | 切换细体/标准/中等/半粗/粗体，验证等宽字体解析与 ANSI Bold 变体权重严格递增 | 所有字重均正确解析等宽字形并保持粗体视觉层次清晰 | `TypographyAndFontScaleTests` |
+| **TC-TYPO-03** | 全局界面字号缩放 (`UIFontScale`) 与默认重置持久化 | P0 | 切换紧凑 (`0.92×`)/标准 (`1.00×`)/舒适 (`1.10×`)/大号 (`1.22×`)，校验 `ApexStyle.scaledSize`/`scaledFont` 与 `resetToDefaults()` 还原 | 全局界面字体与设置预览即时联动缩放，持久化往返准确且零 `.plist` 残留 | `TypographyAndFontScaleTests` |
 
 ---
 

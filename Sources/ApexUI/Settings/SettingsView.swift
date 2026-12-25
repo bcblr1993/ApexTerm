@@ -12,6 +12,25 @@ public struct SettingsView: View {
 
     /// Wide enough for all six toolbar tabs to stay visible on macOS 14–27.
     public static let contentWidth: CGFloat = 720
+    public static let backupTabIndex: Int = 4
+
+    @MainActor private static var pendingTabSelection: Int?
+
+    @MainActor
+    public static func requestTabSelection(_ tabIndex: Int) {
+        pendingTabSelection = tabIndex
+    }
+
+    @MainActor
+    private static func consumePendingTabSelection() -> Int? {
+        defer { pendingTabSelection = nil }
+        return pendingTabSelection
+    }
+
+    @MainActor
+    private static func clearPendingTabSelection() {
+        pendingTabSelection = nil
+    }
 
     public init(initialTab: Int = 0) {
         _selectedTab = State(initialValue: initialTab)
@@ -59,6 +78,15 @@ public struct SettingsView: View {
         // No outer padding: grouped forms inset themselves, and padding exposed the window
         // background as a mismatched stripe around the form in dark themes.
         .frame(width: SettingsView.contentWidth, height: 512)
+        .onAppear {
+            if let pending = Self.consumePendingTabSelection() {
+                selectedTab = pending
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .aetherTermOpenCloudSyncSettings)) { _ in
+            selectedTab = Self.backupTabIndex
+            Self.clearPendingTabSelection()
+        }
     }
 }
 
@@ -1001,134 +1029,21 @@ private struct SFTPSettingsTab: View {
     }
 }
 
-// MARK: - Tab 5: Data Backup & iCloud Sync
+// MARK: - Tab 5: Data Backup & Multi-Source Cloud Sync
 private struct BackupSettingsTab: View {
     @ObservedObject private var themeSettings = AppSettings.shared
-    @ObservedObject private var syncManager = iCloudSyncManager.shared
     @State private var alertTitle: String = "提示"
     @State private var alertMessage: String?
     @State private var isShowingAlert = false
-    @State private var isSyncingAction = false
-    @State private var pendingForceSyncAction: ForceSyncAction?
     @State private var showingGroupExportSheet = false
     @State private var showingGroupImportSheet = false
-    @State private var showingSyncDiffSheet = false
-    @State private var isLoadingSyncDiff = false
-    @State private var syncDiffResult: iCloudSyncDiff?
-    @State private var syncDiffError: String?
-
-    private enum ForceSyncAction: String, Identifiable {
-        case overwriteCloud
-        case overwriteLocal
-        var id: String { rawValue }
-    }
     
     var body: some View {
         Form {
-            // Section 1: iCloud Cloud Vault
-            Section {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "icloud.fill")
-                            .font(.system(size: 20))
-                            .foregroundColor(ApexStyle.accent)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("iCloud 云端多设备同步 (Cloud Vault)")
-                                .font(.headline)
-                            Text("将保存的 SSH 会话、快捷命令、SFTP 书签与端口转发拓扑安全同步至个人 iCloud Drive")
-                                .font(.caption)
-                                .foregroundColor(ApexStyle.secondary)
-                        }
-                    }
-                    
-                    Toggle("开启 iCloud 自动同步 (定时自动双向同步)", isOn: $syncManager.isAutoSyncEnabled)
-                        .padding(.top, 2)
-                    
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(statusIndicatorColor)
-                            .frame(width: 8, height: 8)
-                            .shadow(color: statusIndicatorColor.opacity(0.6), radius: 3)
-                        Text(statusDescription)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(ApexStyle.primary)
-                        
-                        Spacer()
-                        
-                        if let date = syncManager.lastSyncDate {
-                            Text("上次同步: \(formattedDate(date))")
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundColor(ApexStyle.secondary)
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: 6))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .stroke(ApexStyle.border.opacity(0.5), lineWidth: 1)
-                    )
-                    
-                    Picker("冲突解决策略", selection: $syncManager.conflictStrategy) {
-                        ForEach(iCloudConflictStrategy.allCases, id: \.self) { strat in
-                            Text(strat.rawValue).tag(strat)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    
-                    HStack(spacing: 10) {
-                        ApexActionButton(
-                            "立即同步",
-                            icon: "arrow.triangle.2.circlepath",
-                            tint: ApexStyle.accent,
-                            size: .small,
-                            isProminent: true,
-                            isLoading: isSyncingAction
-                        ) {
-                            runManualSync()
-                        }
-                        .disabled(isSyncingAction)
-                        
-                        ApexActionButton(
-                            "上传覆盖云端",
-                            icon: "arrow.up.circle",
-                            tint: ApexStyle.accent,
-                            size: .small
-                        ) {
-                            pendingForceSyncAction = .overwriteCloud
-                        }
-                        .disabled(isSyncingAction)
-                        
-                        ApexActionButton(
-                            "下载覆盖本地",
-                            icon: "arrow.down.circle",
-                            tint: ApexStyle.accent,
-                            size: .small
-                        ) {
-                            pendingForceSyncAction = .overwriteLocal
-                        }
-                        .disabled(isSyncingAction)
-
-                        ApexActionButton(
-                            "差异预览...",
-                            icon: "arrow.left.arrow.right",
-                            tint: ApexStyle.secondary,
-                            size: .small
-                        ) {
-                            showingSyncDiffSheet = true
-                            loadSyncDiff()
-                        }
-                        .disabled(isSyncingAction)
-                    }
-                    .padding(.top, 4)
-                }
-                .padding(.vertical, 4)
-            } header: {
-                Text("iCloud 云端同步")
-            }
+            // Section 1–3: Multi-Source Cloud Vault (iCloud Drive / Custom SFTP / GitHub Repo)
+            CloudSyncSettingsContent()
             
-            // Section 2: Local JSON Backup
+            // Section 4: Local JSON Backup & Offline Share Bundles
             Section {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(L10n.backupTitle)
@@ -1203,174 +1118,10 @@ private struct BackupSettingsTab: View {
             }
             .apexTheme()
         }
-        .sheet(isPresented: $showingSyncDiffSheet) {
-            iCloudConflictDiffSheet(
-                diff: syncDiffResult,
-                isLoading: isLoadingSyncDiff,
-                errorMessage: syncDiffError,
-                onRefresh: { loadSyncDiff() },
-                onApplyStrategy: { strategy in
-                    runSyncWithStrategy(strategy)
-                }
-            )
-            .apexTheme()
-        }
         .alert(alertTitle, isPresented: $isShowingAlert) {
             Button("好的", role: .cancel) {}
         } message: {
             Text(alertMessage ?? "")
-        }
-        .confirmationDialog(
-            pendingForceSyncAction == .overwriteCloud ? "确认用本地配置覆盖云端？" : "确认用云端配置覆盖本地？",
-            isPresented: Binding(
-                get: { pendingForceSyncAction != nil },
-                set: { if !$0 { pendingForceSyncAction = nil } }
-            ),
-            presenting: pendingForceSyncAction
-        ) { action in
-            Button(action == .overwriteCloud ? "上传并覆盖云端" : "下载并覆盖本地", role: .destructive) {
-                pendingForceSyncAction = nil
-                if action == .overwriteCloud {
-                    runForceUpload()
-                } else {
-                    runForceDownload()
-                }
-            }
-            Button("取消", role: .cancel) {
-                pendingForceSyncAction = nil
-            }
-        } message: { action in
-            Text(
-                action == .overwriteCloud
-                    ? "将使用当前设备上的会话、命令和隧道覆盖 iCloud 云端备份。"
-                    : "将使用 iCloud 云端配置替换本机当前会话、命令、书签与隧道配置，不可撤销。"
-            )
-        }
-    }
-    
-    private var statusIndicatorColor: Color {
-        switch syncManager.syncStatus {
-        case .idle: return ApexStyle.secondary.opacity(0.7)
-        case .syncing: return ApexStyle.warning
-        case .success: return ApexStyle.success
-        case .unavailable: return ApexStyle.secondary
-        case .error: return ApexStyle.error
-        }
-    }
-    
-    private var statusDescription: String {
-        switch syncManager.syncStatus {
-        case .idle:
-            return "就绪 · 点击立即同步"
-        case .syncing(let step):
-            return step
-        case .success(_, let count):
-            return "同步成功 · 当前管理 \(count) 个会话配置"
-        case .unavailable(let reason):
-            return reason
-        case .error(let msg):
-            return "同步失败: \(msg)"
-        }
-    }
-    
-    private static let syncDateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd HH:mm"
-        return formatter
-    }()
-
-    private func formattedDate(_ date: Date) -> String {
-        Self.syncDateFormatter.string(from: date)
-    }
-    
-    private func runManualSync() {
-        isSyncingAction = true
-        Task {
-            do {
-                let res = try await syncManager.syncNow()
-                await MainActor.run {
-                    isSyncingAction = false
-                    alertTitle = "同步状态"
-                    alertMessage = res.message
-                    isShowingAlert = true
-                }
-            } catch {
-                await MainActor.run {
-                    isSyncingAction = false
-                    alertTitle = "同步状态"
-                    alertMessage = error.localizedDescription
-                    isShowingAlert = true
-                }
-            }
-        }
-    }
-    
-    private func runForceUpload() {
-        isSyncingAction = true
-        Task {
-            do {
-                let res = try await syncManager.syncNow(withTemporaryStrategy: .overwriteCloud)
-                await MainActor.run {
-                    isSyncingAction = false
-                    alertTitle = "同步状态"
-                    alertMessage = res.message
-                    isShowingAlert = true
-                }
-            } catch {
-                await MainActor.run {
-                    isSyncingAction = false
-                    alertTitle = "同步状态"
-                    alertMessage = error.localizedDescription
-                    isShowingAlert = true
-                }
-            }
-        }
-    }
-    
-    private func runForceDownload() {
-        runSyncWithStrategy(.overwriteLocal)
-    }
-
-    private func loadSyncDiff() {
-        isLoadingSyncDiff = true
-        syncDiffError = nil
-        Task {
-            do {
-                let diff = try await syncManager.previewDiff()
-                await MainActor.run {
-                    syncDiffResult = diff
-                    isLoadingSyncDiff = false
-                }
-            } catch {
-                await MainActor.run {
-                    syncDiffResult = nil
-                    syncDiffError = error.localizedDescription
-                    isLoadingSyncDiff = false
-                }
-            }
-        }
-    }
-
-    private func runSyncWithStrategy(_ strategy: iCloudConflictStrategy) {
-        isSyncingAction = true
-        Task {
-            do {
-                let res = try await syncManager.syncNow(withTemporaryStrategy: strategy)
-                await MainActor.run {
-                    isSyncingAction = false
-                    alertTitle = "同步状态"
-                    alertMessage = res.message
-                    isShowingAlert = true
-                }
-            } catch {
-                await MainActor.run {
-                    isSyncingAction = false
-                    alertTitle = "同步状态"
-                    alertMessage = error.localizedDescription
-                    isShowingAlert = true
-                }
-            }
         }
     }
     

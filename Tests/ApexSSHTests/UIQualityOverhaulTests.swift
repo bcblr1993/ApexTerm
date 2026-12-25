@@ -400,7 +400,10 @@ final class UIQualityOverhaulTests: XCTestCase {
                       "ProcessInspectorView must only inject sample preview data when sshClient is nil")
 
         let settingsSource = try String(contentsOf: root.appendingPathComponent("Sources/ApexUI/Settings/SettingsView.swift"), encoding: .utf8)
-        XCTAssertTrue(settingsSource.contains("pendingForceSyncAction"),
-                      "BackupSettingsTab must confirm destructive iCloud force overwrite actions")
+        XCTAssertTrue(settingsSource.contains("CloudSyncSettingsContent()"),
+                      "BackupSettingsTab must embed CloudSyncSettingsContent")
+        let cloudSyncSource = try String(contentsOf: root.appendingPathComponent("Sources/ApexUI/Settings/CloudSyncSettingsView.swift"), encoding: .utf8)
+        XCTAssertTrue(cloudSyncSource.contains("pendingForceSyncAction") && cloudSyncSource.contains(".confirmationDialog("),
+                      "CloudSyncSettingsContent must confirm destructive force overwrite actions")
     }
 }

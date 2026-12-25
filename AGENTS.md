@@ -52,6 +52,12 @@
 
 ## 🧪 四、全量自动化测试与质量门禁 (Pre-Release Quality Gates)
 
+### 0. TDD 先写测试再开发原则 (Test-Driven Development Rule — 长期强制执行)
+- 任何新特性开发、协议增强或缺陷修复**必须严格遵循 TDD（Red → Green → Refactor）**：
+  1. 先编写覆盖**正常路径、边界条件、异常容错与安全防线**的自动化测试（确保修复前/实现前可复现失败）；
+  2. 再实现最小且干净的业务代码使测试 100% 变绿，且保持 Swift 6 零警告与零 `.plist` 测试残留；
+  3. 同步将新增测试场景沉淀到 `TEST_SCENARIOS.md`（并视情况纳入对应发布质量门禁 `RG-*`），确保持续演进永不回归。
+
 在执行任何发布构建（Release Build）前，**必须无条件通过全部自动化测试门禁**，任何单一测试失败立即熔断，严禁带病发布：
 
 ```bash
@@ -77,86 +83,19 @@ swift test
    - [Benchmark 7] SFTP 任务中心 100 任务并发调度性能：≥ 800 tasks/秒
    - [Benchmark 8] 终端物理按键直通与全链路键入延迟：≤ 15.0 微秒 (μs)
 4. **编译器状态**：Swift 6 模式下零警告（Zero Warnings）。
-5. **在线更新与版本发布闭环门禁 (RG-07: Online Update Gate - 每版必测)**：
-   - 每次发布打标并创建 GitHub Release 后，**必须无条件运行 `./scripts/verify_online_update.py <VERSION>` 验收在线更新链路**；
-   - 必须通过 5 项端到端在线更新检查：
-     1. GitHub Releases API (`https://api.github.com/repos/bcblr1993/ApexTerm/releases/latest`) 准确返回目标版本标签；
-     2. Release Assets 完整性（DMG、tar.gz 与 SHA256SUMS.txt 齐全且体积正常）；
-     3. 下载链接连通性（DMG 与 tar.gz 返回 HTTP 200/302，严禁 404）；
-     4. 模拟客户端解压校验（解压后应用包存在、Bundle ID 为 `com.apexterm.app`、版本一致、主程序 Mach-O 具备可执行权限）；
-     5. 远端 SHA256SUMS.txt 与本地构建清单逐字节对齐。
-   - 任何一项校验失败立即熔断排查，严禁发布不可在线更新的死版本。
-6. **窗口分屏磁吸与 UI 对齐规范门禁 (RG-08: Window Tiling & UI Alignment Gate - 每版必测)**：
-   - 每次发布新版本前，**必须无条件通过 `TitlebarZoomAndUIRegressionTests`（含 TC-WIN-01 ~ TC-WIN-08）**；
-   - 重点断言：
-     1. 拖拽到屏幕边缘自动分屏/磁吸尺寸约束：`minWidth <= 640`, `minHeight <= 440`，保证各机型（1280x800, 1440x900 等）50/50 均匀对半均分，严禁因硬编码尺寸造成分屏占比失衡；
-     2. 全局 UI 统一网格体系规范（`ApexStyle.s4 = 16pt` 基准线与无错位）；
-     3. 顶部工作区操作按钮区（复制/分屏/指标/文件）右侧吸附与标题栏空白双击缩放。
-   - 任何单项未通过立即熔断打包流水线。
-7. **核心功能与扩展能力门禁 (RG-09: Core Capabilities & Extensions Gate - 每版必测)**：
-   - 每次发布新版本前，**必须无条件通过核心扩展用例集（含 24 项自动化测试）**：
-     1. `SSHTunnelTests`（含 TC-TUN-01 ~ TC-TUN-08）：覆盖 Local/Remote/Dynamic SOCKS5 端口转发配置合法性、OpenSSH `-L`/`-R`/`-D` 参数构建、端口冲突防范、自动启动与生命周期持久化；
-     2. `QuickCommandBarTests`（含 TC-CMD-01 ~ TC-CMD-08）：覆盖常用运维命令预设、分类动态过滤、`{{var}}` 占位符提取与动态插值、`{{date}}` 解析与安全换行发送；
-     3. `CommandPaletteTests`（含 TC-PAL-01 ~ TC-PAL-08）：覆盖全局 Spotlight 调色板搜索（`⌘P` / `⌘K`）、前缀路由（`>` 功能 / `@` 主机 / `/` 路径 / `#` 命令）、模糊匹配与权重排序、快捷键分发。
-   - 任何单项未通过立即熔断打包流水线。
-8. **运维深度监控与安全审计门禁 (RG-10: Process Inspector, SSH Key Vault & Session Audit Logging Gate - 每版必测)**：
-   - 每次发布新版本前，**必须无条件通过深度运维用例集（含 24 项新增自动化测试）**：
-     1. `ProcessInspectorTests`（含 TC-PROC-01 ~ TC-PROC-08）：覆盖 Top 45 进程指标解析、内存 KiB/MiB 换算、核心关键进程保护判定（PID 1、systemd、init、sshd、当前 Shell 自身防自杀）、进程信号分发（SIGTERM 15、SIGKILL 9、SIGHUP 1）、systemd 服务状态解析；
-     2. `SSHKeyVaultTests`（含 TC-KEY-01 ~ TC-KEY-08）：覆盖集中式 Ed25519/RSA/ECDSA 密钥保险库、SHA256 公钥指纹计算、Keychain 隔离存储私钥与口令、一键免密部署脚本（umask 077/chmod 700/600）生成与防重复导入；
-     3. `SessionAuditLoggingTests`（含 TC-LOG-01 ~ TC-LOG-08）：覆盖异步全量 PTY 流录制、ANSI 转义序列与控制符过滤、50MB 日志自动切割轮转、上一条执行命令输出精准提取（`⌘⌥C`）与边缘提示符识别。
-   - 任何单项未通过立即熔断打包流水线。
-9. **iCloud 云端多设备同步与容灾门禁 (RG-11: iCloud Sync Gate)**：
-   - 须通过 `iCloudSyncTests`（`TC-ICLOUD-01 ~ 08`）：Payload 序列化 Roundtrip、零明文凭据脱敏、首次上传、Smart Merge、Force Upload/Download、损坏文件备份回滚及状态流转。
-10. **OpenSSH 证书文件认证与自动发现门禁 (RG-12: SSH Certificate Auth Gate)**：
-   - 须通过 `SSHCertificateAuthenticationTests`（`TC-CERT-01 ~ 08`）：证书会话模型 Roundtrip、`-i`/`-o CertificateFile` 构建、`~/.ssh/config` 解析、隧道证书构建、iCloud 脱敏、`*-cert.pub` 自动发现、证书类型识别与历史兼容。
-
-11. **全量代码审查回归门禁 (RG-13: Code Review Regression Gate - 每版必测)**：
-   - 每次发布新版本前，**必须无条件通过 `CodeReviewRegressionTests`（含 TC-REV-01 ~ TC-REV-20）**：
-     1. `TC-REV-01 ~ 03`：证书/私钥会话口令类型判定（passphrase 而非 password）、sshpass `-P passphrase` 提示匹配与商店版桥接参数解析；
-     2. `TC-REV-04 ~ 06`：隧道凭据统一解析（证书口令、历史内联密码、托管钥匙串引用防误用）与 sshpass 前缀构建；
-     3. `TC-REV-07 ~ 09`：`~/.ssh/config` 首值优先语义、`Match` 块隔离、仅 `CertificateFile` 时私钥推导与 `.pub` 路径证书发现；
-     4. `TC-REV-10 ~ 11`：会话编辑表单认证校验、标签解析、跳板机候选过滤与侧边栏文件夹归一化/搜索空组隐藏；
-     5. `TC-REV-12`：在线更新 SemVer 预发布版本排序；
-     6. `TC-REV-13 ~ 14`：纯图标按钮/菜单触发器无障碍标签接线、设置窗口 6 个工具栏标签不溢出；
-     7. `TC-REV-15`：会话编辑弹窗已有分组列举与大小写/空格归并；
-     8. `TC-REV-16`：操作按钮动画仅作用于视觉修饰符（防止弹窗打开时保存按钮位置跳动）；
-     9. `TC-REV-17`：全部主题下主按钮白字对比度 ≥ 4.5:1；
-     10. `TC-REV-18`：隧道编辑弹窗分段选项不溢出、端口 1–65535 校验与字段去空格；
-     11. `TC-REV-19`：会话密码/口令写入沿用当前钥匙串引用，无权修改旧条目时换新引用；
-     12. `TC-REV-20`：隧道管理弹窗头部标题居左、操作按钮居右，与底栏左右边距一致。
-   - 任何单项未通过立即熔断打包流水线。
-
-12. **终端类型与 terminfo 兼容门禁 (RG-14: Terminal Type & Terminfo Compatibility Gate - 每版必测)**：
-   - 每次发布新版本前，**必须无条件通过 `TerminalTypeTests`（含 TC-TERM-01 ~ TC-TERM-08）**：
-     1. `TC-TERM-01 ~ 02`：PTY 环境按会话 `terminalType` 注入唯一 TERM，客户端级覆盖无需重建会话，本地终端不受影响；
-     2. `TC-TERM-03 ~ 05`：旧版会话 JSON 缺省回退 `xterm-256color`、未知值回退不抛错、编码往返与 iCloud 脱敏后字段保留；
-     3. `TC-TERM-06`：远端 terminfo 探测脚本在 `infocmp` 与无 `infocmp` 目录扫描（字母/十六进制两种布局）下均判定正确；
-     4. `TC-TERM-07`：探测输出解析容忍 motd 噪音与 CRLF，无法判定时静默不提示；
-     5. `TC-TERM-08`：「切换并重连」降级目标（`xterm-256color`/`linux`→`xterm`，`xterm`→`vt100`）不会回到缺失类型。
-   - 任何单项未通过立即熔断打包流水线。
-
-13. **现代终端协议、无代理容器运维、高级 SSH 选项与 SFTP 运维门禁 (RG-15: Modern Terminal, Agentless Containers, Advanced SSH & SFTP Ops Gate - 每版必测)**：
-   - 每次发布新版本前，**必须无条件通过 `v1.24.0` 新增 4 大自动化测试套件（含 TC-V24-01 ~ TC-V24-20）**：
-     1. `ModernTerminalProtocolTests`（`TC-V24-01 ~ 06`）：覆盖 OSC 52 解码/100KB 上限/160KB 未闭合流防护、`?` 剪贴板读取拒绝、`deny/ask/allow` 策略路由、DEC 2026 同步帧抑制与 120ms 看门狗自动释放、分片序列重装配、OSC 133 提示符书签导航与非零退出码输出提取；
-     2. `AgentlessContainerOpsTests`（`TC-V24-07 ~ 11`）：覆盖 Docker/Podman 制表符输出解析与无引擎空态、容器 ID/Systemd Unit 注入拦截、核心 Systemd 服务（`sshd` 等）禁 stop 护栏、`exec`/`logs`/`journalctl` 与动态发现解析、无权限 stderr 透传；
-     3. `SSHAdvancedOptionsTests`（`TC-V24-12 ~ 16`）：覆盖旧版 Session 向下兼容、多跳 `-J`/`-A`（仅交互 SSH，绝不下发至 `scp`）/`-C`/`ProxyCommand` 与环路检测、`~/.ssh/config` 首值优先语义、iCloud/`.aetherpack` 对 `ProxyCommand` 脱敏与 `jumpServerChain` UUID 重映射、App Store 沙盒校验告警；
-     4. `SFTPOpsAndHighlightTests`（`TC-V24-17 ~ 20`）：覆盖含空格/引号/中文路径的 `.tar.gz`/`.zip` 打包解压安全转义、`find`/`grep -F` 远端搜索命令构建与冒号保真解析、`SyntaxHighlighter` 对 YAML/JSON/Shell/Dockerfile/Nginx 高亮识别与 >512KB 自动降级耗时断言（<5ms）。
-   - 任何单项未通过立即熔断打包流水线。
-
-14. **v1.32.0 全链路顺滑与安全闭环门禁 (RG-16: v1.32.0 Full-Lifecycle Smoothness & Security Gate - 每版必测)**：
-   - 每次发布新版本前，**必须无条件通过 `v1.32.0` 新增 4 大自动化测试套件（23 项测试覆盖 `TC-V32-01 ~ TC-V32-20`）**：
-     1. `V32MonitorAndReconnectTests`（6 项）：覆盖网络休眠唤醒错峰自愈与 sanitized tmux 恢复、持久化监控单流帧边界与防孤儿机制、多挂载点磁盘 IO/GPU 采集及 Benchmark 5 吞吐、远程日志增量过滤防抖、多跳跳转链超时防静默降级、以及 SFTP FilePromise 取消与 `TransferManager` 同步（`TC-V32-06 ~ 09`, `TC-V32-18`）；
-     2. `V32OpsWorkflowTests`（3 项）：覆盖侧栏智能筛选/置顶排序/快速直连保存、`BatchOutputClusterer` 批量输出聚类 Diff 与状态栏隧道摘要格式化、以及生产 tier 防护/响应式弹窗尺寸与命令面板动作（`TC-V32-14`, `TC-V32-15`, `TC-V32-19`）；
-     3. `V32TerminalReflowAndShellTests`（9 项）：覆盖软硬换行无损复制、双向缩放 Reflow 与提示符书签同步、大批量写入 Reflow 性能与内存边界、本地/远端内存级 Shell 集成注入（含用户先输入及备用屏防误注入护栏）、多行粘贴与生产环境高危粘贴防护、以及跨模块设置联动（`TC-V32-01 ~ 05`, `TC-V32-12 ~ 13`）；
-     4. `V32TriggerAndURLSecurityTests`（5 项）：覆盖触发器 CRUD/预设/正则沙盒预览、会话新字段/批量模板/iCloud 增量同步与 `AppSettings`、`IncomingURLRouter` 注入拦截与锁屏延后路由、以及设置 6 标签页布局与 `L10n` 合规（`TC-V32-10 ~ 11`, `TC-V32-16 ~ 17`, `TC-V32-20`）。
-   - 任何单项未通过立即熔断打包流水线。
-
-15. **v1.33.0 ZMODEM、Kitty 键盘协议、TUI 宽度与 Kubernetes 运维门禁 (RG-17 - 每版必测)**：
-    - 须通过 `V33*` 4 大测试套件（36 项）：
-      1. `V33ZmodemTests`（13 项）：CRC-16/32、HEX/BIN16/BIN32 编解码、`ZDLE` 转义、分片探测、环回收发、`rz`/`ZRPOS` 续传、路径穿越拦截、大小上限、防覆盖后缀、`5×CAN+5×BS` 取消及畸形流容错；
-      2. `V33KittyAndTUITests`（9 项）：Kitty 标志掩码、主/备屏栈隔离与 `RIS`、`CSI` 重装配、5 项增强编码与 `flags==0` 回退、`modifyOtherKeys` 优先级，及 CJK/VS/ZWJ/组合附标/TUI 框线对齐；
-      3. `V33KubernetesOpsTests`（8 项）：`custom-columns`/`-o wide` 解析、Context/Namespace 解析、防注入白名单、多容器日志/`kubectl exec`、`kube-system` 护栏、无 `kubectl`/`kubeconfig` 降级及实时日志流/视图；
-      4. `V33IntegrationTests`（6 项）：`AppSettings.zmodemEnabled` 持久化/重置、`NativeSSHSession` ZMODEM 门控与防覆盖收发、`TerminalPaneItem` 进度/取消、`NativeTerminalView` Kitty 编码与查询响应回传及 `ProcessInspectorView` Kubernetes 标签页。
+5. **在线更新门禁 (RG-07 - 每版必测)**：打标并创建 GitHub Release 后必须运行 `./scripts/verify_online_update.py <VERSION>`，校验 Releases API、Assets（DMG/tar.gz/SHA256SUMS.txt）、HTTP 200/302、解压 Bundle ID `com.apexterm.app` 与可执行权限及 SHA-256 逐字节对齐。
+6. **窗口分屏磁吸与 UI 对齐门禁 (RG-08 - 每版必测)**：须通过 `TitlebarZoomAndUIRegressionTests`（`TC-WIN-01 ~ 08`），确保 `minWidth <= 640`/`minHeight <= 440`、16pt 网格（`ApexStyle.s4`）、顶部操作区右吸附与标题栏双击缩放。
+7. **核心扩展能力门禁 (RG-09 - 每版必测)**：须通过 `SSHTunnelTests`（`TC-TUN-01 ~ 08`）、`QuickCommandBarTests`（`TC-CMD-01 ~ 08`）与 `CommandPaletteTests`（`TC-PAL-01 ~ 08`）。
+8. **运维监控与安全审计门禁 (RG-10 - 每版必测)**：须通过 `ProcessInspectorTests`（`TC-PROC-01 ~ 08`，含核心进程/自身 Shell 保护）、`SSHKeyVaultTests`（`TC-KEY-01 ~ 08`，SHA256 指纹与 Keychain 隔离）与 `SessionAuditLoggingTests`（`TC-LOG-01 ~ 08`，ANSI 过滤/轮转/`⌘⌥C` 提取）。
+9. **iCloud 同步门禁 (RG-11)**：须通过 `iCloudSyncTests`（`TC-ICLOUD-01 ~ 08`）：Payload Roundtrip、零明文脱敏、Smart Merge、Force Upload/Download 与损坏回滚。
+10. **SSH 证书认证门禁 (RG-12)**：须通过 `SSHCertificateAuthenticationTests`（`TC-CERT-01 ~ 08`）：`-i`/`-o CertificateFile`、`~/.ssh/config` 解析、隧道证书、iCloud 脱敏与 `*-cert.pub` 自动发现。
+11. **代码审查回归门禁 (RG-13 - 每版必测)**：须通过 `CodeReviewRegressionTests`（`TC-REV-01 ~ 20`）：证书/私钥口令判定与 sshpass `-P passphrase`、隧道凭据解析、`~/.ssh/config` 首值优先与 `Match` 隔离、编辑校验与分组归并、SemVer 预发布排序、无障碍标签与设置 6 标签不溢出、按钮动画不位移、主题对比度 ≥ 4.5:1、钥匙串引用沿用及弹窗对齐。
+12. **终端类型与 terminfo 门禁 (RG-14 - 每版必测)**：须通过 `TerminalTypeTests`（`TC-TERM-01 ~ 08`）：按会话注入 TERM、兼容回退 `xterm-256color`、无 `infocmp` 目录探测、motd/CRLF 容错与安全降级目标。
+13. **现代终端/容器/高级 SSH/SFTP 门禁 (RG-15 - 每版必测)**：须通过 `ModernTerminalProtocolTests`（OSC 52/DEC 2026/OSC 133）、`AgentlessContainerOpsTests`（Docker/Podman/Systemd 与 `sshd` 护栏）、`SSHAdvancedOptionsTests`（多跳 `-J`/环路/`-A` 禁入 `scp`/`ProxyCommand` 脱敏/沙盒校验）与 `SFTPOpsAndHighlightTests`（打包解压转义/`find`/`grep -F`/大文件高亮降级 <5ms）。
+14. **v1.32.0 全链路顺滑与安全门禁 (RG-16 - 每版必测)**：须通过 `V32MonitorAndReconnectTests`、`V32OpsWorkflowTests`、`V32TerminalReflowAndShellTests`、`V32TriggerAndURLSecurityTests`（23 项覆盖 `TC-V32-01 ~ 20`：休眠错峰自愈、持久监控单流、多挂载点/GPU、Reflow/Shell 集成、高危粘贴与 `[PROD]` 护栏、触发器、URL 注入拦截与锁屏延后）。
+15. **v1.33.0 ZMODEM/Kitty/TUI/K8s 门禁 (RG-17 - 每版必测)**：须通过 `V33ZmodemTests`、`V33KittyAndTUITests`、`V33KubernetesOpsTests`、`V33IntegrationTests`（36 项：CRC/ZDLE/ZRPOS/防穿越、Kitty 5 标志栈与宽字符/TUI 框线、无代理 K8s 与 `kube-system` 护栏及集成接线）。
+16. **主流终端/SSH 客户端全场景合规门禁 (RG-18 - 每版必测)**：须通过 `MainstreamVTConformanceTests`（`TC-VT-01 ~ 12`）、`MainstreamClientParityGapTests`（12 项）与 `V36*`（`V36CoreSecurityAndFeaturesTests`、`V36SSHAndZmodemReliabilityTests`、`V36IntegrationAndUITests`）；设置 `APEX_LIVE_SSH_HOST`/`APEX_LIVE_SSH_USER` 时可选运行 `LiveServerComprehensiveE2ETests`（`TC-LIVE-01 ~ 13`，严禁硬编码凭据，未设置自动 `XCTSkip`）。
+17. **多源云同步可靠性与字体排版门禁 (RG-19 - 每版必测)**：须通过 `MultiSourceSyncAndReliabilityTests`（24 项：iCloud/SFTP/GitHub 三源路由、多轮零丢单、并发合并、同步中本地编辑保留、本机凭据/`proxyCommand` 保留、写失败隔离、`.corrupted` 备份、4s 防抖推送与防回环、定时调度、GitHub SHA 锁/409/422/401/403、SFTP 路径安全与原子写入、标题栏状态胶囊及纯钥匙串隔离）与 `TypographyAndFontScaleTests`（5 项：`9–32pt` 缩放、5 档字重与粗体派生、4 档 `UIFontScale`、持久化与重置，零 `.plist` 残留）。
 
 ---
 

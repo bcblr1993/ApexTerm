@@ -251,10 +251,11 @@ public final class IncomingURLRouter: ObservableObject {
               !rawHost.isEmpty else {
             return .failure(.missingHost)
         }
-        if let injection = detectDangerousOption(in: rawHost) {
+        let normalizedHost = normalizeHostLiteral(rawHost)
+        if let injection = detectDangerousOption(in: normalizedHost) {
             return .failure(.dangerousOptionInjection(injection))
         }
-        guard isValidHost(rawHost) else {
+        guard isValidHost(normalizedHost) else {
             return .failure(.invalidDestination)
         }
 
@@ -283,7 +284,7 @@ public final class IncomingURLRouter: ObservableObject {
             sourceURL: url,
             scheme: "ssh",
             username: username,
-            host: rawHost,
+            host: normalizedHost,
             port: port
         ))
     }
@@ -340,7 +341,7 @@ public final class IncomingURLRouter: ObservableObject {
             return .failure(.invalidDestination)
         }
 
-        let host = params["host"]
+        let host = params["host"].map(normalizeHostLiteral)
         if let host, !host.isEmpty {
             guard isValidHost(host) else {
                 return .failure(.invalidDestination)
@@ -451,6 +452,17 @@ public final class IncomingURLRouter: ObservableObject {
                 || (v >= 0x61 && v <= 0x7A)
                 || v == 0x2E || v == 0x5F || v == 0x2D
         }
+    }
+
+    private nonisolated static func normalizeHostLiteral(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("["), trimmed.hasSuffix("]"), trimmed.count > 2 {
+            let inner = String(trimmed.dropFirst().dropLast())
+            if inner.contains(":") {
+                return inner
+            }
+        }
+        return trimmed
     }
 
     private nonisolated static func isValidHost(_ host: String) -> Bool {

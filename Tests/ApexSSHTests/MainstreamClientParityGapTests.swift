@@ -209,6 +209,18 @@ final class MainstreamClientParityGapTests: XCTestCase {
 
     @MainActor
     func testPillar2_SSHURLRoutingIPv6PercentEncodingAndInjectionGuard() throws {
+        // Valid ssh:// bracketed IPv6 literal + username + custom port
+        let sshIPv6URL = try XCTUnwrap(URL(string: "ssh://ops@[2001:db8::1]:2222"))
+        switch IncomingURLRouter.parse(sshIPv6URL) {
+        case .success(let req):
+            XCTAssertEqual(req.scheme, "ssh")
+            XCTAssertEqual(req.username, "ops")
+            XCTAssertEqual(req.host, "2001:db8::1")
+            XCTAssertEqual(req.port, 2222)
+        case .failure(let err):
+            XCTFail("Expected valid bracketed IPv6 ssh:// URL, got error: \(err)")
+        }
+
         // Valid aetherterm:// IPv6 host + port route
         let ipv6URL = try XCTUnwrap(URL(string: "aetherterm://connect?host=2001:db8::1&port=2222&user=ops"))
         switch IncomingURLRouter.parse(ipv6URL) {

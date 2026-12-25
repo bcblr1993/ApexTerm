@@ -211,11 +211,21 @@ fi
 echo "🧪 [Release Regression RG-18] Verifying v1.36.0 & Mainstream VT/Client Conformance Gate..."
 swift test --jobs 2 --filter "V36|MainstreamVTConformanceTests|MainstreamClientParityGapTests" \
     2>&1 | tee "${REPORT_DIR}/v36_mainstream_conformance_regression.log"
-if ! grep -Fq "V36SSHAndZmodemReliabilityTests' passed" "${REPORT_DIR}/v36_mainstream_conformance_regression.log" || \
+if ! grep -Fq "V36CoreSecurityAndFeaturesTests' passed" "${REPORT_DIR}/v36_mainstream_conformance_regression.log" || \
+   ! grep -Fq "V36SSHAndZmodemReliabilityTests' passed" "${REPORT_DIR}/v36_mainstream_conformance_regression.log" || \
    ! grep -Fq "V36IntegrationAndUITests' passed" "${REPORT_DIR}/v36_mainstream_conformance_regression.log" || \
    ! grep -Fq "MainstreamVTConformanceTests' passed" "${REPORT_DIR}/v36_mainstream_conformance_regression.log" || \
    ! grep -Fq "MainstreamClientParityGapTests' passed" "${REPORT_DIR}/v36_mainstream_conformance_regression.log"; then
     echo "❌ Required v1.36.0 & Mainstream VT/Client Conformance regression (RG-18) did not pass."
+    exit 1
+fi
+
+echo "🧪 [Release Regression RG-19] Verifying Multi-Source Cloud Sync Reliability & Typography/UI Font Scale Gate..."
+swift test --jobs 2 --filter "MultiSourceSyncAndReliabilityTests|TypographyAndFontScaleTests" \
+    2>&1 | tee "${REPORT_DIR}/v36_sync_typography_regression.log"
+if ! grep -Fq "MultiSourceSyncAndReliabilityTests' passed" "${REPORT_DIR}/v36_sync_typography_regression.log" || \
+   ! grep -Fq "TypographyAndFontScaleTests' passed" "${REPORT_DIR}/v36_sync_typography_regression.log"; then
+    echo "❌ Required Multi-Source Cloud Sync & Typography regression (RG-19) did not pass."
     exit 1
 fi
 

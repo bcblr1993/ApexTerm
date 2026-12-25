@@ -7,7 +7,7 @@ import Darwin
 @testable import ApexSSH
 @testable import ApexTerminal
 
-/// Comprehensive 12-scenario live remote SSH server E2E test matrix (`TC-LIVE-01` .. `TC-LIVE-12`).
+/// Comprehensive 13-scenario live remote SSH server E2E test matrix (`TC-LIVE-01` .. `TC-LIVE-13`).
 ///
 /// Zero-hardcoding security contract:
 /// - Reads target configuration strictly from `ProcessInfo.processInfo.environment`:
@@ -891,5 +891,297 @@ final class LiveServerComprehensiveE2ETests: XCTestCase {
         XCTAssertEqual(zmodemRes.exitCode, 0)
 
         await client.disconnect()
+    }
+
+    // MARK: - TC-LIVE-13: Custom SFTP Multi-Source Cloud Sync Real Server Push / Pull / Merge Roundtrip
+
+    private final class LiveE2EInMemoryUserDefaults: UserDefaults, @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: [String: Any] = [:]
+
+        override init?(suiteName suitename: String?) {
+            super.init(suiteName: nil)
+        }
+
+        convenience init() {
+            self.init(suiteName: nil)!
+        }
+
+        override func object(forKey defaultName: String) -> Any? {
+            lock.withLock { storage[defaultName] }
+        }
+
+        override func set(_ value: Any?, forKey defaultName: String) {
+            lock.withLock {
+                if let value {
+                    storage[defaultName] = value
+                } else {
+                    _ = storage.removeValue(forKey: defaultName)
+                }
+            }
+        }
+
+        override func set(_ value: Bool, forKey defaultName: String) {
+            set(value as Any?, forKey: defaultName)
+        }
+
+        override func set(_ value: Double, forKey defaultName: String) {
+            set(value as Any?, forKey: defaultName)
+        }
+
+        override func set(_ value: Int, forKey defaultName: String) {
+            set(value as Any?, forKey: defaultName)
+        }
+
+        override func removeObject(forKey defaultName: String) {
+            lock.withLock { _ = storage.removeValue(forKey: defaultName) }
+        }
+
+        override func string(forKey defaultName: String) -> String? {
+            object(forKey: defaultName) as? String
+        }
+
+        override func bool(forKey defaultName: String) -> Bool {
+            if let b = object(forKey: defaultName) as? Bool { return b }
+            if let n = object(forKey: defaultName) as? NSNumber { return n.boolValue }
+            return false
+        }
+
+        override func double(forKey defaultName: String) -> Double {
+            if let d = object(forKey: defaultName) as? Double { return d }
+            if let n = object(forKey: defaultName) as? NSNumber { return n.doubleValue }
+            return 0
+        }
+
+        override func data(forKey defaultName: String) -> Data? {
+            object(forKey: defaultName) as? Data
+        }
+    }
+
+    @MainActor
+    func testTC_LIVE_13_CustomSFTPCloudSync_RealServerPushPullMergeRoundtrip() async throws {
+        let config = try requireLiveConfig()
+        let runID = UUID().uuidString
+        let remoteDir = "/tmp/aetherterm_live_e2e_\(runID)"
+        let remoteVaultPath = "\(remoteDir)/cloud_vault.json"
+        let localRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aetherterm_live_sftp_sync_\(runID)", isDirectory: true)
+        try FileManager.default.createDirectory(at: localRoot, withIntermediateDirectories: true)
+
+        defer {
+            cleanupRemoteDirectory(remoteDir, config: config)
+            try? FileManager.default.removeItem(at: localRoot)
+        }
+
+        let probeClient = config.makeClient(name: "live-sftp-sync-probe")
+        defer { Task { await probeClient.disconnect() } }
+
+        let credentialStore = InMemorySyncCredentialStore()
+        let sftpConfig: SFTPSyncConfig
+        let sessionResolver: @Sendable (UUID) -> Session?
+
+        if let certPath = config.certPath, !certPath.isEmpty,
+           let keyPath = config.keyPath, !keyPath.isEmpty {
+            let passRef: String?
+            if let pass = config.keyPassphrase, !pass.isEmpty {
+                passRef = "live.sync.cert.passphrase.\(runID)"
+                try credentialStore.saveSecret(pass, forKey: passRef!)
+            } else {
+                passRef = nil
+            }
+            let liveSession = Session(
+                name: "live-sync-cert",
+                host: config.host,
+                port: config.port,
+                username: config.user,
+                authMethod: .certificate(keychainRef: keyPath, certificatePath: certPath, passphraseRef: passRef)
+            )
+            sftpConfig = SFTPSyncConfig(sessionId: liveSession.id, remotePath: remoteVaultPath)
+            sessionResolver = { id in id == liveSession.id ? liveSession : nil }
+        } else if let keyPath = config.keyPath, !keyPath.isEmpty {
+            let passRef = "live.sync.key.passphrase.\(runID)"
+            if let pass = config.keyPassphrase, !pass.isEmpty {
+                try credentialStore.saveSecret(pass, forKey: passRef)
+            }
+            sftpConfig = SFTPSyncConfig(
+                sessionId: nil,
+                host: config.host,
+                port: config.port,
+                username: config.user,
+                authMode: .privateKey,
+                privateKeyPath: keyPath,
+                remotePath: remoteVaultPath,
+                keychainPassphraseRef: passRef
+            )
+            sessionResolver = { _ in nil }
+        } else if let password = config.password, !password.isEmpty {
+            let pwRef = "live.sync.password.\(runID)"
+            try credentialStore.saveSecret(password, forKey: pwRef)
+            sftpConfig = SFTPSyncConfig(
+                sessionId: nil,
+                host: config.host,
+                port: config.port,
+                username: config.user,
+                authMode: .password,
+                remotePath: remoteVaultPath,
+                keychainPasswordRef: pwRef
+            )
+            sessionResolver = { _ in nil }
+        } else {
+            sftpConfig = SFTPSyncConfig(
+                sessionId: nil,
+                host: config.host,
+                port: config.port,
+                username: config.user,
+                authMode: .agent,
+                remotePath: remoteVaultPath
+            )
+            sessionResolver = { _ in nil }
+        }
+
+        let sshpassPath = probeClient.sshpassExecutablePath
+        let backendA = SFTPSyncBackend(
+            config: sftpConfig,
+            sessionResolver: sessionResolver,
+            credentialStore: credentialStore,
+            sshpassPathOverride: sshpassPath
+        )
+        let backendB = SFTPSyncBackend(
+            config: sftpConfig,
+            sessionResolver: sessionResolver,
+            credentialStore: credentialStore,
+            sshpassPathOverride: sshpassPath
+        )
+
+        // 1. Live connectivity & remote directory writeability check
+        let testResult = await backendA.testConnection()
+        XCTAssertTrue(testResult.isSuccess, "SFTPSyncBackend.testConnection() failed: \(testResult.message) \(testResult.detail ?? "")")
+
+        // Isolated stores for Device A and Device B
+        let defaultsA = LiveE2EInMemoryUserDefaults()
+        let defaultsB = LiveE2EInMemoryUserDefaults()
+        let storeA = SessionStore(baseDirectory: localRoot.appendingPathComponent("DeviceA", isDirectory: true))
+        let storeB = SessionStore(baseDirectory: localRoot.appendingPathComponent("DeviceB", isDirectory: true))
+        let bmA = SFTPBookmarkManager(defaults: defaultsA)
+        let bmB = SFTPBookmarkManager(defaults: defaultsB)
+        let tunA = SSHTunnelManager(baseDirectory: localRoot.appendingPathComponent("TunA", isDirectory: true))
+        let tunB = SSHTunnelManager(baseDirectory: localRoot.appendingPathComponent("TunB", isDirectory: true))
+        let batchA = BatchCommandTemplateStore(defaults: defaultsA)
+        let batchB = BatchCommandTemplateStore(defaults: defaultsB)
+
+        let managerA = iCloudSyncManager(
+            storageBackend: backendA,
+            sessionStore: storeA,
+            bookmarkManager: bmA,
+            tunnelManager: tunA,
+            batchTemplateStore: batchA,
+            conflictStrategy: .smartMerge,
+            deviceId: "live-device-a",
+            deviceName: "Live Mac A",
+            stateStorageURL: localRoot.appendingPathComponent("baselineA.json"),
+            userDefaults: defaultsA,
+            credentialStore: credentialStore
+        )
+        let managerB = iCloudSyncManager(
+            storageBackend: backendB,
+            sessionStore: storeB,
+            bookmarkManager: bmB,
+            tunnelManager: tunB,
+            batchTemplateStore: batchB,
+            conflictStrategy: .smartMerge,
+            deviceId: "live-device-b",
+            deviceName: "Live Mac B",
+            stateStorageURL: localRoot.appendingPathComponent("baselineB.json"),
+            userDefaults: defaultsB,
+            credentialStore: credentialStore
+        )
+
+        // 2. Device A populates sessions (with local proxyCommand), snippets, and folders -> push
+        let sharedHostA1 = Session(
+            name: "LiveSync-Core-A1",
+            host: "198.51.100.11",
+            port: 2222,
+            username: "ops",
+            authMethod: .agent,
+            folder: "SyncFolderA",
+            tags: ["core", "sync"],
+            proxyCommand: "ssh -W %h:%p bastion-a.local"
+        )
+        let snippetA1 = Snippet(title: "LiveSync Check A1", command: "uptime && df -h", category: "运维")
+        _ = storeA.createFolder(name: "SyncFolderA")
+        storeA.addSession(sharedHostA1)
+        storeA.addSnippet(snippetA1)
+
+        let pushResA = try await managerA.syncNow()
+        XCTAssertGreaterThanOrEqual(pushResA.totalSessionsCount, 1)
+
+        // Verify remote vault file exists and has chmod 600 permissions
+        let quotedVault = SFTPRemoteOperations.shellQuotedRemotePath(remoteVaultPath)
+        let permOut = try await probeClient.executeCommand(
+            "stat -c '%a' -- \(quotedVault) 2>/dev/null || stat -f '%Lp' -- \(quotedVault)"
+        )
+        XCTAssertEqual(permOut.trimmingCharacters(in: .whitespacesAndNewlines), "600", "Remote cloud vault must have 600 permissions")
+
+        // Verify cloud payload does NOT contain plaintext local proxyCommand
+        let rawCloudText = try await probeClient.executeCommand("cat -- \(quotedVault)")
+        XCTAssertTrue(rawCloudText.contains("LiveSync-Core-A1"))
+        XCTAssertFalse(rawCloudText.contains("bastion-a.local"), "Local proxyCommand must be stripped before cloud upload")
+
+        // 3. Device B pulls -> matches Device A sessions, snippets, and folders
+        _ = try await managerB.syncNow()
+        XCTAssertTrue(storeB.sessions.contains(where: { $0.id == sharedHostA1.id && $0.name == "LiveSync-Core-A1" }))
+        XCTAssertTrue(storeB.snippets.contains(where: { $0.id == snippetA1.id && $0.title == "LiveSync Check A1" }))
+        XCTAssertTrue(storeB.folders.contains("SyncFolderA"))
+        XCTAssertNil(storeB.sessions.first(where: { $0.id == sharedHostA1.id })?.proxyCommand)
+
+        // 4. Concurrent edits on Device A and Device B + local proxyCommand preservation on both devices
+        if var bCopyOfA1 = storeB.sessions.first(where: { $0.id == sharedHostA1.id }) {
+            bCopyOfA1.proxyCommand = "ssh -W %h:%p bastion-b.local"
+            bCopyOfA1.updatedAt = Date().addingTimeInterval(5)
+            storeB.updateSession(bCopyOfA1)
+        }
+        let hostA2 = Session(name: "LiveSync-Edge-A2", host: "198.51.100.12", port: 22, username: "deploy", authMethod: .agent, folder: "SyncFolderA")
+        let snippetA2 = Snippet(title: "LiveSync Check A2", command: "free -m", category: "运维")
+        storeA.addSession(hostA2)
+        storeA.addSnippet(snippetA2)
+
+        let hostB2 = Session(name: "LiveSync-DB-B2", host: "198.51.100.22", port: 5432, username: "dbadmin", authMethod: .agent, folder: "SyncFolderB")
+        _ = storeB.createFolder(name: "SyncFolderB")
+        storeB.addSession(hostB2)
+
+        // Device A pushes first (creates first .bak backup on overwrite)
+        _ = try await managerA.syncNow()
+        // Device B smart-merges concurrent edits (preserves A2 & B2 and keeps B's local proxyCommand)
+        _ = try await managerB.syncNow()
+        // Device A pulls back B's concurrent additions (keeps A's local proxyCommand)
+        _ = try await managerA.syncNow()
+
+        for (label, store, expectedProxy) in [
+            ("DeviceA", storeA, "ssh -W %h:%p bastion-a.local"),
+            ("DeviceB", storeB, "ssh -W %h:%p bastion-b.local")
+        ] {
+            let ids = Set(store.sessions.map(\.id))
+            XCTAssertTrue(ids.contains(sharedHostA1.id), "\(label) lost A1")
+            XCTAssertTrue(ids.contains(hostA2.id), "\(label) lost A2")
+            XCTAssertTrue(ids.contains(hostB2.id), "\(label) lost B2")
+            XCTAssertTrue(store.snippets.contains(where: { $0.id == snippetA1.id }), "\(label) lost snippet A1")
+            XCTAssertTrue(store.snippets.contains(where: { $0.id == snippetA2.id }), "\(label) lost snippet A2")
+            XCTAssertTrue(store.folders.contains("SyncFolderA"), "\(label) lost SyncFolderA")
+            XCTAssertTrue(store.folders.contains("SyncFolderB"), "\(label) lost SyncFolderB")
+            XCTAssertEqual(
+                store.sessions.first(where: { $0.id == sharedHostA1.id })?.proxyCommand,
+                expectedProxy,
+                "\(label) must preserve its device-local proxyCommand across Smart Merge"
+            )
+        }
+
+        // Verify remote atomic backup (.bak) exists with 600 permissions
+        let quotedBak = SFTPRemoteOperations.shellQuotedRemotePath("\(remoteVaultPath).bak")
+        let bakPerm = try await probeClient.executeCommand(
+            "test -f \(quotedBak) && (stat -c '%a' -- \(quotedBak) 2>/dev/null || stat -f '%Lp' -- \(quotedBak))"
+        )
+        XCTAssertEqual(bakPerm.trimmingCharacters(in: .whitespacesAndNewlines), "600", "Remote .bak backup must exist with 600 permissions")
+
+        await probeClient.disconnect()
     }
 }

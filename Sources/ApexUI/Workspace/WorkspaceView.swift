@@ -1215,6 +1215,9 @@ public struct WorkspaceView: View {
                 .help(isSFTPVisible ? "隐藏文件面板 (⌘⌥S)" : "显示文件面板 (⌘⌥S)")
             }
         }
+        ToolbarItem(placement: .primaryAction) {
+            WorkspaceSyncStatusToolbarHost()
+        }
     }
 
     private func dismissModalsOnLock() {

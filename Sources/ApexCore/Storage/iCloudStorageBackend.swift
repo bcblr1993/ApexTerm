@@ -1,6 +1,6 @@
 import Foundation
 
-/// Protocol abstracting storage persistence for iCloud documents (allowing isolated hermetic unit testing)
+/// Protocol abstracting storage persistence for cloud sync documents (iCloud Drive, SFTP, GitHub, and hermetic tests)
 public protocol iCloudStorageBackend: Sendable {
     func isCloudAvailable() -> Bool
     func isCloudAvailableAsync() async -> Bool
@@ -12,9 +12,21 @@ public protocol iCloudStorageBackend: Sendable {
 
     func readPayloadDataAsync() async throws -> Data?
     func writePayloadDataAsync(_ data: Data) async throws
+
+    var sourceType: SyncSourceType { get }
+    var backendDisplayName: String { get }
+    func testConnection() async -> SyncConnectionTestResult
+    @discardableResult
+    func backupCorruptedPayload(_ rawData: Data) async -> URL?
 }
 
+/// Multi-source alias for `iCloudStorageBackend`.
+public typealias CloudStorageBackend = iCloudStorageBackend
+
 public extension iCloudStorageBackend {
+    var sourceType: SyncSourceType { .iCloud }
+    var backendDisplayName: String { sourceType.displayName }
+
     func isCloudAvailableAsync() async -> Bool {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -45,6 +57,64 @@ public extension iCloudStorageBackend {
                     continuation.resume(throwing: error)
                 }
             }
+        }
+    }
+
+    func testConnection() async -> SyncConnectionTestResult {
+        let start = Date()
+        let available = await isCloudAvailableAsync()
+        let latencyMs = max(0, Int(Date().timeIntervalSince(start) * 1000))
+        if available {
+            return SyncConnectionTestResult(
+                isSuccess: true,
+                sourceType: sourceType,
+                message: "已连接 \(backendDisplayName)",
+                detail: cloudVaultURL()?.deletingLastPathComponent().path,
+                latencyMs: latencyMs
+            )
+        }
+        return SyncConnectionTestResult(
+            isSuccess: false,
+            sourceType: sourceType,
+            message: "\(backendDisplayName) 当前不可用",
+            detail: "请确认已登录 Apple ID 并开启 iCloud Drive 同步权限",
+            latencyMs: latencyMs
+        )
+    }
+
+    @discardableResult
+    func backupCorruptedPayload(_ rawData: Data) async -> URL? {
+        nil
+    }
+}
+
+private enum CloudCorruptedBackupWriter {
+    private static let lock = NSLock()
+    private static let formatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyyMMdd_HHmmss"
+        return f
+    }()
+
+    static func writeBackup(rawData: Data, in directory: URL, baseFileName: String) -> URL? {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        lock.lock()
+        let stamp = formatter.string(from: Date())
+        lock.unlock()
+        var candidate = directory.appendingPathComponent("\(baseFileName).corrupted.\(stamp)")
+        if fm.fileExists(atPath: candidate.path) {
+            let shortId = String(UUID().uuidString.prefix(8))
+            candidate = directory.appendingPathComponent("\(baseFileName).corrupted.\(stamp).\(shortId)")
+        }
+        do {
+            try rawData.write(to: candidate, options: .atomic)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: candidate.path)
+            return candidate
+        } catch {
+            ApexLog.sync.error("Failed to write corrupted cloud vault backup: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
+            return nil
         }
     }
 }
@@ -127,6 +197,13 @@ public final class FileSystemCloudStorageBackend: iCloudStorageBackend, @uncheck
             return nil
         }
         return modDate
+    }
+
+    @discardableResult
+    public func backupCorruptedPayload(_ rawData: Data) async -> URL? {
+        lock.withLock {
+            CloudCorruptedBackupWriter.writeBackup(rawData: rawData, in: cloudDirectory, baseFileName: fileName)
+        }
     }
 }
 
@@ -386,5 +463,13 @@ public final class UbiquityCloudStorageBackend: iCloudStorageBackend, @unchecked
             return nil
         }
         return modDate
+    }
+
+    @discardableResult
+    public func backupCorruptedPayload(_ rawData: Data) async -> URL? {
+        lock.withLock {
+            guard let container = activeContainerURL else { return nil }
+            return CloudCorruptedBackupWriter.writeBackup(rawData: rawData, in: container, baseFileName: fileName)
+        }
     }
 }

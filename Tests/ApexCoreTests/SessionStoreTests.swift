@@ -164,7 +164,7 @@ final class SessionStoreTests: XCTestCase {
     func testSFTPBookmarkManagerReplaceFiltersPresetsAndDuplicates() {
         let suite = "apexterm-bm-test-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { TestUserDefaultsCleanup.cleanup(suiteName: suite, defaults: defaults) }
 
         let manager = SFTPBookmarkManager(defaults: defaults)
         manager.replaceCustomBookmarks([

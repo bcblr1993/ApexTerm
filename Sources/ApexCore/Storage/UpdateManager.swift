@@ -217,6 +217,8 @@ public final class UpdateManager: ObservableObject {
             let (data, response) = try await fetch(request)
             
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+                ApexLog.update.warning("Update check HTTP non-2xx status: \(code, privacy: .public)")
                 self.isChecking = false
                 self.status = .failed("更新服务器返回错误，请稍后重试")
                 if shouldPrompt { self.isUpdateSheetPresented = true }
@@ -239,6 +241,7 @@ public final class UpdateManager: ObservableObject {
                 if shouldPrompt { self.isUpdateSheetPresented = true }
             }
         } catch {
+            ApexLog.update.error("Update check failed: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
             self.status = .failed(error.localizedDescription)
             if shouldPrompt { self.isUpdateSheetPresented = true }
         }
@@ -292,7 +295,7 @@ public final class UpdateManager: ObservableObject {
             }
             
             guard isDownloading else {
-                try? FileManager.default.removeItem(at: downloadedArchive)
+                Self.cleanupDownloadedArchive(at: downloadedArchive)
                 return
             }
             
@@ -324,7 +327,7 @@ public final class UpdateManager: ObservableObject {
                     }.value
                 }
             } catch {
-                try? FileManager.default.removeItem(at: downloadedArchive)
+                Self.cleanupDownloadedArchive(at: downloadedArchive)
                 throw error
             }
             
@@ -335,12 +338,12 @@ public final class UpdateManager: ObservableObject {
                     try extractor(downloadedArchive, rel.version)
                 }.value
             } catch {
-                try? FileManager.default.removeItem(at: downloadedArchive)
+                Self.cleanupDownloadedArchive(at: downloadedArchive)
                 throw error
             }
             
-            // Clean up temporary downloaded archive
-            try? FileManager.default.removeItem(at: downloadedArchive)
+            // Clean up temporary downloaded archive and its dedicated ApexTermDownload_* parent folder
+            Self.cleanupDownloadedArchive(at: downloadedArchive)
 
             if let sigValidator = self.signatureValidator {
                 do {
@@ -371,8 +374,20 @@ public final class UpdateManager: ObservableObject {
             if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
                 self.status = .updateAvailable(rel)
             } else {
+                ApexLog.update.error("In-app update processing failed: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
                 self.status = .failed("更新包处理失败: \(error.localizedDescription)")
             }
+        }
+    }
+
+    /// Removes the downloaded archive and, when placed inside a dedicated `ApexTermDownload_*`
+    /// temp directory, deletes that parent temp directory as well.
+    nonisolated public static func cleanupDownloadedArchive(at archiveURL: URL) {
+        let parent = archiveURL.deletingLastPathComponent()
+        if parent.lastPathComponent.hasPrefix("ApexTermDownload_") {
+            try? FileManager.default.removeItem(at: parent)
+        } else {
+            try? FileManager.default.removeItem(at: archiveURL)
         }
     }
     
@@ -824,7 +839,14 @@ public final class UpdateManager: ObservableObject {
         suggestedFilename: String,
         onProgress: @escaping @Sendable (Int64, Int64) -> Void
     ) async throws -> URL {
-        try await withCheckedThrowingContinuation { continuation in
+        guard isDownloading else {
+            throw CancellationError()
+        }
+        defer {
+            self.activeDownloadTask = nil
+            self.activeDownloadSession = nil
+        }
+        return try await withCheckedThrowingContinuation { continuation in
             let coordinator = DownloadCoordinator(
                 suggestedFilename: suggestedFilename,
                 onProgress: onProgress,
@@ -835,11 +857,15 @@ public final class UpdateManager: ObservableObject {
             config.timeoutIntervalForResource = 600.0
             let session = URLSession(configuration: config, delegate: coordinator, delegateQueue: nil)
             let task = session.downloadTask(with: url)
-            
-            Task { @MainActor in
-                self.activeDownloadSession = session
-                self.activeDownloadTask = task
+
+            // Assign synchronously on @MainActor before resuming so cancelUpdate() never races with task creation.
+            self.activeDownloadSession = session
+            self.activeDownloadTask = task
+            if self.isDownloading {
                 task.resume()
+            } else {
+                task.cancel()
+                session.invalidateAndCancel()
             }
         }
     }
@@ -916,6 +942,16 @@ public final class UpdateManager: ObservableObject {
             sha256SumsUrl: sha256SumsUrl
         )
     }
+    /// Validates HTTP status codes for downloaded update archives, rejecting non-2xx responses (e.g. 404 HTML pages).
+    nonisolated public static func validateDownloadResponse(_ response: URLResponse?) throws {
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw NSError(
+                domain: "UpdateManager",
+                code: 114,
+                userInfo: [NSLocalizedDescriptionKey: "更新包下载失败 (HTTP \(http.statusCode))"]
+            )
+        }
+    }
 }
 
 private final class DownloadCoordinator: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
@@ -924,6 +960,7 @@ private final class DownloadCoordinator: NSObject, URLSessionDownloadDelegate, @
     private var continuation: CheckedContinuation<URL, Error>?
     private let lock = NSLock()
     private var downloadedURL: URL?
+    private var validationError: Error?
     
     init(
         suggestedFilename: String,
@@ -950,6 +987,15 @@ private final class DownloadCoordinator: NSObject, URLSessionDownloadDelegate, @
         downloadTask: URLSessionDownloadTask,
         didFinishDownloadingTo location: URL
     ) {
+        do {
+            try UpdateManager.validateDownloadResponse(downloadTask.response)
+        } catch {
+            lock.lock()
+            self.validationError = error
+            lock.unlock()
+            return
+        }
+
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("ApexTermDownload_\(UUID().uuidString)")
         do {
@@ -965,6 +1011,7 @@ private final class DownloadCoordinator: NSObject, URLSessionDownloadDelegate, @
             self.downloadedURL = dest
             lock.unlock()
         } catch {
+            try? FileManager.default.removeItem(at: tempDir)
             lock.lock()
             let cont = self.continuation
             self.continuation = nil
@@ -981,14 +1028,15 @@ private final class DownloadCoordinator: NSObject, URLSessionDownloadDelegate, @
         lock.lock()
         let cont = self.continuation
         let url = self.downloadedURL
+        let valError = self.validationError
         self.continuation = nil
         lock.unlock()
         
         session.finishTasksAndInvalidate()
         
-        if let error = error {
+        if let error = error ?? valError {
             if let url = url {
-                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                UpdateManager.cleanupDownloadedArchive(at: url)
             }
             cont?.resume(throwing: error)
         } else if let url = url {

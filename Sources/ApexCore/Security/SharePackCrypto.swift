@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import CommonCrypto
+import Darwin
 import Security
 
 public extension Bundle {
@@ -305,15 +306,26 @@ public enum SharePackCrypto {
 
         switch envelope.protectionMode {
         case .zeroCredential:
+            guard envelope.encryptedPayload == nil, !envelope.header.includesCredentials else {
+                throw SharePackCryptoError.invalidEnvelope("零凭据分享包头部声明与载荷结构不一致。")
+            }
             guard let plainPack = envelope.plainPack else {
                 throw SharePackCryptoError.invalidEnvelope("零凭据分享包缺少会话数据。")
             }
+            let sanitizedPack = SessionBundleExporter.sanitizePack(plainPack)
+            guard envelope.header.sessionCount == sanitizedPack.sessions.count,
+                  envelope.header.tunnelCount == sanitizedPack.tunnels.count else {
+                throw SharePackCryptoError.invalidEnvelope("分享包头部计数与实际载荷不一致，文件可能已被篡改。")
+            }
             return SharePackSecretBundle(
-                pack: SessionBundleExporter.sanitizePack(plainPack),
+                pack: sanitizedPack,
                 credentials: SharePackCredentialPayload()
             )
 
         case .appSealed, .passphrase:
+            guard envelope.plainPack == nil else {
+                throw SharePackCryptoError.invalidEnvelope("加密分享包包含非预期的明文载荷。")
+            }
             guard let blob = envelope.encryptedPayload,
                   let salt = Data(base64Encoded: blob.saltBase64),
                   salt.count >= 8,
@@ -363,8 +375,16 @@ public enum SharePackCrypto {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             let decoded = try decoder.decode(SharePackSecretBundle.self, from: plaintext)
+            let sanitizedPack = SessionBundleExporter.sanitizePack(decoded.pack)
+            guard envelope.header.sessionCount == sanitizedPack.sessions.count,
+                  envelope.header.tunnelCount == sanitizedPack.tunnels.count else {
+                throw SharePackCryptoError.invalidEnvelope("分享包头部计数与加密载荷不一致，文件可能已被篡改。")
+            }
+            if !envelope.header.includesCredentials && decoded.credentials.hasAnySecret {
+                throw SharePackCryptoError.invalidEnvelope("分享包头部声称不含凭据，但加密载荷包含凭据数据。")
+            }
             return SharePackSecretBundle(
-                pack: SessionBundleExporter.sanitizePack(decoded.pack),
+                pack: sanitizedPack,
                 credentials: decoded.credentials
             )
         }
@@ -422,10 +442,10 @@ public enum SharePackCrypto {
         var derivedBytes = [UInt8](repeating: 0, count: 32)
         defer {
             passwordBytes.withUnsafeMutableBytes { buf in
-                if let base = buf.baseAddress { memset(base, 0, buf.count) }
+                if let base = buf.baseAddress { _ = memset_s(base, buf.count, 0, buf.count) }
             }
             derivedBytes.withUnsafeMutableBytes { buf in
-                if let base = buf.baseAddress { memset(base, 0, buf.count) }
+                if let base = buf.baseAddress { _ = memset_s(base, buf.count, 0, buf.count) }
             }
         }
 
@@ -468,7 +488,7 @@ public enum SharePackCrypto {
     private static func zeroData(_ data: inout Data) {
         data.withUnsafeMutableBytes { buf in
             if let base = buf.baseAddress {
-                memset(base, 0, buf.count)
+                _ = memset_s(base, buf.count, 0, buf.count)
             }
         }
         data = Data()

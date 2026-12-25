@@ -129,6 +129,7 @@ public final class KnownHostsManager: ObservableObject, @unchecked Sendable {
     private let lock = NSLock()
     private var lockedEntries: [KnownHostEntry] = []
     private var lockedConflicts: [KnownHostConflict] = []
+    private var publishGeneration: UInt64 = 0
 
     /// Thread-safe snapshot of parsed entries.
     public func currentEntries() -> [KnownHostEntry] {
@@ -144,22 +145,42 @@ public final class KnownHostsManager: ObservableObject, @unchecked Sendable {
         return lockedConflicts
     }
 
-    private func publishStateLocked(entries newEntries: [KnownHostEntry], conflicts newConflicts: [KnownHostConflict]) {
+    private func stageStateLocked(
+        entries newEntries: [KnownHostEntry],
+        conflicts newConflicts: [KnownHostConflict]
+    ) -> UInt64 {
         lockedEntries = newEntries
         lockedConflicts = newConflicts
-        if Thread.isMainThread {
-            self.entries = newEntries
-            self.conflicts = newConflicts
-        } else {
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.lock.lock()
-                let latestEntries = self.lockedEntries
-                let latestConflicts = self.lockedConflicts
-                self.lock.unlock()
+        publishGeneration &+= 1
+        return publishGeneration
+    }
+
+    /// Publishes `@Published` properties strictly AFTER `self.lock` has been released,
+    /// using a monotonic generation guard to prevent stale overwrites and re-entrant `NSLock` deadlocks.
+    private func publishStateUnlocked(
+        entries newEntries: [KnownHostEntry],
+        conflicts newConflicts: [KnownHostConflict],
+        generation: UInt64
+    ) {
+        let apply: @Sendable () -> Void = { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let currentGen = self.publishGeneration
+            let latestEntries = self.lockedEntries
+            let latestConflicts = self.lockedConflicts
+            self.lock.unlock()
+            if currentGen == generation {
+                self.entries = newEntries
+                self.conflicts = newConflicts
+            } else {
                 self.entries = latestEntries
                 self.conflicts = latestConflicts
             }
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
         }
     }
 
@@ -320,15 +341,31 @@ public final class KnownHostsManager: ObservableObject, @unchecked Sendable {
 
     /// Reloads `~/.ssh/known_hosts` from disk and updates `entries` and `conflicts`.
     public func reload() {
+        let stateToPublish: (entries: [KnownHostEntry], conflicts: [KnownHostConflict], generation: UInt64)
         lock.lock()
-        defer { lock.unlock() }
-        guard FileManager.default.fileExists(atPath: fileURL.path),
-              let content = try? String(contentsOf: fileURL, encoding: .utf8) else {
-            publishStateLocked(entries: [], conflicts: [])
-            return
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            do {
+                let content = try String(contentsOf: fileURL, encoding: .utf8)
+                let parsed = Self.parse(content: content)
+                let detected = Self.detectConflicts(in: parsed)
+                let gen = stageStateLocked(entries: parsed, conflicts: detected)
+                stateToPublish = (parsed, detected, gen)
+            } catch {
+                ApexLog.ssh.warning("Failed to read known_hosts: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
+                let gen = stageStateLocked(entries: [], conflicts: [])
+                stateToPublish = ([], [], gen)
+            }
+        } else {
+            let gen = stageStateLocked(entries: [], conflicts: [])
+            stateToPublish = ([], [], gen)
         }
-        let parsed = Self.parse(content: content)
-        publishStateLocked(entries: parsed, conflicts: Self.detectConflicts(in: parsed))
+        lock.unlock()
+
+        publishStateUnlocked(
+            entries: stateToPublish.entries,
+            conflicts: stateToPublish.conflicts,
+            generation: stateToPublish.generation
+        )
     }
 
     /// Backup file URL (`known_hosts.bak` in the same directory).
@@ -339,27 +376,41 @@ public final class KnownHostsManager: ObservableObject, @unchecked Sendable {
     /// Removes a specific `KnownHostEntry` by ID, writing an atomic `.bak` backup before saving.
     @discardableResult
     public func removeEntry(id: UUID) throws -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
+        var stateToPublish: (entries: [KnownHostEntry], conflicts: [KnownHostConflict], generation: UInt64)?
+        do {
+            lock.lock()
+            defer { lock.unlock() }
 
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return false }
-        let content = try String(contentsOf: fileURL, encoding: .utf8)
-        let currentEntries = Self.parse(content: content)
-        guard let target = lockedEntries.first(where: { $0.id == id }) ?? currentEntries.first(where: { $0.id == id }) else {
-            return false
+            guard FileManager.default.fileExists(atPath: fileURL.path) else { return false }
+            let content = try String(contentsOf: fileURL, encoding: .utf8)
+            let currentEntries = Self.parse(content: content)
+            guard let target = lockedEntries.first(where: { $0.id == id }) ?? currentEntries.first(where: { $0.id == id }) else {
+                return false
+            }
+
+            var lines = content.components(separatedBy: "\n")
+            let targetIndex = target.lineNumber - 1
+            if targetIndex >= 0 && targetIndex < lines.count && lines[targetIndex].trimmingCharacters(in: .whitespacesAndNewlines) == target.rawLine.trimmingCharacters(in: .whitespacesAndNewlines) {
+                lines.remove(at: targetIndex)
+            } else if let fallbackIdx = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines) == target.rawLine.trimmingCharacters(in: .whitespacesAndNewlines) }) {
+                lines.remove(at: fallbackIdx)
+            } else {
+                return false
+            }
+
+            stateToPublish = try writeUpdatedLinesLocked(lines, originalContent: content)
+        } catch {
+            ApexLog.ssh.error("Failed to remove known_hosts entry: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
+            throw error
         }
 
-        var lines = content.components(separatedBy: "\n")
-        let targetIndex = target.lineNumber - 1
-        if targetIndex >= 0 && targetIndex < lines.count && lines[targetIndex].trimmingCharacters(in: .whitespacesAndNewlines) == target.rawLine.trimmingCharacters(in: .whitespacesAndNewlines) {
-            lines.remove(at: targetIndex)
-        } else if let fallbackIdx = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines) == target.rawLine.trimmingCharacters(in: .whitespacesAndNewlines) }) {
-            lines.remove(at: fallbackIdx)
-        } else {
-            return false
+        if let stateToPublish {
+            publishStateUnlocked(
+                entries: stateToPublish.entries,
+                conflicts: stateToPublish.conflicts,
+                generation: stateToPublish.generation
+            )
         }
-
-        try writeUpdatedLinesLocked(lines, originalContent: content)
         return true
     }
 
@@ -367,79 +418,97 @@ public final class KnownHostsManager: ObservableObject, @unchecked Sendable {
     /// only the matching host token is removed from that line while preserving sibling hosts.
     @discardableResult
     public func removeEntries(matchingEndpoint host: String, port: Int = 22) throws -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return 0 }
-        let content = try String(contentsOf: fileURL, encoding: .utf8)
-        let lines = content.components(separatedBy: "\n")
-        var cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") && cleanHost.count > 2 {
-            cleanHost = String(cleanHost.dropFirst().dropLast())
-        }
-        guard !cleanHost.isEmpty else { return 0 }
-        let bracketed = "[\(cleanHost)]:\(port)"
-
-        var updatedLines: [String] = []
+        var stateToPublish: (entries: [KnownHostEntry], conflicts: [KnownHostConflict], generation: UInt64)?
         var modifiedCount = 0
 
-        for rawLine in lines {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else {
-                updatedLines.append(rawLine)
-                continue
-            }
+        do {
+            lock.lock()
+            defer { lock.unlock() }
 
-            let tokens = Self.tokenizeWhitespace(trimmed)
-            if tokens.first == "@cert-authority" || tokens.first == "@revoked" {
-                // Preserve trust authority and revoked-key security markers.
-                updatedLines.append(rawLine)
-                continue
+            guard FileManager.default.fileExists(atPath: fileURL.path) else { return 0 }
+            let content = try String(contentsOf: fileURL, encoding: .utf8)
+            let lines = content.components(separatedBy: "\n")
+            var cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if cleanHost.hasPrefix("[") && cleanHost.hasSuffix("]") && cleanHost.count > 2 {
+                cleanHost = String(cleanHost.dropFirst().dropLast())
             }
-            guard tokens.count >= 3 else {
-                updatedLines.append(rawLine)
-                continue
-            }
+            guard !cleanHost.isEmpty else { return 0 }
+            let bracketed = "[\(cleanHost)]:\(port)"
 
-            let hostPattern = tokens[0]
-            if hostPattern.hasPrefix("|1|") {
-                if Self.matchesHashedHostPattern(hostPattern, cleanHost: cleanHost, port: port) {
-                    modifiedCount += 1
-                } else {
+            var updatedLines: [String] = []
+
+            for rawLine in lines {
+                let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else {
                     updatedLines.append(rawLine)
+                    continue
                 }
-                continue
-            }
 
-            let individual = hostPattern.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-            let remaining = individual.filter { token in
-                let lower = token.lowercased()
-                if port == 22 {
-                    return lower != cleanHost && lower != bracketed
+                let tokens = Self.tokenizeWhitespace(trimmed)
+                if tokens.first == "@cert-authority" || tokens.first == "@revoked" {
+                    // Preserve trust authority and revoked-key security markers.
+                    updatedLines.append(rawLine)
+                    continue
+                }
+                guard tokens.count >= 3 else {
+                    updatedLines.append(rawLine)
+                    continue
+                }
+
+                let hostPattern = tokens[0]
+                if hostPattern.hasPrefix("|1|") {
+                    if Self.matchesHashedHostPattern(hostPattern, cleanHost: cleanHost, port: port) {
+                        modifiedCount += 1
+                    } else {
+                        updatedLines.append(rawLine)
+                    }
+                    continue
+                }
+
+                let individual = hostPattern.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                let remaining = individual.filter { token in
+                    let lower = token.lowercased()
+                    if port == 22 {
+                        return lower != cleanHost && lower != bracketed
+                    } else {
+                        return lower != bracketed
+                    }
+                }
+
+                if remaining.count == individual.count {
+                    updatedLines.append(rawLine)
                 } else {
-                    return lower != bracketed
+                    modifiedCount += 1
+                    if !remaining.isEmpty {
+                        var rebuiltTokens = tokens
+                        rebuiltTokens[0] = remaining.joined(separator: ",")
+                        updatedLines.append(rebuiltTokens.joined(separator: " "))
+                    }
                 }
             }
 
-            if remaining.count == individual.count {
-                updatedLines.append(rawLine)
-            } else {
-                modifiedCount += 1
-                if !remaining.isEmpty {
-                    var rebuiltTokens = tokens
-                    rebuiltTokens[0] = remaining.joined(separator: ",")
-                    updatedLines.append(rebuiltTokens.joined(separator: " "))
-                }
+            if modifiedCount > 0 {
+                stateToPublish = try writeUpdatedLinesLocked(updatedLines, originalContent: content)
             }
+        } catch {
+            ApexLog.ssh.error("Failed to remove known_hosts entries for endpoint: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
+            throw error
         }
 
-        if modifiedCount > 0 {
-            try writeUpdatedLinesLocked(updatedLines, originalContent: content)
+        if let stateToPublish {
+            publishStateUnlocked(
+                entries: stateToPublish.entries,
+                conflicts: stateToPublish.conflicts,
+                generation: stateToPublish.generation
+            )
         }
         return modifiedCount
     }
 
-    private func writeUpdatedLinesLocked(_ lines: [String], originalContent: String) throws {
+    private func writeUpdatedLinesLocked(
+        _ lines: [String],
+        originalContent: String
+    ) throws -> (entries: [KnownHostEntry], conflicts: [KnownHostConflict], generation: UInt64) {
         try FileManager.default.createDirectory(
             at: fileURL.deletingLastPathComponent(),
             withIntermediateDirectories: true,
@@ -450,7 +519,9 @@ public final class KnownHostsManager: ObservableObject, @unchecked Sendable {
         try newContent.write(to: fileURL, atomically: true, encoding: .utf8)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
         let parsed = Self.parse(content: newContent)
-        publishStateLocked(entries: parsed, conflicts: Self.detectConflicts(in: parsed))
+        let detected = Self.detectConflicts(in: parsed)
+        let generation = stageStateLocked(entries: parsed, conflicts: detected)
+        return (parsed, detected, generation)
     }
 
     /// Matches OpenSSH `HashKnownHosts` entries formatted as `|1|<base64_salt>|<base64_hmac_sha1>`.

@@ -54,7 +54,7 @@ final class FileAccessStoreTests: XCTestCase {
     private func withDefaults(_ body: (UserDefaults) throws -> Void) throws {
         let suite = "apexterm-file-access-tests-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { TestUserDefaultsCleanup.cleanup(suiteName: suite, defaults: defaults) }
         try body(defaults)
     }
 

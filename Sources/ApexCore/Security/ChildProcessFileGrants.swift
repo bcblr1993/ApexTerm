@@ -30,7 +30,10 @@ public struct ChildProcessAuthentication: Codable, Sendable {
         }
     }
 
+    private static let otpWordRegex = try? NSRegularExpression(pattern: #"\botp\b"#, options: [.caseInsensitive])
+
     /// Detects 2FA / TOTP / OTP prompts so stored login passwords are never sent as one-time codes.
+    /// Uses word-boundary matching for `otp` so hostnames like `hotspot.local` are not falsely flagged.
     public static func isTwoFactorPrompt(_ prompt: String) -> Bool {
         let lower = prompt.lowercased()
         let markers = [
@@ -41,10 +44,18 @@ public struct ChildProcessAuthentication: Codable, Sendable {
             "2fa",
             "totp",
             "passcode",
-            "duo ",
-            "otp"
+            "duo "
         ]
-        return markers.contains(where: { lower.contains($0) })
+        if markers.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        if let otpRegex = Self.otpWordRegex {
+            let range = NSRange(prompt.startIndex..<prompt.endIndex, in: prompt)
+            if otpRegex.firstMatch(in: prompt, options: [], range: range) != nil {
+                return true
+            }
+        }
+        return false
     }
 }
 
@@ -82,7 +93,14 @@ public struct ChildProcessGrantPayload: Codable, Sendable {
             let option = arguments[index]
             if optionsWithValues.contains(option) {
                 guard index + 1 < arguments.count else { throw CocoaError(.fileReadCorruptFile) }
-                if option == "-i" || option == "-F" { selected.insert(index + 1) }
+                if option == "-i" || option == "-F" {
+                    selected.insert(index + 1)
+                } else if option == "-o" {
+                    let optValLower = arguments[index + 1].lowercased()
+                    if optValLower.hasPrefix("certificatefile=") || optValLower.hasPrefix("identityfile=") {
+                        selected.insert(index + 1)
+                    }
+                }
                 index += 2
             } else { index += 1 }
         }
@@ -90,16 +108,46 @@ public struct ChildProcessGrantPayload: Codable, Sendable {
         return selected
     }
 
+    private static func rebaseSinglePath(_ path: String, using longestFirst: [(originalPath: String, url: URL)]) -> String {
+        guard path.hasPrefix("/") else { return path }
+        for grant in longestFirst {
+            let prefix = grant.originalPath.hasSuffix("/") ? grant.originalPath : grant.originalPath + "/"
+            if path == grant.originalPath { return grant.url.path }
+            if path.hasPrefix(prefix) {
+                return grant.url.appendingPathComponent(String(path.dropFirst(prefix.count))).path
+            }
+        }
+        return path
+    }
+
     public static func rebaseArguments(_ arguments: [String], using grants: [(originalPath: String, url: URL)],
                                        at localPathIndices: Set<Int>) -> [String] {
         let longestFirst = grants.sorted { $0.originalPath.count > $1.originalPath.count }
         return arguments.enumerated().map { index, argument in
-            guard localPathIndices.contains(index), argument.hasPrefix("/") else { return argument }
-            for grant in longestFirst {
-                let prefix = grant.originalPath.hasSuffix("/") ? grant.originalPath : grant.originalPath + "/"
-                if argument == grant.originalPath { return grant.url.path }
-                if argument.hasPrefix(prefix) {
-                    return grant.url.appendingPathComponent(String(argument.dropFirst(prefix.count))).path
+            guard localPathIndices.contains(index) else { return argument }
+            if argument.hasPrefix("/") {
+                return rebaseSinglePath(argument, using: longestFirst)
+            }
+            // Handle `-o CertificateFile=<path>` and `-o IdentityFile=<path>` (quoted or unquoted)
+            if let eqIdx = argument.firstIndex(of: "=") {
+                let key = String(argument[..<eqIdx])
+                let keyLower = key.lowercased()
+                if keyLower == "certificatefile" || keyLower == "identityfile" {
+                    let rawVal = String(argument[argument.index(after: eqIdx)...])
+                    let wasQuoted = rawVal.hasPrefix("\"") && rawVal.hasSuffix("\"") && rawVal.count >= 2
+                    let unquoted: String
+                    if wasQuoted {
+                        unquoted = String(rawVal.dropFirst().dropLast())
+                            .replacingOccurrences(of: "\\\"", with: "\"")
+                            .replacingOccurrences(of: "\\\\", with: "\\")
+                    } else {
+                        unquoted = rawVal
+                    }
+                    let rebased = rebaseSinglePath(unquoted, using: longestFirst)
+                    guard rebased != unquoted else { return argument }
+                    let needsQuote = wasQuoted || rebased.contains(where: { $0.isWhitespace || $0 == "\"" || $0 == "\\" })
+                    let formatted = needsQuote ? SandboxSSHEnvironment.quotedPath(rebased) : rebased
+                    return "\(key)=\(formatted)"
                 }
             }
             return argument
@@ -121,10 +169,16 @@ public final class ChildProcessFileGrants: @unchecked Sendable {
         let directory = Self.directory
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
-        let attributes = try FileManager.default.attributesOfItem(atPath: directory.path)
+        var attributes = try FileManager.default.attributesOfItem(atPath: directory.path)
         guard attributes[.type] as? FileAttributeType == .typeDirectory,
-              (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
-              ((attributes[.posixPermissions] as? NSNumber)?.intValue ?? 0o777) & 0o077 == 0 else {
+              (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid() else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        if ((attributes[.posixPermissions] as? NSNumber)?.intValue ?? 0o777) & 0o077 != 0 {
+            _ = chmod(directory.path, 0o700)
+            attributes = try FileManager.default.attributesOfItem(atPath: directory.path)
+        }
+        guard ((attributes[.posixPermissions] as? NSNumber)?.intValue ?? 0o777) & 0o077 == 0 else {
             throw CocoaError(.fileWriteNoPermission)
         }
         fileURL = directory.appendingPathComponent("grant-" + UUID().uuidString + ".json")
@@ -205,10 +259,17 @@ public enum SandboxSSHEnvironment {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
-        let attributes = try FileManager.default.attributesOfItem(atPath: dir.path)
+        var attributes = try FileManager.default.attributesOfItem(atPath: dir.path)
         guard attributes[.type] as? FileAttributeType == .typeDirectory,
-              (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
-              ((attributes[.posixPermissions] as? NSNumber)?.intValue ?? 0o777) & 0o077 == 0 else {
+              (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid() else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        // Repair owned directories that previously had broader permissions (e.g. 0o755)
+        if ((attributes[.posixPermissions] as? NSNumber)?.intValue ?? 0o777) & 0o077 != 0 {
+            _ = chmod(dir.path, 0o700)
+            attributes = try FileManager.default.attributesOfItem(atPath: dir.path)
+        }
+        guard ((attributes[.posixPermissions] as? NSNumber)?.intValue ?? 0o777) & 0o077 == 0 else {
             throw CocoaError(.fileWriteNoPermission)
         }
         let fd = open(knownHosts.path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -217,8 +278,14 @@ public enum SandboxSSHEnvironment {
         var info = stat()
         guard fstat(fd, &info) == 0,
               info.st_mode & S_IFMT == S_IFREG,
-              info.st_uid == getuid(),
-              info.st_mode & 0o077 == 0 else {
+              info.st_uid == getuid() else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        if info.st_mode & 0o077 != 0 {
+            _ = fchmod(fd, 0o600)
+            guard fstat(fd, &info) == 0 else { throw CocoaError(.fileWriteNoPermission) }
+        }
+        guard info.st_mode & 0o077 == 0 else {
             throw CocoaError(.fileWriteNoPermission)
         }
         return knownHosts

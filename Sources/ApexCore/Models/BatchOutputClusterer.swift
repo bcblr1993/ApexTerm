@@ -232,7 +232,7 @@ public enum BatchOutputClusterer {
         let clusters: [BatchOutputCluster] = sortedBuckets.enumerated().map { clusterIdx, bucket in
             let isBaseline = (clusterIdx == 0)
             let rep = bucket.hosts.first(where: \.isSucceeded) ?? bucket.hosts[0]
-            let diff = diffLines(baseline: baselineText, target: bucket.normalizedOutput)
+            let diff = isBaseline ? [] : diffLines(baseline: baselineText, target: bucket.normalizedOutput)
             return BatchOutputCluster(
                 id: isBaseline ? "baseline" : "drift-\(clusterIdx)",
                 isBaseline: isBaseline,
@@ -316,6 +316,18 @@ public enum BatchOutputClusterer {
 
     /// Computes line-level diff entries comparing `target` against `baseline`.
     public static func diffLines(baseline: String, target: String) -> [BatchOutputDiffLine] {
+        if baseline == target {
+            let lines = splitLinesForDiff(baseline)
+            return lines.enumerated().map { idx, text in
+                BatchOutputDiffLine(
+                    id: idx,
+                    kind: .unchanged,
+                    text: text,
+                    baselineLineNumber: idx + 1,
+                    targetLineNumber: idx + 1
+                )
+            }
+        }
         let baseLines = splitLinesForDiff(baseline)
         let targetLines = splitLinesForDiff(target)
         let difference = targetLines.difference(from: baseLines)

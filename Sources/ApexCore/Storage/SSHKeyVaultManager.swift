@@ -106,16 +106,17 @@ public final class SSHKeyVaultManager: ObservableObject {
     }
     
     public func loadKeys() {
-        guard let data = try? Data(contentsOf: vaultFileURL),
-              let decoded = try? JSONDecoder().decode([SSHKeyIdentity].self, from: data) else {
-            return
+        if case .loaded(let decoded) = CorruptFileQuarantine.loadJSON([SSHKeyIdentity].self, from: vaultFileURL) {
+            self.keys = decoded
         }
-        self.keys = decoded
     }
     
     public func saveKeys() {
-        if let data = try? JSONEncoder().encode(keys) {
-            try? data.write(to: vaultFileURL, options: .atomic)
+        do {
+            let data = try JSONEncoder().encode(keys)
+            try data.write(to: vaultFileURL, options: .atomic)
+        } catch {
+            ApexLog.keychain.error("Failed to save key_vault.json: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
         }
     }
     

@@ -95,6 +95,9 @@ public final class AppSettings: ObservableObject {
     private enum Keys {
         static let fontName = "settings.terminal.fontName"
         static let fontSize = "settings.terminal.fontSize"
+        static let ligaturesEnabled = "settings.terminal.ligaturesEnabled"
+        static let lineHeightMultiple = "settings.terminal.lineHeightMultiple"
+        static let environmentWatermarkEnabled = "settings.terminal.environmentWatermarkEnabled"
         static let cursorShape = "settings.terminal.cursorShape"
         static let isCursorBlinkEnabled = "settings.terminal.cursorBlink"
         // Global appearance starts white even if an older terminal-only preset was saved.
@@ -174,6 +177,29 @@ public final class AppSettings: ObservableObject {
     @Published public var fontSize: Double {
         didSet {
             defaults.set(fontSize, forKey: Keys.fontSize)
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        }
+    }
+    @Published public var ligaturesEnabled: Bool {
+        didSet {
+            defaults.set(ligaturesEnabled, forKey: Keys.ligaturesEnabled)
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        }
+    }
+    @Published public var lineHeightMultiple: Double {
+        didSet {
+            let clamped = min(max(lineHeightMultiple, 1.0), 1.5)
+            if clamped != lineHeightMultiple {
+                lineHeightMultiple = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Keys.lineHeightMultiple)
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        }
+    }
+    @Published public var environmentWatermarkEnabled: Bool {
+        didSet {
+            defaults.set(environmentWatermarkEnabled, forKey: Keys.environmentWatermarkEnabled)
             NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
         }
     }
@@ -353,6 +379,16 @@ public final class AppSettings: ObservableObject {
         self.fontName = defaults.string(forKey: Keys.fontName) ?? "SF Mono"
         let persistedFontSize = defaults.object(forKey: Keys.fontSize) != nil ? defaults.double(forKey: Keys.fontSize) : 13.0
         self.fontSize = persistedFontSize > 0 ? persistedFontSize : 13.0
+        self.ligaturesEnabled = defaults.object(forKey: Keys.ligaturesEnabled) != nil
+            ? defaults.bool(forKey: Keys.ligaturesEnabled)
+            : false
+        let persistedLineHeight = defaults.object(forKey: Keys.lineHeightMultiple) != nil
+            ? defaults.double(forKey: Keys.lineHeightMultiple)
+            : 1.0
+        self.lineHeightMultiple = min(max(persistedLineHeight, 1.0), 1.5)
+        self.environmentWatermarkEnabled = defaults.object(forKey: Keys.environmentWatermarkEnabled) != nil
+            ? defaults.bool(forKey: Keys.environmentWatermarkEnabled)
+            : true
         
         if let rawShape = defaults.string(forKey: Keys.cursorShape), let shape = TerminalCursorShape(rawValue: rawShape) {
             self.cursorShape = shape
@@ -497,6 +533,9 @@ public final class AppSettings: ObservableObject {
         
         fontName = "SF Mono"
         fontSize = 13.0
+        ligaturesEnabled = false
+        lineHeightMultiple = 1.0
+        environmentWatermarkEnabled = true
         cursorShape = .bar
         isCursorBlinkEnabled = true
         themePreset = .nativeLight

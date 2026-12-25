@@ -53,6 +53,130 @@ public struct SessionLogConfig: Codable, Sendable, Equatable {
     }
 }
 
+/// Stateful ANSI CSI/OSC/control-character stripper that maintains parser state across PTY chunks
+/// so escape sequences split across reads are stripped cleanly without leaking fragments.
+public struct ANSIStreamStripper: Sendable {
+    private enum State {
+        case ground
+        case escape
+        case csi(count: Int)
+        case osc(count: Int)
+        case oscEscape(count: Int)
+        case charset
+    }
+
+    private var state: State = .ground
+    private var pendingCR = false
+    private static let maxCSILength = 4096
+    private static let maxOSCLength = 16384
+
+    public init() {}
+
+    public mutating func process(_ text: String) -> String {
+        guard !text.isEmpty else { return "" }
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(text.unicodeScalars.count)
+
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if pendingCR {
+                pendingCR = false
+                if v == 0x0A {
+                    out.append(UnicodeScalar(0x0A))
+                    continue
+                } else {
+                    out.append(UnicodeScalar(0x0A))
+                }
+            }
+
+            switch state {
+            case .ground:
+                if v == 0x1B {
+                    state = .escape
+                } else if v == 0x0D {
+                    pendingCR = true
+                } else if v == 0x0A || v == 0x09 {
+                    out.append(scalar)
+                } else if (v <= 0x1F) || v == 0x7F {
+                    // Drop remaining non-printable C0/DEL control bytes
+                    continue
+                } else {
+                    out.append(scalar)
+                }
+
+            case .escape:
+                if v == 0x5B { // '[' CSI
+                    state = .csi(count: 0)
+                } else if v == 0x5D { // ']' OSC
+                    state = .osc(count: 0)
+                } else if v == 0x28 || v == 0x29 || v == 0x2A || v == 0x2B { // ()*+
+                    state = .charset
+                } else if Self.isSingleCharEscape(v) {
+                    state = .ground
+                } else {
+                    state = .ground
+                }
+
+            case .charset:
+                state = .ground
+
+            case .csi(let count):
+                if v >= 0x40 && v <= 0x7E {
+                    state = .ground
+                } else if count + 1 >= Self.maxCSILength {
+                    state = .ground
+                } else {
+                    state = .csi(count: count + 1)
+                }
+
+            case .osc(let count):
+                if v == 0x07 { // BEL terminates OSC
+                    state = .ground
+                } else if v == 0x1B {
+                    state = .oscEscape(count: count + 1)
+                } else if count + 1 >= Self.maxOSCLength {
+                    state = .ground
+                } else {
+                    state = .osc(count: count + 1)
+                }
+
+            case .oscEscape(let count):
+                if v == 0x5C { // '\' ST terminates OSC
+                    state = .ground
+                } else if v == 0x07 {
+                    state = .ground
+                } else if count + 1 >= Self.maxOSCLength {
+                    state = .ground
+                } else {
+                    state = .osc(count: count + 1)
+                }
+            }
+        }
+
+        return String(out)
+    }
+
+    public mutating func finish() -> String {
+        state = .ground
+        if pendingCR {
+            pendingCR = false
+            return "\n"
+        }
+        return ""
+    }
+
+    private static func isSingleCharEscape(_ v: UInt32) -> Bool {
+        switch v {
+        case 0x37, 0x38, 0x44, 0x45, 0x48, 0x4D, 0x4E, 0x4F,
+             0x50, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x3D, 0x3C,
+             0x3E, 0x63, 0x7E, 0x7D, 0x7C:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
 /// Stateful secret redactor scrubbing PEM blocks, Bearer/Authorization headers, and password prompts
 /// before audit log data is flushed to `0o600` disk files.
 public struct SessionLogRedactor: Sendable {
@@ -73,7 +197,7 @@ public struct SessionLogRedactor: Sendable {
         options: []
     )
     private static let authHeaderRegex = try? NSRegularExpression(
-        pattern: "(?i)(Authorization\\s*:\\s*)(?!\\[REDACTED\\]|Bearer\\s+\\[REDACTED\\])(?:(Basic|Token|Digest)\\s+[^\\r\\n\"']+|([^\\r\\n\"']+))",
+        pattern: "(?i)(Authorization\\s*:\\s*)(?!\\[REDACTED\\]|Bearer\\s+\\[REDACTED\\])((?:Basic|Token|Digest)\\s+[^\\r\\n\"']+|[^\\r\\n\"']+)",
         options: []
     )
     private static let passwordPromptRegex = try? NSRegularExpression(
@@ -88,18 +212,34 @@ public struct SessionLogRedactor: Sendable {
         pattern: "(https?|socks5h?)://([^:\\s/@]+):([^@\\s]+)@",
         options: []
     )
+    private static let rawAnsiTokenRegex = try? NSRegularExpression(
+        pattern: "\\x1B(?:\\[[0-?]*[ -/]*[@-~]|\\].*?(?:\\x07|\\x1B\\\\)|[()\\*+][0-9A-Za-z]|[78DEHMNOPVWXYZ=<>c~}|])",
+        options: []
+    )
 
-    /// Single-shot convenience redactor for complete log strings.
+    /// Single-shot convenience redactor for complete plain-text log strings.
     public static func redact(_ text: String) -> String {
         var redactor = SessionLogRedactor()
         return redactor.redactChunk(text) + redactor.flush()
     }
 
-    private var pendingLine: String = ""
-    private static let maxPendingLineChars = 8192
+    /// Single-shot convenience redactor for raw ANSI strings using an ANSI-stripped shadow mapping.
+    public static func redactRawAnsi(_ text: String) -> String {
+        var redactor = SessionLogRedactor()
+        return redactor.redactRawAnsiChunk(text) + redactor.flushRawAnsi()
+    }
 
-    /// Incrementally redacts a PTY text chunk while preserving PEM block state and buffering
-    /// incomplete lines across chunk boundaries so split secrets cannot bypass redaction.
+    private var pendingLine: String = ""
+    private var pendingRawLine: String = ""
+    private static let maxPendingLineChars = 8192
+    private static let maxPendingRawLineChars = 16384
+
+    public var hasPendingData: Bool {
+        !pendingLine.isEmpty || !pendingRawLine.isEmpty
+    }
+
+    /// Incrementally redacts a plain-text PTY chunk while holding incomplete lines until `\n`
+    /// (bounded by `maxPendingLineChars`) so arbitrary chunk splits cannot bypass secret redaction.
     public mutating func redactChunk(_ chunk: String) -> String {
         guard !chunk.isEmpty else { return chunk }
 
@@ -114,18 +254,12 @@ public struct SessionLogRedactor: Sendable {
             if trailingPart.isEmpty {
                 return completeOutput
             }
-            if !insidePEMBlock && !Self.couldStartSplitSecret(trailingPart) {
-                return completeOutput + processText(trailingPart)
-            }
             if trailingPart.count > Self.maxPendingLineChars {
                 return completeOutput + processText(trailingPart)
             }
             pendingLine = trailingPart
             return completeOutput
         } else {
-            if !insidePEMBlock && !Self.couldStartSplitSecret(combined) {
-                return processText(combined)
-            }
             if combined.count > Self.maxPendingLineChars {
                 return processText(combined)
             }
@@ -134,28 +268,193 @@ public struct SessionLogRedactor: Sendable {
         }
     }
 
-    private static func couldStartSplitSecret(_ fragment: String) -> Bool {
-        let lower = fragment.lowercased()
-        if lower.contains("-----") || lower.contains("://") || lower.contains("=") || lower.contains(":") {
-            return true
-        }
-        let keywords = ["begin", "end", "auth", "bearer", "pass", "token", "secret", "key", "pwd"]
-        for kw in keywords where lower.contains(kw) {
-            return true
-        }
-        // Hold short trailing '-' runs in case a PEM boundary "-----BEGIN" is split after '-'
-        if lower.hasSuffix("-") {
-            return true
-        }
-        return false
-    }
-
-    /// Flushes and redacts any trailing incomplete line buffered in `pendingLine`.
+    /// Flushes and redacts any trailing incomplete plain-text line buffered in `pendingLine`.
     public mutating func flush() -> String {
         guard !pendingLine.isEmpty else { return "" }
         let trailing = pendingLine
         pendingLine = ""
         return processText(trailing)
+    }
+
+    /// Incrementally redacts a `.rawAnsi` PTY chunk using an ANSI-stripped shadow mapping so
+    /// embedded SGR/CSI sequences between keywords and secrets cannot defeat redaction.
+    public mutating func redactRawAnsiChunk(_ chunk: String) -> String {
+        guard !chunk.isEmpty else { return chunk }
+
+        let combined = pendingRawLine + chunk
+        pendingRawLine = ""
+
+        if let lastNewlineIdx = combined.lastIndex(of: "\n") {
+            let splitIdx = combined.index(after: lastNewlineIdx)
+            let completePart = String(combined[..<splitIdx])
+            let trailingPart = String(combined[splitIdx...])
+            let completeOutput = processRawAnsiText(completePart)
+            if trailingPart.isEmpty {
+                return completeOutput
+            }
+            if trailingPart.count > Self.maxPendingRawLineChars {
+                return completeOutput + processRawAnsiText(trailingPart)
+            }
+            pendingRawLine = trailingPart
+            return completeOutput
+        } else {
+            if combined.count > Self.maxPendingRawLineChars {
+                return processRawAnsiText(combined)
+            }
+            pendingRawLine = combined
+            return ""
+        }
+    }
+
+    /// Flushes and redacts any trailing incomplete `.rawAnsi` line buffered in `pendingRawLine`.
+    public mutating func flushRawAnsi() -> String {
+        guard !pendingRawLine.isEmpty else { return "" }
+        let trailing = pendingRawLine
+        pendingRawLine = ""
+        return processRawAnsiText(trailing)
+    }
+
+    private mutating func processRawAnsiText(_ text: String) -> String {
+        guard !text.isEmpty else { return "" }
+        var output = ""
+        var cursor = text.startIndex
+        while cursor < text.endIndex {
+            let lineEnd: String.Index
+            if let nl = text[cursor...].firstIndex(of: "\n") {
+                lineEnd = text.index(after: nl)
+            } else {
+                lineEnd = text.endIndex
+            }
+            let rawLine = String(text[cursor..<lineEnd])
+            output += processRawAnsiLine(rawLine)
+            cursor = lineEnd
+        }
+        return output
+    }
+
+    private mutating func processRawAnsiLine(_ rawLine: String) -> String {
+        let (plain, utf16Map) = buildShadowMap(for: rawLine)
+        let plainFullRange = NSRange(plain.startIndex..<plain.endIndex, in: plain)
+
+        if insidePEMBlock {
+            if let endRegex = Self.pemEndRegex,
+               endRegex.firstMatch(in: plain, options: [], range: plainFullRange) != nil {
+                insidePEMBlock = false
+            }
+            return ""
+        }
+
+        if let beginRegex = Self.pemBeginRegex,
+           let beginMatch = beginRegex.firstMatch(in: plain, options: [], range: plainFullRange) {
+            var prefixRaw = ""
+            if beginMatch.range.location > 0, beginMatch.range.location < utf16Map.count {
+                let cutIdx = utf16Map[beginMatch.range.location].start
+                prefixRaw = redactRawAnsiLineSecrets(String(rawLine[..<cutIdx]))
+            }
+            insidePEMBlock = true
+            if let endRegex = Self.pemEndRegex,
+               endRegex.firstMatch(in: plain, options: [], range: plainFullRange) != nil {
+                insidePEMBlock = false
+            }
+            return prefixRaw + "[REDACTED PRIVATE KEY BLOCK]\n"
+        }
+
+        return redactRawAnsiLineSecrets(rawLine)
+    }
+
+    private func buildShadowMap(for raw: String) -> (plain: String, utf16ToRaw: [(start: String.Index, end: String.Index)]) {
+        var ansiRanges: [Range<String.Index>] = []
+        if let regex = Self.rawAnsiTokenRegex {
+            let fullRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
+            for match in regex.matches(in: raw, options: [], range: fullRange) {
+                if let r = Range(match.range, in: raw) {
+                    ansiRanges.append(r)
+                }
+            }
+        }
+
+        var plain = ""
+        plain.reserveCapacity(raw.count)
+        var map: [(start: String.Index, end: String.Index)] = []
+        map.reserveCapacity(raw.utf16.count)
+
+        var ansiIdx = 0
+        var idx = raw.startIndex
+        while idx < raw.endIndex {
+            if ansiIdx < ansiRanges.count && idx == ansiRanges[ansiIdx].lowerBound {
+                idx = ansiRanges[ansiIdx].upperBound
+                ansiIdx += 1
+                continue
+            }
+            let nextIdx = raw.index(after: idx)
+            let ch = raw[idx]
+            let chStr = String(ch)
+            plain.append(ch)
+            let unitCount = chStr.utf16.count
+            for _ in 0..<unitCount {
+                map.append((start: idx, end: nextIdx))
+            }
+            idx = nextIdx
+        }
+        return (plain, map)
+    }
+
+    private func redactRawAnsiLineSecrets(_ rawLine: String) -> String {
+        guard !rawLine.isEmpty else { return rawLine }
+        let (plain, map) = buildShadowMap(for: rawLine)
+        guard !plain.isEmpty, !map.isEmpty else { return rawLine }
+
+        let plainNSRange = NSRange(plain.startIndex..<plain.endIndex, in: plain)
+        var rawReplacements: [(range: Range<String.Index>, replacement: String)] = []
+
+        func collect(_ regex: NSRegularExpression?, group: Int, replacement: String) {
+            guard let regex else { return }
+            for match in regex.matches(in: plain, options: [], range: plainNSRange) {
+                guard group < match.numberOfRanges else { continue }
+                let ns = match.range(at: group)
+                guard ns.location != NSNotFound, ns.length > 0 else { continue }
+                let startOff = ns.location
+                let endOff = ns.location + ns.length - 1
+                guard startOff >= 0, endOff < map.count else { continue }
+                let rawRange = map[startOff].start..<map[endOff].end
+                rawReplacements.append((rawRange, replacement))
+            }
+        }
+
+        collect(Self.bearerRegex, group: 1, replacement: "[REDACTED]")
+        collect(Self.authHeaderRegex, group: 2, replacement: "[REDACTED]")
+        collect(Self.passwordPromptRegex, group: 2, replacement: " [REDACTED]")
+        collect(Self.inlineSecretAssignmentRegex, group: 2, replacement: "[REDACTED]")
+        collect(Self.inlineURLCredentialRegex, group: 3, replacement: "[REDACTED]")
+
+        guard !rawReplacements.isEmpty else { return rawLine }
+
+        // Sort ascending by lowerBound and coalesce overlapping spans
+        rawReplacements.sort { $0.range.lowerBound < $1.range.lowerBound }
+        var merged: [(range: Range<String.Index>, replacement: String)] = []
+        for item in rawReplacements {
+            if let last = merged.last, item.range.lowerBound <= last.range.upperBound {
+                let newUpper = max(last.range.upperBound, item.range.upperBound)
+                merged[merged.count - 1] = (last.range.lowerBound..<newUpper, last.replacement)
+            } else {
+                merged.append(item)
+            }
+        }
+
+        var result = ""
+        result.reserveCapacity(rawLine.count)
+        var cursor = rawLine.startIndex
+        for item in merged {
+            if cursor < item.range.lowerBound {
+                result += rawLine[cursor..<item.range.lowerBound]
+            }
+            result += item.replacement
+            cursor = item.range.upperBound
+        }
+        if cursor < rawLine.endIndex {
+            result += rawLine[cursor..<rawLine.endIndex]
+        }
+        return result
     }
 
     private mutating func processText(_ text: String) -> String {
@@ -239,7 +538,10 @@ public final class SessionLogger: @unchecked Sendable {
     private var isClosed = false
     private var _lastWriteError: String?
     private var utf8Decoder = UTF8StreamDecoder()
+    private var ansiStripper = ANSIStreamStripper()
     private var redactor = SessionLogRedactor()
+    private var pendingFlushWorkItem: DispatchWorkItem?
+    private static let idleFlushDelay: DispatchTimeInterval = .milliseconds(120)
     private static let ansiRegex = try? NSRegularExpression(
         pattern: "\\x1B(?:\\[[0-?]*[ -/]*[@-~]|\\].*?(?:\\x07|\\x1B\\\\)|[()\\*+][0-9A-Za-z]|[78DEHMNOPVWXYZ=<>c~}|])",
         options: []
@@ -368,28 +670,57 @@ public final class SessionLogger: @unchecked Sendable {
         guard !rawData.isEmpty else { return }
         queue.async { [weak self] in
             guard let self = self, !self.isClosed, let handle = self.fileHandle else { return }
-            
+            self.pendingFlushWorkItem?.cancel()
+            self.pendingFlushWorkItem = nil
+
             let dataToWrite: Data
             if self.config.format == .plainText {
                 let decoded = self.utf8Decoder.decode(rawData)
-                let cleaned = Self.stripANSI(from: decoded)
+                let cleaned = self.ansiStripper.process(decoded)
                 let finalString = self.config.redactSecrets ? self.redactor.redactChunk(cleaned) : cleaned
                 dataToWrite = Data(finalString.utf8)
             } else if self.config.redactSecrets {
                 let decoded = self.utf8Decoder.decode(rawData)
-                let finalString = self.redactor.redactChunk(decoded)
+                let finalString = self.redactor.redactRawAnsiChunk(decoded)
                 dataToWrite = Data(finalString.utf8)
             } else {
                 dataToWrite = rawData
             }
             
-            _ = self.writeLocked(dataToWrite, to: handle)
-            
-            // Rotate if exceeds threshold
-            let limitBytes = UInt64(max(1, self.config.maxFileSizeMB)) * 1024 * 1024
-            if self.currentFileSize >= limitBytes {
-                self.rotateLogFile()
+            if !dataToWrite.isEmpty {
+                _ = self.writeLocked(dataToWrite, to: handle)
+                self.rotateIfNeededLocked()
             }
+
+            if self.config.redactSecrets && self.redactor.hasPendingData {
+                self.scheduleIdleFlushLocked()
+            }
+        }
+    }
+
+    private func scheduleIdleFlushLocked() {
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, !self.isClosed, let handle = self.fileHandle else { return }
+            self.pendingFlushWorkItem = nil
+            let flushed: String
+            if self.config.format == .plainText {
+                flushed = self.redactor.flush()
+            } else {
+                flushed = self.redactor.flushRawAnsi()
+            }
+            if !flushed.isEmpty {
+                _ = self.writeLocked(Data(flushed.utf8), to: handle)
+                self.rotateIfNeededLocked()
+            }
+        }
+        pendingFlushWorkItem = item
+        queue.asyncAfter(deadline: .now() + Self.idleFlushDelay, execute: item)
+    }
+
+    private func rotateIfNeededLocked() {
+        let limitBytes = UInt64(max(1, self.config.maxFileSizeMB)) * 1024 * 1024
+        if self.currentFileSize >= limitBytes {
+            self.rotateLogFile()
         }
     }
     
@@ -423,16 +754,18 @@ public final class SessionLogger: @unchecked Sendable {
         queue.sync {
             guard !isClosed else { return }
             isClosed = true
+            pendingFlushWorkItem?.cancel()
+            pendingFlushWorkItem = nil
             if let handle = fileHandle {
                 if config.format == .plainText {
-                    let trailingRaw = Self.stripANSI(from: utf8Decoder.finish())
+                    let trailingRaw = ansiStripper.process(utf8Decoder.finish()) + ansiStripper.finish()
                     let trailing = config.redactSecrets ? (redactor.redactChunk(trailingRaw) + redactor.flush()) : trailingRaw
                     if !trailing.isEmpty, let trailingData = trailing.data(using: .utf8) {
                         _ = writeLocked(trailingData, to: handle)
                     }
                 } else if config.redactSecrets {
                     let trailingRaw = utf8Decoder.finish()
-                    let trailing = redactor.redactChunk(trailingRaw) + redactor.flush()
+                    let trailing = redactor.redactRawAnsiChunk(trailingRaw) + redactor.flushRawAnsi()
                     if !trailing.isEmpty, let trailingData = trailing.data(using: .utf8) {
                         _ = writeLocked(trailingData, to: handle)
                     }
@@ -449,19 +782,8 @@ public final class SessionLogger: @unchecked Sendable {
     
     /// Strips ANSI CSI sequences, OSC hyperlinks, and non-printable control bytes
     public static func stripANSI(from text: String) -> String {
-        var stripped = text
-        if let regex = ansiRegex {
-            let range = NSRange(location: 0, length: (stripped as NSString).length)
-            stripped = regex.stringByReplacingMatches(in: stripped, options: [], range: range, withTemplate: "")
-        }
-        
-        // Normalize line endings before removing remaining non-printable C0/DEL control bytes.
-        stripped = stripped.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-        if let ctrlRegex = controlCharRegex {
-            let range = NSRange(location: 0, length: (stripped as NSString).length)
-            stripped = ctrlRegex.stringByReplacingMatches(in: stripped, options: [], range: range, withTemplate: "")
-        }
-        return stripped
+        var stripper = ANSIStreamStripper()
+        return stripper.process(text) + stripper.finish()
     }
 }
 

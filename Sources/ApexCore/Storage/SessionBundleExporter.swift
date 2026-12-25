@@ -116,6 +116,16 @@ public enum SessionBundleExporter {
 
         copy.environmentVariables = SessionStartupHelper.sanitizeEnvironmentForCloud(copy.environmentVariables)
         copy.proxyCommand = SessionStartupHelper.sanitizeProxyCommand(copy.proxyCommand)
+        if let agentPath = copy.identityAgentPath?.trimmingCharacters(in: .whitespacesAndNewlines), !agentPath.isEmpty {
+            let lower = agentPath.lowercased()
+            copy.identityAgentPath = (lower == "none" || agentPath == "SSH_AUTH_SOCK") ? agentPath : portablePath(agentPath)
+        } else {
+            copy.identityAgentPath = nil
+        }
+        if let customOptions = copy.customSSHOptions {
+            let safeOpts = customOptions.compactMap { SSHArgumentBuilder.validateCustomSSHOption($0) }
+            copy.customSSHOptions = safeOpts.isEmpty ? nil : safeOpts
+        }
         return copy
     }
 
@@ -337,8 +347,21 @@ public enum SessionBundleExporter {
         ]
 
         func sanitizeConfigValue(_ raw: String) -> String {
-            raw.components(separatedBy: .newlines).joined(separator: " ")
+            raw
+                .replacingOccurrences(of: "\0", with: "")
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\r", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        func formatConfigPath(_ rawPath: String) -> String {
+            let clean = sanitizeConfigValue(rawPath)
+            guard !clean.isEmpty else { return "" }
+            if clean.contains(where: { $0.isWhitespace || $0 == "\"" || $0 == "\\" }) {
+                return SandboxSSHEnvironment.quotedPath(clean)
+            }
+            return clean
         }
 
         for session in remoteSessions {
@@ -350,6 +373,14 @@ public enum SessionBundleExporter {
                     lines.append("# Group: \(folder)")
                 }
             }
+            if let rawNotes = session.notes {
+                for noteLine in rawNotes.components(separatedBy: .newlines) {
+                    let cleanNote = sanitizeConfigValue(noteLine)
+                    if !cleanNote.isEmpty {
+                        lines.append("# Note: \(cleanNote)")
+                    }
+                }
+            }
             lines.append("Host \(alias)")
             lines.append("    HostName \(sanitizeConfigValue(session.host))")
             lines.append("    User \(sanitizeConfigValue(session.username))")
@@ -359,30 +390,61 @@ public enum SessionBundleExporter {
             case .privateKey(let keyRef, _):
                 let portable = portablePath(keyRef)
                 if !portable.isEmpty && (portable.hasPrefix("/") || portable.hasPrefix("~")) {
-                    lines.append("    IdentityFile \(portable)")
+                    lines.append("    IdentityFile \(formatConfigPath(portable))")
                 }
             case .certificate(let keyRef, let certPath, _):
                 let portableKey = portablePath(keyRef)
                 if !portableKey.isEmpty && (portableKey.hasPrefix("/") || portableKey.hasPrefix("~")) {
-                    lines.append("    IdentityFile \(portableKey)")
+                    lines.append("    IdentityFile \(formatConfigPath(portableKey))")
                 }
                 let portableCert = portablePath(certPath)
                 if !portableCert.isEmpty && (portableCert.hasPrefix("/") || portableCert.hasPrefix("~")) {
-                    lines.append("    CertificateFile \(portableCert)")
+                    lines.append("    CertificateFile \(formatConfigPath(portableCert))")
                 }
             case .password, .agent, .none:
                 break
             }
 
+            if let rawAgent = session.identityAgentPath {
+                let cleanAgent = sanitizeConfigValue(rawAgent)
+                if !cleanAgent.isEmpty {
+                    let lower = cleanAgent.lowercased()
+                    if lower == "none" || cleanAgent == "SSH_AUTH_SOCK" {
+                        lines.append("    IdentityAgent \(cleanAgent)")
+                    } else {
+                        lines.append("    IdentityAgent \(formatConfigPath(portablePath(cleanAgent)))")
+                    }
+                }
+            }
+
             if session.forwardAgent {
                 lines.append("    ForwardAgent yes")
+            }
+            if session.forwardX11 == true {
+                lines.append("    ForwardX11 yes")
             }
             if session.compression {
                 lines.append("    Compression yes")
             }
 
-            if let sanitizedProxy = SessionStartupHelper.sanitizeProxyCommand(session.proxyCommand), !sanitizedProxy.isEmpty {
-                lines.append("    ProxyCommand \(sanitizedProxy)")
+            if let customOptions = session.customSSHOptions {
+                for option in customOptions {
+                    if let validated = SSHArgumentBuilder.validateCustomSSHOption(option),
+                       let eqIdx = validated.firstIndex(of: "=") {
+                        let key = String(validated[..<eqIdx])
+                        let val = sanitizeConfigValue(String(validated[validated.index(after: eqIdx)...]))
+                        if !key.isEmpty && !val.isEmpty {
+                            lines.append("    \(key) \(val)")
+                        }
+                    }
+                }
+            }
+
+            if let sanitizedProxy = SessionStartupHelper.sanitizeProxyCommand(session.proxyCommand) {
+                let singleLineProxy = sanitizeConfigValue(sanitizedProxy)
+                if !singleLineProxy.isEmpty {
+                    lines.append("    ProxyCommand \(singleLineProxy)")
+                }
             } else {
                 let jumpChain = session.effectiveJumpServerChain
                 if !jumpChain.isEmpty {
@@ -390,9 +452,11 @@ public enum SessionBundleExporter {
                         if let jumpAlias = aliasBySessionId[jumpId] {
                             return jumpAlias
                         } else if let jumpSession = remoteSessions.first(where: { $0.id == jumpId }) {
+                            let cleanUser = sanitizeConfigValue(jumpSession.username)
+                            let cleanHost = sanitizeConfigValue(jumpSession.host)
                             return jumpSession.port == 22
-                                ? "\(jumpSession.username)@\(jumpSession.host)"
-                                : "\(jumpSession.username)@\(jumpSession.host):\(jumpSession.port)"
+                                ? "\(cleanUser)@\(cleanHost)"
+                                : "\(cleanUser)@\(cleanHost):\(jumpSession.port)"
                         }
                         return nil
                     }
@@ -405,7 +469,10 @@ public enum SessionBundleExporter {
             let safeEnvs = SessionStartupHelper.sanitizeEnvironmentForCloud(session.environmentVariables)
             for key in safeEnvs.keys.sorted() where SessionStartupHelper.isValidEnvKey(key) {
                 if let val = safeEnvs[key] {
-                    let escapedVal = val.replacingOccurrences(of: "\"", with: "\\\"")
+                    let singleLineVal = sanitizeConfigValue(val)
+                    let escapedVal = singleLineVal
+                        .replacingOccurrences(of: "\\", with: "\\\\")
+                        .replacingOccurrences(of: "\"", with: "\\\"")
                     lines.append("    SetEnv \(key)=\"\(escapedVal)\"")
                 }
             }
@@ -413,7 +480,7 @@ public enum SessionBundleExporter {
             if let startup = session.startupCommand?.trimmingCharacters(in: .whitespacesAndNewlines), !startup.isEmpty {
                 let singleLine = startup
                     .components(separatedBy: .newlines)
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .map { sanitizeConfigValue($0) }
                     .filter { !$0.isEmpty }
                     .joined(separator: "; ")
                 if !singleLine.isEmpty {

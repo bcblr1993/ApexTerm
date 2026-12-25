@@ -17,6 +17,9 @@ public struct SSHConfigHost: Identifiable, Sendable, Equatable, Hashable {
     public let explicitCompression: Bool?
     public let proxyCommand: String?
     public let proxyJump: [String]
+    public let identityAgent: String?
+    public let forwardX11: Bool
+    public let explicitForwardX11: Bool?
     
     public init(
         id: UUID = UUID(),
@@ -33,7 +36,10 @@ public struct SSHConfigHost: Identifiable, Sendable, Equatable, Hashable {
         explicitForwardAgent: Bool? = nil,
         explicitCompression: Bool? = nil,
         proxyCommand: String? = nil,
-        proxyJump: [String] = []
+        proxyJump: [String] = [],
+        identityAgent: String? = nil,
+        forwardX11: Bool = false,
+        explicitForwardX11: Bool? = nil
     ) {
         self.id = id
         self.hostPattern = hostPattern
@@ -50,6 +56,9 @@ public struct SSHConfigHost: Identifiable, Sendable, Equatable, Hashable {
         self.explicitCompression = explicitCompression
         self.proxyCommand = proxyCommand
         self.proxyJump = proxyJump
+        self.identityAgent = identityAgent
+        self.forwardX11 = forwardX11
+        self.explicitForwardX11 = explicitForwardX11
     }
     
     /// Converts this parsed config entry into a ready-to-use ApexTerm Session
@@ -78,6 +87,8 @@ public struct SSHConfigHost: Identifiable, Sendable, Equatable, Hashable {
             forwardAgent: forwardAgent,
             compression: compression,
             proxyCommand: proxyCommand,
+            identityAgentPath: identityAgent,
+            forwardX11: explicitForwardX11 ?? (forwardX11 ? true : nil),
             agentlessMonitorEnabled: true,
             sftpAutoSyncEnabled: true,
             startupCommand: remoteCommand,
@@ -134,6 +145,9 @@ public struct SSHConfigHost: Identifiable, Sendable, Equatable, Hashable {
             forwardAgent: explicitForwardAgent ?? (forwardAgent ? true : existing.forwardAgent),
             compression: explicitCompression ?? (compression ? true : existing.compression),
             proxyCommand: proxyCommand ?? existing.proxyCommand,
+            identityAgentPath: identityAgent ?? existing.identityAgentPath,
+            customSSHOptions: existing.customSSHOptions,
+            forwardX11: explicitForwardX11 ?? (forwardX11 ? true : existing.forwardX11),
             agentlessMonitorEnabled: existing.agentlessMonitorEnabled,
             sftpAutoSyncEnabled: existing.sftpAutoSyncEnabled,
             keepAliveIntervalSeconds: existing.keepAliveIntervalSeconds,
@@ -143,6 +157,7 @@ public struct SSHConfigHost: Identifiable, Sendable, Equatable, Hashable {
             environmentVariables: existing.environmentVariables,
             shellIntegrationEnabled: existing.shellIntegrationEnabled,
             tmuxSessionName: existing.tmuxSessionName,
+            notes: existing.notes,
             createdAt: existing.createdAt,
             lastConnectedAt: existing.lastConnectedAt,
             updatedAt: Date()
@@ -190,6 +205,8 @@ public final class SSHConfigParser: Sendable {
         var currentCompression: Bool? = nil
         var currentProxyCommand: String? = nil
         var currentProxyJump: [String] = []
+        var currentIdentityAgent: String? = nil
+        var currentForwardX11: Bool? = nil
         var portWasSet = false
         // `Match` blocks are conditional; their directives must not leak into the preceding Host.
         var insideMatchBlock = false
@@ -218,7 +235,10 @@ public final class SSHConfigParser: Sendable {
                     explicitForwardAgent: currentForwardAgent,
                     explicitCompression: currentCompression,
                     proxyCommand: currentProxyCommand,
-                    proxyJump: currentProxyJump
+                    proxyJump: currentProxyJump,
+                    identityAgent: currentIdentityAgent,
+                    forwardX11: currentForwardX11 ?? false,
+                    explicitForwardX11: currentForwardX11
                 )
                 results.append(entry)
             }
@@ -234,6 +254,8 @@ public final class SSHConfigParser: Sendable {
             currentCompression = nil
             currentProxyCommand = nil
             currentProxyJump = []
+            currentIdentityAgent = nil
+            currentForwardX11 = nil
             portWasSet = false
         }
         
@@ -351,6 +373,26 @@ public final class SSHConfigParser: Sendable {
                         .split(separator: ",")
                         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                         .filter { !$0.isEmpty }
+                }
+
+            case "identityagent":
+                if currentIdentityAgent == nil && !cleanValue.isEmpty {
+                    let lower = cleanValue.lowercased()
+                    if lower == "none" || cleanValue == "SSH_AUTH_SOCK" {
+                        currentIdentityAgent = cleanValue
+                    } else {
+                        currentIdentityAgent = (cleanValue as NSString).expandingTildeInPath
+                    }
+                }
+
+            case "forwardx11":
+                if currentForwardX11 == nil {
+                    let lower = cleanValue.lowercased()
+                    if ["yes", "true", "1"].contains(lower) {
+                        currentForwardX11 = true
+                    } else if ["no", "false", "0"].contains(lower) {
+                        currentForwardX11 = false
+                    }
                 }
                 
             default:

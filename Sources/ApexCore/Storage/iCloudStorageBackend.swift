@@ -3,6 +3,7 @@ import Foundation
 /// Protocol abstracting storage persistence for iCloud documents (allowing isolated hermetic unit testing)
 public protocol iCloudStorageBackend: Sendable {
     func isCloudAvailable() -> Bool
+    func isCloudAvailableAsync() async -> Bool
     func readPayloadData() throws -> Data?
     func writePayloadData(_ data: Data) throws
     func removePayloadData() throws
@@ -14,6 +15,14 @@ public protocol iCloudStorageBackend: Sendable {
 }
 
 public extension iCloudStorageBackend {
+    func isCloudAvailableAsync() async -> Bool {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: self.isCloudAvailable())
+            }
+        }
+    }
+
     func readPayloadDataAsync() async throws -> Data? {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -46,6 +55,8 @@ public final class FileSystemCloudStorageBackend: iCloudStorageBackend, @uncheck
     private let fileName = "cloud_vault.json"
     private let backupFileName = "cloud_vault.backup.json"
     private let lock = NSLock()
+    private let containerLock = NSLock()
+    private var cachedContainerURL: URL?
     
     public init(cloudDirectory: URL) {
         self.cloudDirectory = cloudDirectory
@@ -128,6 +139,8 @@ public final class UbiquityCloudStorageBackend: iCloudStorageBackend, @unchecked
     private let fileName = "cloud_vault.json"
     private let backupFileName = "cloud_vault.backup.json"
     private let lock = NSLock()
+    private let containerLock = NSLock()
+    private var cachedContainerURL: URL?
     
     public init(
         customContainerURL: URL? = nil,
@@ -157,18 +170,32 @@ public final class UbiquityCloudStorageBackend: iCloudStorageBackend, @unchecked
     }
     
     private var activeContainerURL: URL? {
+        containerLock.lock()
+        defer { containerLock.unlock() }
+
         if let customContainerURL {
             try? FileManager.default.createDirectory(at: customContainerURL, withIntermediateDirectories: true)
             var isDir: ObjCBool = false
             if FileManager.default.fileExists(atPath: customContainerURL.path, isDirectory: &isDir), isDir.boolValue {
+                cachedContainerURL = customContainerURL
                 return customContainerURL
             }
+            cachedContainerURL = nil
             return nil
+        }
+
+        if let cached = cachedContainerURL {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: cached.path, isDirectory: &isDir), isDir.boolValue {
+                return cached
+            }
+            cachedContainerURL = nil
         }
 
         if let ubiquity = FileManager.default.url(forUbiquityContainerIdentifier: nil) {
             let documents = ubiquity.appendingPathComponent("Documents", isDirectory: true)
             try? FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+            cachedContainerURL = documents
             return documents
         }
         
@@ -177,6 +204,7 @@ public final class UbiquityCloudStorageBackend: iCloudStorageBackend, @unchecked
             .appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs", isDirectory: true)
         if FileManager.default.fileExists(atPath: cloudDocsRoot.path) {
             try? FileManager.default.createDirectory(at: fallbackDirectory, withIntermediateDirectories: true)
+            cachedContainerURL = fallbackDirectory
             return fallbackDirectory
         }
         
@@ -185,6 +213,14 @@ public final class UbiquityCloudStorageBackend: iCloudStorageBackend, @unchecked
     
     public func isCloudAvailable() -> Bool {
         return activeContainerURL != nil
+    }
+
+    public func isCloudAvailableAsync() async -> Bool {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: self.isCloudAvailable())
+            }
+        }
     }
     
     public func cloudVaultURL() -> URL? {

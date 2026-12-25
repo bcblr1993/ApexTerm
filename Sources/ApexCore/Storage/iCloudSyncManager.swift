@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import Darwin
 
 /// Central manager orchestrating multi-device synchronization via iCloud Drive / Ubiquity Storage
 @MainActor
@@ -69,6 +71,7 @@ public final class iCloudSyncManager: ObservableObject {
     private var autoSyncTimer: Timer? = nil
     private var isSyncing = false
     private let encoder: JSONEncoder
+    private let compactEncoder: JSONEncoder
     private let decoder: JSONDecoder
     
     public init(
@@ -113,6 +116,11 @@ public final class iCloudSyncManager: ObservableObject {
         enc.dateEncodingStrategy = .iso8601
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         self.encoder = enc
+
+        let compact = JSONEncoder()
+        compact.dateEncodingStrategy = .iso8601
+        compact.outputFormatting = [.sortedKeys]
+        self.compactEncoder = compact
         
         let dec = JSONDecoder()
         dec.dateDecodingStrategy = .iso8601
@@ -131,46 +139,108 @@ public final class iCloudSyncManager: ObservableObject {
 
     // MARK: - Zero-Bundle & Security Sanitization
     
+    /// Sanitizes a single `Session` before cloud upload or baseline hashing so NO plaintext passwords,
+    /// raw private keys, or sensitive environment/proxy secrets ever leave the device.
+    public nonisolated static func sanitizeSessionForCloud(_ session: Session) -> Session {
+        var s = session
+        switch s.authMethod {
+        case .password(let keychainRef):
+            let safeRef = keychainRef.trimmingCharacters(in: .whitespacesAndNewlines)
+            if KeychainStore.isManagedReference(safeRef) {
+                s.authMethod = .password(keychainRef: safeRef)
+            } else {
+                s.authMethod = .password(keychainRef: "")
+            }
+        case .privateKey(let keychainRef, let passphraseRef):
+            let safeKeyRef = keychainRef.contains("PRIVATE KEY") ? "redacted_key_ref" : keychainRef
+            let safePassRef: String? = passphraseRef.flatMap { raw in
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                return KeychainStore.isManagedReference(trimmed) ? trimmed : nil
+            }
+            s.authMethod = .privateKey(keychainRef: safeKeyRef, passphraseRef: safePassRef)
+        case .certificate(let keychainRef, let certPath, let passphraseRef):
+            let safeKeyRef = keychainRef.contains("PRIVATE KEY") ? "redacted_key_ref" : keychainRef
+            let safeCertPath = certPath.contains("PRIVATE KEY") ? "redacted_cert_ref" : certPath
+            let safePassRef: String? = passphraseRef.flatMap { raw in
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                return KeychainStore.isManagedReference(trimmed) ? trimmed : nil
+            }
+            s.authMethod = .certificate(keychainRef: safeKeyRef, certificatePath: safeCertPath, passphraseRef: safePassRef)
+        default:
+            break
+        }
+        s.environmentVariables = SessionStartupHelper.sanitizeEnvironmentForCloud(s.environmentVariables)
+        s.proxyCommand = SessionStartupHelper.sanitizeProxyCommand(s.proxyCommand)
+        if let agentPath = s.identityAgentPath?.trimmingCharacters(in: .whitespacesAndNewlines), !agentPath.isEmpty {
+            let lower = agentPath.lowercased()
+            s.identityAgentPath = (lower == "none" || agentPath == "SSH_AUTH_SOCK")
+                ? agentPath
+                : SessionBundleExporter.portablePath(agentPath)
+        } else {
+            s.identityAgentPath = nil
+        }
+        if let customOpts = s.customSSHOptions {
+            let validOpts = customOpts.compactMap { SSHArgumentBuilder.validateCustomSSHOption($0) }
+            s.customSSHOptions = validOpts.isEmpty ? nil : validOpts
+        }
+        return s
+    }
+
+    /// Field-merges a winning remote `Session` onto a local `Session` while preserving local-only
+    /// secrets (`proxyCommand` credentials, sensitive `environmentVariables`, and local Keychain refs)
+    /// that were stripped or replaced with `<REDACTED>` during cloud sanitization.
+    public nonisolated static func mergeSessionPreservingLocalSecrets(local: Session, remote: Session) -> Session {
+        var merged = remote
+
+        // 1. Preserve local unredacted ProxyCommand when remote carries a sanitized/redacted counterpart
+        if let localProxy = local.proxyCommand, !localProxy.isEmpty {
+            if let remoteProxy = remote.proxyCommand {
+                let sanitizedLocal = SessionStartupHelper.sanitizeProxyCommand(localProxy)
+                if remoteProxy.contains("<REDACTED>") || sanitizedLocal == remoteProxy {
+                    merged.proxyCommand = localProxy
+                }
+            } else if localProxy.contains("PRIVATE KEY") {
+                merged.proxyCommand = localProxy
+            }
+        }
+
+        // 2. Preserve local sensitive environment variables stripped before cloud upload
+        var mergedEnv = remote.environmentVariables
+        for (key, value) in local.environmentVariables {
+            if SessionStartupHelper.isSensitiveEnvKey(key) || value.contains("PRIVATE KEY") {
+                if mergedEnv[key] == nil {
+                    mergedEnv[key] = value
+                }
+            }
+        }
+        merged.environmentVariables = mergedEnv
+
+        // 3. Preserve local auth references if remote contains empty/redacted placeholders
+        switch (local.authMethod, remote.authMethod) {
+        case (.password(let localRef), .password(let remoteRef)):
+            if remoteRef.isEmpty && !localRef.isEmpty {
+                merged.authMethod = .password(keychainRef: localRef)
+            }
+        case (.privateKey(let localKey, let localPass), .privateKey(let remoteKey, let remotePass)):
+            let finalKey = (remoteKey.isEmpty || remoteKey == "redacted_key_ref") ? localKey : remoteKey
+            let finalPass = remotePass ?? (finalKey == localKey ? localPass : nil)
+            merged.authMethod = .privateKey(keychainRef: finalKey, passphraseRef: finalPass)
+        case (.certificate(let localKey, let localCert, let localPass), .certificate(let remoteKey, let remoteCert, let remotePass)):
+            let finalKey = (remoteKey.isEmpty || remoteKey == "redacted_key_ref") ? localKey : remoteKey
+            let finalCert = (remoteCert.isEmpty || remoteCert == "redacted_cert_ref") ? localCert : remoteCert
+            let finalPass = remotePass ?? (finalKey == localKey ? localPass : nil)
+            merged.authMethod = .certificate(keychainRef: finalKey, certificatePath: finalCert, passphraseRef: finalPass)
+        default:
+            break
+        }
+
+        return merged
+    }
+
     /// Sanitizes sync payload to strictly ensure NO plaintext passwords or raw private keys are exported to the cloud
     public nonisolated static func sanitizeForCloud(payload: iCloudSyncPayload) -> iCloudSyncPayload {
         var sanitized = payload
-        var safeSessions: [Session] = []
-        
-        for var s in payload.sessions {
-            switch s.authMethod {
-            case .password(let keychainRef):
-                // Clear anything that is not a recognized Keychain reference (blocks single-token legacy passwords too).
-                let safeRef = keychainRef.trimmingCharacters(in: .whitespacesAndNewlines)
-                if KeychainStore.isManagedReference(safeRef) {
-                    s.authMethod = .password(keychainRef: safeRef)
-                } else {
-                    s.authMethod = .password(keychainRef: "")
-                }
-            case .privateKey(let keychainRef, let passphraseRef):
-                // Strip any raw private key PEM material and any non-managed legacy plaintext passphrase.
-                let safeKeyRef = keychainRef.contains("PRIVATE KEY") ? "redacted_key_ref" : keychainRef
-                let safePassRef: String? = passphraseRef.flatMap { raw in
-                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return KeychainStore.isManagedReference(trimmed) ? trimmed : nil
-                }
-                s.authMethod = .privateKey(keychainRef: safeKeyRef, passphraseRef: safePassRef)
-            case .certificate(let keychainRef, let certPath, let passphraseRef):
-                // Strip raw private key PEM material and any non-managed legacy plaintext passphrase.
-                let safeKeyRef = keychainRef.contains("PRIVATE KEY") ? "redacted_key_ref" : keychainRef
-                let safeCertPath = certPath.contains("PRIVATE KEY") ? "redacted_cert_ref" : certPath
-                let safePassRef: String? = passphraseRef.flatMap { raw in
-                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return KeychainStore.isManagedReference(trimmed) ? trimmed : nil
-                }
-                s.authMethod = .certificate(keychainRef: safeKeyRef, certificatePath: safeCertPath, passphraseRef: safePassRef)
-            default:
-                break
-            }
-            s.environmentVariables = SessionStartupHelper.sanitizeEnvironmentForCloud(s.environmentVariables)
-            s.proxyCommand = SessionStartupHelper.sanitizeProxyCommand(s.proxyCommand)
-            safeSessions.append(s)
-        }
-        sanitized.sessions = safeSessions
+        sanitized.sessions = payload.sessions.map { sanitizeSessionForCloud($0) }
         sanitized.batchCommandTemplates = payload.batchCommandTemplates.filter { !$0.isBuiltIn }
         return sanitized
     }
@@ -214,12 +284,12 @@ public final class iCloudSyncManager: ObservableObject {
 
     /// Computes a read-only preview diff between local state and remote iCloud vault without mutating either side.
     public func previewDiff() async throws -> iCloudSyncDiff {
-        guard storageBackend.isCloudAvailable() else {
+        guard await storageBackend.isCloudAvailableAsync() else {
             throw iCloudSyncError.cloudUnavailable("当前未检测到活跃的 iCloud 容器或 iCloud Drive 未登录")
         }
 
         let rawCloudData = try await storageBackend.readPayloadDataAsync()
-        let localSnapshot = buildLocalSnapshot(commitBaselineMutations: false)
+        let localSnapshot = buildLocalSnapshot()
 
         guard let data = rawCloudData else {
             return Self.computeDiff(local: localSnapshot.payload, remote: nil)
@@ -229,6 +299,7 @@ public final class iCloudSyncManager: ObservableObject {
         do {
             remotePayload = try decoder.decode(iCloudSyncPayload.self, from: data)
         } catch {
+            ApexLog.sync.error("Failed to decode remote iCloud vault during preview: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
             throw iCloudSyncError.payloadCorrupted("云端数据解码失败：\(error.localizedDescription)")
         }
         return Self.computeDiff(local: localSnapshot.payload, remote: remotePayload)
@@ -241,8 +312,9 @@ public final class iCloudSyncManager: ObservableObject {
         isSyncing = true
         defer { isSyncing = false }
 
-        guard storageBackend.isCloudAvailable() else {
+        guard await storageBackend.isCloudAvailableAsync() else {
             let err = iCloudSyncError.cloudUnavailable("当前未检测到活跃的 iCloud 容器或 iCloud Drive 未登录")
+            ApexLog.sync.warning("iCloud sync skipped: cloud storage unavailable")
             syncStatus = .unavailable(reason: err.localizedDescription)
             NotificationCenter.default.post(name: NSNotification.Name("iCloudSyncDidFail"), object: err)
             throw err
@@ -254,6 +326,7 @@ public final class iCloudSyncManager: ObservableObject {
         do {
             rawCloudData = try await storageBackend.readPayloadDataAsync()
         } catch let syncErr as iCloudSyncError {
+            ApexLog.sync.error("iCloud read failed: \(ApexLog.sanitize(syncErr.localizedDescription), privacy: .public)")
             if case .cloudDownloadingPlaceholder(let msg) = syncErr {
                 syncStatus = .unavailable(reason: msg)
             } else {
@@ -262,6 +335,7 @@ public final class iCloudSyncManager: ObservableObject {
             NotificationCenter.default.post(name: NSNotification.Name("iCloudSyncDidFail"), object: syncErr)
             throw syncErr
         } catch {
+            ApexLog.sync.error("iCloud read unexpected error: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
             let syncErr = iCloudSyncError.payloadCorrupted(error.localizedDescription)
             syncStatus = .error(syncErr.localizedDescription)
             NotificationCenter.default.post(name: NSNotification.Name("iCloudSyncDidFail"), object: syncErr)
@@ -276,23 +350,38 @@ public final class iCloudSyncManager: ObservableObject {
             do {
                 remotePayload = try decoder.decode(iCloudSyncPayload.self, from: data)
             } catch {
+                ApexLog.sync.error("Failed to decode remote iCloud payload: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
                 let err = iCloudSyncError.payloadCorrupted("云端数据解码失败：\(error.localizedDescription)")
                 syncStatus = .error(err.localizedDescription)
                 NotificationCenter.default.post(name: NSNotification.Name("iCloudSyncDidFail"), object: err)
                 throw err
             }
             
-            switch strategy {
-            case .smartMerge:
-                result = try await performSmartMerge(with: remotePayload)
-            case .overwriteCloud:
-                result = try await performForceUpload()
-            case .overwriteLocal:
-                result = try await performForceDownload(from: remotePayload)
+            do {
+                switch strategy {
+                case .smartMerge:
+                    result = try await performSmartMerge(with: remotePayload)
+                case .overwriteCloud:
+                    result = try await performForceUpload()
+                case .overwriteLocal:
+                    result = try await performForceDownload(from: remotePayload)
+                }
+            } catch {
+                ApexLog.sync.error("iCloud sync strategy failed: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
+                syncStatus = .error(error.localizedDescription)
+                NotificationCenter.default.post(name: NSNotification.Name("iCloudSyncDidFail"), object: error)
+                throw error
             }
         } else {
             // First time initialization: Upload local payload to cloud
-            result = try await performForceUpload()
+            do {
+                result = try await performForceUpload()
+            } catch {
+                ApexLog.sync.error("iCloud initial upload failed: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
+                syncStatus = .error(error.localizedDescription)
+                NotificationCenter.default.post(name: NSNotification.Name("iCloudSyncDidFail"), object: error)
+                throw error
+            }
         }
         
         lastSyncDate = result.timestamp
@@ -306,13 +395,14 @@ public final class iCloudSyncManager: ObservableObject {
     
     private func performForceUpload() async throws -> iCloudSyncResult {
         syncStatus = .syncing(step: "正在上传本地数据覆盖云端...")
-        let snapshot = buildLocalSnapshot(commitBaselineMutations: true)
+        let snapshot = buildLocalSnapshot()
         let localPayload = snapshot.payload
         let sanitized = Self.sanitizeForCloud(payload: localPayload)
         
         let data = try encoder.encode(sanitized)
         try await storageBackend.writePayloadDataAsync(data)
 
+        // Commit baseline ONLY after cloud write succeeds
         commitSyncedBaseline(payload: localPayload, itemUpdatedAt: localPayload.itemUpdatedAt ?? [:], tombstones: localPayload.deletedTombstones ?? [:], bookmarkTombstones: localPayload.deletedBookmarkPaths ?? [:])
         
         return iCloudSyncResult(
@@ -360,7 +450,7 @@ public final class iCloudSyncManager: ObservableObject {
     
     private func performSmartMerge(with remotePayload: iCloudSyncPayload) async throws -> iCloudSyncResult {
         syncStatus = .syncing(step: "正在双向合并多端会话与配置...")
-        let snapshot = buildLocalSnapshot(commitBaselineMutations: true)
+        let snapshot = buildLocalSnapshot()
         let outcome = Self.mergePayloads(
             local: snapshot.payload,
             remote: remotePayload,
@@ -368,6 +458,11 @@ public final class iCloudSyncManager: ObservableObject {
             deviceName: deviceName,
             appVersion: Self.resolvedAppVersion
         )
+
+        // Write combined sanitized payload to cloud FIRST; mutate local stores & baseline ONLY after cloud write succeeds.
+        let sanitized = Self.sanitizeForCloud(payload: outcome.mergedPayload)
+        let data = try encoder.encode(sanitized)
+        try await storageBackend.writePayloadDataAsync(data)
 
         // Apply merged results to local stores
         sessionStore.replaceAllSessions(outcome.mergedPayload.sessions)
@@ -377,11 +472,6 @@ public final class iCloudSyncManager: ObservableObject {
         tunnelManager.replaceAllTunnels(outcome.mergedPayload.tunnels)
         batchTemplateStore.replaceCustomTemplates(outcome.mergedPayload.batchCommandTemplates)
         sessionStore.replaceAllFolderRecords(outcome.mergedPayload.folders ?? [])
-        
-        // Write combined payload back to cloud off-MainActor
-        let sanitized = Self.sanitizeForCloud(payload: outcome.mergedPayload)
-        let data = try encoder.encode(sanitized)
-        try await storageBackend.writePayloadDataAsync(data)
 
         commitSyncedBaseline(
             payload: outcome.mergedPayload,
@@ -440,6 +530,8 @@ public final class iCloudSyncManager: ObservableObject {
         remoteTimestamp: (T) -> Date?,
         localTombstones: [UUID: Date],
         remoteTombstones: [UUID: Date],
+        areEquivalent: ((T, T) -> Bool)? = nil,
+        mergeRemoteWinner: ((T, T) -> T)? = nil,
         sort: (T, T) -> Bool
     ) -> (
         merged: [T],
@@ -483,11 +575,13 @@ public final class iCloudSyncManager: ObservableObject {
                     continue
                 }
 
-                if lItem == rItem {
+                let equivalent = areEquivalent?(lItem, rItem) ?? (lItem == rItem)
+                if equivalent {
                     merged.append(lItem)
                     if let t = newestItemTime { itemTimestamps[id] = t }
                 } else if let rt = rTime, (lTime == nil || rt > lTime!) {
-                    merged.append(rItem)
+                    let resolved = mergeRemoteWinner?(lItem, rItem) ?? rItem
+                    merged.append(resolved)
                     itemTimestamps[id] = rt
                     updatedFromRemote += 1
                 } else {
@@ -546,7 +640,7 @@ public final class iCloudSyncManager: ObservableObject {
         let remoteTombstones = remote.deletedTombstones ?? [:]
         let now = Date()
 
-        // 1. Sessions (honor explicit Session.updatedAt / itemUpdatedAt, fallback to createdAt/lastConnectedAt only if one side is edited)
+        // 1. Sessions (honor explicit Session.updatedAt / itemUpdatedAt; field-merge remote updates preserving local secrets)
         let sessionMerge = mergeUUIDEntities(
             localItems: local.sessions,
             remoteItems: remote.sessions,
@@ -554,6 +648,8 @@ public final class iCloudSyncManager: ObservableObject {
             remoteTimestamp: { effectiveSessionTimestamp($0, payload: remote) },
             localTombstones: localTombstones,
             remoteTombstones: remoteTombstones,
+            areEquivalent: { sanitizeSessionForCloud($0) == sanitizeSessionForCloud($1) },
+            mergeRemoteWinner: { mergeSessionPreservingLocalSecrets(local: $0, remote: $1) },
             sort: { $0.name < $1.name }
         )
 
@@ -817,7 +913,8 @@ public final class iCloudSyncManager: ObservableObject {
             titleOf: (T) -> String,
             subtitleOf: (T) -> String,
             localTimeOf: (T) -> Date?,
-            remoteTimeOf: (T) -> Date?
+            remoteTimeOf: (T) -> Date?,
+            areEquivalent: ((T, T) -> Bool)? = nil
         ) where T.ID == UUID {
             let localMap = Dictionary(localItems.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             let remoteMap = Dictionary(remoteItems.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -847,7 +944,7 @@ public final class iCloudSyncManager: ObservableObject {
                             localTimestamp: lt ?? lTomb,
                             remoteTimestamp: rt ?? rTomb
                         ))
-                    } else if l != r {
+                    } else if !(areEquivalent?(l, r) ?? (l == r)) {
                         let winner: iCloudSyncDiffSource = (rt != nil && (lt == nil || rt! > lt!)) ? .remote : .local
                         modified.append(iCloudSyncDiffItem(
                             id: "\(domain.rawValue)-mod-\(id.uuidString)",
@@ -929,7 +1026,8 @@ public final class iCloudSyncManager: ObservableObject {
             titleOf: \.name,
             subtitleOf: { "\($0.username)@\($0.host):\($0.port)" },
             localTimeOf: { effectiveSessionTimestamp($0, payload: local) },
-            remoteTimeOf: { effectiveSessionTimestamp($0, payload: remote) }
+            remoteTimeOf: { effectiveSessionTimestamp($0, payload: remote) },
+            areEquivalent: { sanitizeSessionForCloud($0) == sanitizeSessionForCloud($1) }
         )
         diffUUIDDomain(
             domain: .snippet,
@@ -1016,7 +1114,7 @@ public final class iCloudSyncManager: ObservableObject {
 
     // MARK: - Baseline Tracking & Local Snapshot
 
-    private func buildLocalSnapshot(commitBaselineMutations: Bool) -> (payload: iCloudSyncPayload, itemUpdatedAt: [UUID: Date]) {
+    private func buildLocalSnapshot() -> (payload: iCloudSyncPayload, itemUpdatedAt: [UUID: Date]) {
         let now = Date()
         var working = baselineState
 
@@ -1060,12 +1158,19 @@ public final class iCloudSyncManager: ObservableObject {
         }
 
         // Detect content edits vs baseline and stamp itemUpdatedAt
+        func hashChanged(id: UUID, newHash: String) -> Bool {
+            guard let existing = working.itemHashes[id] else { return true }
+            // Ignore one-time migration from legacy Base64 JSON digests to 64-char SHA-256 hex digests
+            guard Self.isSHA256HexDigest(existing) else { return false }
+            return existing != newHash
+        }
+
         var itemTimestamps = working.itemUpdatedAt
         for s in currentSessions {
-            let hash = itemDigest(s)
+            let hash = sessionDigest(s)
             if let explicit = s.updatedAt {
                 itemTimestamps[s.id] = max(itemTimestamps[s.id] ?? .distantPast, explicit)
-            } else if working.knownSessionIDs.contains(s.id), working.itemHashes[s.id] != hash {
+            } else if working.knownSessionIDs.contains(s.id), hashChanged(id: s.id, newHash: hash) {
                 itemTimestamps[s.id] = now
             }
             if working.deletedTombstones[s.id] != nil {
@@ -1074,42 +1179,34 @@ public final class iCloudSyncManager: ObservableObject {
                     working.deletedTombstones.removeValue(forKey: s.id)
                 }
             }
-            if commitBaselineMutations {
-                working.itemHashes[s.id] = hash
-            }
         }
         for snip in currentSnippets {
             let hash = itemDigest(snip)
-            if working.knownSnippetIDs.contains(snip.id), working.itemHashes[snip.id] != hash {
+            if working.knownSnippetIDs.contains(snip.id), hashChanged(id: snip.id, newHash: hash) {
                 itemTimestamps[snip.id] = now
             }
-            if commitBaselineMutations { working.itemHashes[snip.id] = hash }
         }
         for trig in currentTriggers {
             let hash = itemDigest(trig)
-            if working.knownTriggerIDs.contains(trig.id), working.itemHashes[trig.id] != hash {
+            if working.knownTriggerIDs.contains(trig.id), hashChanged(id: trig.id, newHash: hash) {
                 itemTimestamps[trig.id] = now
             }
-            if commitBaselineMutations { working.itemHashes[trig.id] = hash }
         }
         for tun in currentTunnels {
             let hash = itemDigest(tun)
-            if working.knownTunnelIDs.contains(tun.id), working.itemHashes[tun.id] != hash {
+            if working.knownTunnelIDs.contains(tun.id), hashChanged(id: tun.id, newHash: hash) {
                 itemTimestamps[tun.id] = now
             }
-            if commitBaselineMutations { working.itemHashes[tun.id] = hash }
         }
         for tpl in currentBatchTemplates {
             let hash = itemDigest(tpl)
             if let explicit = tpl.updatedAt {
                 itemTimestamps[tpl.id] = max(itemTimestamps[tpl.id] ?? .distantPast, explicit)
-            } else if working.knownBatchTemplateIDs.contains(tpl.id), working.itemHashes[tpl.id] != hash {
+            } else if working.knownBatchTemplateIDs.contains(tpl.id), hashChanged(id: tpl.id, newHash: hash) {
                 itemTimestamps[tpl.id] = now
             }
-            if commitBaselineMutations { working.itemHashes[tpl.id] = hash }
         }
         for folder in currentFolders {
-            let hash = itemDigest(folder)
             itemTimestamps[folder.id] = max(itemTimestamps[folder.id] ?? .distantPast, folder.updatedAt)
             if working.deletedTombstones[folder.id] != nil,
                let ts = itemTimestamps[folder.id],
@@ -1117,12 +1214,6 @@ public final class iCloudSyncManager: ObservableObject {
                ts > tomb {
                 working.deletedTombstones.removeValue(forKey: folder.id)
             }
-            if commitBaselineMutations { working.itemHashes[folder.id] = hash }
-        }
-
-        if commitBaselineMutations {
-            working.itemUpdatedAt = itemTimestamps
-            baselineState = working
         }
 
         let payload = iCloudSyncPayload(
@@ -1164,7 +1255,7 @@ public final class iCloudSyncManager: ObservableObject {
         baselineState.deletedBookmarkPaths = bookmarkTombstones
 
         var hashes: [UUID: String] = [:]
-        for s in sessionStore.sessions { hashes[s.id] = itemDigest(s) }
+        for s in sessionStore.sessions { hashes[s.id] = sessionDigest(s) }
         for snip in sessionStore.snippets { hashes[snip.id] = itemDigest(snip) }
         for trig in sessionStore.triggers { hashes[trig.id] = itemDigest(trig) }
         for tun in tunnelManager.tunnels { hashes[tun.id] = itemDigest(tun) }
@@ -1174,9 +1265,20 @@ public final class iCloudSyncManager: ObservableObject {
         saveBaselineState()
     }
 
+    private nonisolated static func isSHA256HexDigest(_ value: String) -> Bool {
+        value.count == 64 && value.unicodeScalars.allSatisfy {
+            ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f")
+        }
+    }
+
+    private func sessionDigest(_ session: Session) -> String {
+        itemDigest(Self.sanitizeSessionForCloud(session))
+    }
+
     private func itemDigest<T: Encodable>(_ value: T) -> String {
-        guard let data = try? encoder.encode(value) else { return "" }
-        return data.base64EncodedString()
+        guard let data = try? compactEncoder.encode(value) else { return "" }
+        let digest = SHA256.hash(data: data)
+        return digest.map { String(format: "%02x", $0) }.joined()
     }
 
     private func loadBaselineState() {
@@ -1190,10 +1292,36 @@ public final class iCloudSyncManager: ObservableObject {
 
     private func saveBaselineState() {
         guard let stateStorageURL,
-              let data = try? encoder.encode(baselineState) else {
+              let data = try? compactEncoder.encode(baselineState) else {
             return
         }
-        try? data.write(to: stateStorageURL, options: .atomic)
+        let dir = stateStorageURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tempURL = dir.appendingPathComponent(".\(stateStorageURL.lastPathComponent).\(UUID().uuidString).tmp")
+        let fd = open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            ApexLog.sync.error("Failed to create temp baseline file (errno=\(errno, privacy: .public))")
+            return
+        }
+        var renamed = false
+        defer {
+            if !renamed {
+                unlink(tempURL.path)
+            }
+        }
+        do {
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? handle.close() }
+            try handle.write(contentsOf: data)
+            if rename(tempURL.path, stateStorageURL.path) == 0 {
+                renamed = true
+                _ = chmod(stateStorageURL.path, 0o600)
+            } else {
+                ApexLog.sync.error("Failed to commit baseline file (errno=\(errno, privacy: .public))")
+            }
+        } catch {
+            ApexLog.sync.error("Failed to write baseline file: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
+        }
     }
     
     // MARK: - Auto-sync Timer

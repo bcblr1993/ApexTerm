@@ -73,7 +73,8 @@ public struct ProcessDetailItem: Identifiable, Codable, Sendable, Equatable, Has
     
     /// Formatted human-readable memory string (e.g. "128.5 MB")
     public var formattedRSS: String {
-        ByteCountFormatter.string(fromByteCount: Int64(rssBytes), countStyle: .memory)
+        let clamped = Int64(min(rssBytes, UInt64(Int64.max)))
+        return ByteCountFormatter.string(fromByteCount: clamped, countStyle: .memory)
     }
     
     /// Critical system processes that are strictly prohibited from killing to avoid crashing OS or SSH
@@ -254,13 +255,18 @@ public enum ProcessListParser {
                 comm = rawComm
             }
             
+            let (rssProduct, rssOverflow) = rssKB.multipliedReportingOverflow(by: 1024)
+            let rssBytes = rssOverflow ? UInt64.max : rssProduct
+            let (vszProduct, vszOverflow) = vszKB.multipliedReportingOverflow(by: 1024)
+            let vszBytes = vszOverflow ? UInt64.max : vszProduct
+
             let item = ProcessDetailItem(
                 pid: pid,
                 user: user,
                 cpuPercent: cpu,
                 memPercent: mem,
-                rssBytes: rssKB * 1024,
-                vszBytes: vszKB * 1024,
+                rssBytes: rssBytes,
+                vszBytes: vszBytes,
                 state: state,
                 command: comm,
                 fullCommandLine: args

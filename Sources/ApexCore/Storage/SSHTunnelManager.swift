@@ -137,6 +137,7 @@ public final class SSHTunnelManager: ObservableObject {
         var grants: ChildProcessFileGrants?
         var logSource: DispatchSourceFileSystemObject?
         var logPath: String?
+        var passwordFilePath: String?
         var logBuffer = Data()
     }
 
@@ -221,25 +222,29 @@ public final class SSHTunnelManager: ObservableObject {
     // MARK: - Persistence & CRUD
     
     public func loadTunnels() {
-        if let data = try? Data(contentsOf: tunnelsFileURL),
-           let decoded = try? JSONDecoder().decode([SSHTunnel].self, from: data) {
+        if case .loaded(let decoded) = CorruptFileQuarantine.loadJSON([SSHTunnel].self, from: tunnelsFileURL) {
             self.tunnels = decoded
         }
-        if let policyData = try? Data(contentsOf: policiesFileURL),
-           let decodedPolicies = try? JSONDecoder().decode([UUID: SSHTunnelPolicy].self, from: policyData) {
+        if case .loaded(let decodedPolicies) = CorruptFileQuarantine.loadJSON([UUID: SSHTunnelPolicy].self, from: policiesFileURL) {
             self.tunnelPolicies = decodedPolicies
         }
     }
     
     public func saveTunnels() {
-        if let data = try? JSONEncoder().encode(tunnels) {
-            try? data.write(to: tunnelsFileURL, options: .atomic)
+        do {
+            let data = try JSONEncoder().encode(tunnels)
+            try data.write(to: tunnelsFileURL, options: .atomic)
+        } catch {
+            ApexLog.ssh.error("Failed to save tunnels.json: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
         }
     }
 
     public func savePolicies() {
-        if let data = try? JSONEncoder().encode(tunnelPolicies) {
-            try? data.write(to: policiesFileURL, options: .atomic)
+        do {
+            let data = try JSONEncoder().encode(tunnelPolicies)
+            try data.write(to: policiesFileURL, options: .atomic)
+        } catch {
+            ApexLog.ssh.error("Failed to save tunnel_policies.json: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
         }
     }
 
@@ -443,10 +448,19 @@ public final class SSHTunnelManager: ObservableObject {
             resolvedJumpHops: effectiveHops
         ))
         
-        // Port & host
-        let destHost = SSHTunnel.formatForwardingHost(session.host)
+        // Port & host (positional user@host MUST NOT bracket IPv6 addresses unlike -L/-R/-D/-J)
+        let destHost = Self.formatPositionalHost(session.host)
         args.append(contentsOf: ["-p", "\(session.port)", "--", "\(session.username)@\(destHost)"])
         return args
+    }
+
+    /// Strips outer `[...]` brackets from IPv6 literals for positional `user@host` OpenSSH operands.
+    nonisolated public static func formatPositionalHost(_ host: String) -> String {
+        var cleaned = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("[") && cleaned.hasSuffix("]") && cleaned.count >= 2 {
+            cleaned = String(cleaned.dropFirst().dropLast())
+        }
+        return cleaned
     }
 
     nonisolated static func isTunnelLogLineReady(_ rawLine: String) -> Bool {
@@ -584,6 +598,66 @@ public final class SSHTunnelManager: ObservableObject {
         return args
     }
 
+    /// Builds `sshpass -f <0o600-file>` arguments so plaintext secrets are never exposed in process argv.
+    nonisolated public static func sshpassFileArguments(passwordFilePath: String, session: Session) -> [String] {
+        var args = ["-f", passwordFilePath]
+        if session.privateKeyPath != nil { args.append(contentsOf: ["-P", "passphrase"]) }
+        args.append("/usr/bin/ssh")
+        return args
+    }
+
+    /// Builds `sshpass -e` arguments (reading from `SSHPASS` env) as fallback when a secret cannot use `-f`.
+    nonisolated public static func sshpassEnvArguments(session: Session) -> [String] {
+        var args = ["-e"]
+        if session.privateKeyPath != nil { args.append(contentsOf: ["-P", "passphrase"]) }
+        args.append("/usr/bin/ssh")
+        return args
+    }
+
+    nonisolated private static func writePrivatePasswordFile(_ secret: String) -> String? {
+        guard !secret.contains("\n"), !secret.contains("\r"), !secret.contains("\0") else {
+            return nil
+        }
+        let path = FileManager.default.temporaryDirectory
+            .appendingPathComponent("apx-tun-pw-\(UUID().uuidString)")
+            .path
+        let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var bytes = Array((secret + "\n").utf8)
+        defer {
+            bytes.withUnsafeMutableBytes { buf in
+                if let base = buf.baseAddress {
+                    _ = memset_s(base, buf.count, 0, buf.count)
+                }
+            }
+        }
+        let written = bytes.withUnsafeBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return -1 }
+            return Darwin.write(fd, base, raw.count)
+        }
+        guard written == bytes.count else {
+            unlink(path)
+            return nil
+        }
+        return path
+    }
+
+    nonisolated private static func removePrivatePasswordFile(at path: String) {
+        if let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.intValue,
+           size > 0, size <= 65_536 {
+            let fd = open(path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC)
+            if fd >= 0 {
+                let zeros = [UInt8](repeating: 0, count: size)
+                _ = zeros.withUnsafeBytes { raw in
+                    raw.baseAddress.map { Darwin.write(fd, $0, raw.count) } ?? 0
+                }
+                Darwin.close(fd)
+            }
+        }
+        unlink(path)
+    }
+
     // MARK: - Lifecycle Management
     
     public func startTunnel(
@@ -697,14 +771,26 @@ public final class SSHTunnelManager: ObservableObject {
                 )
                 if let pw = password, !pw.isEmpty, let sshpass = sshpassPath, FileManager.default.isExecutableFile(atPath: sshpass) {
                     binaryPath = sshpass
-                    sshArgs = Self.sshpassArguments(secret: pw, session: session) + sshArgs
+                    if let pwFilePath = Self.writePrivatePasswordFile(pw) {
+                        resources.passwordFilePath = pwFilePath
+                        sshArgs = Self.sshpassFileArguments(passwordFilePath: pwFilePath, session: session) + sshArgs
+                    } else {
+                        var env = processEnvironment ?? ProcessInfo.processInfo.environment
+                        env["SSHPASS"] = pw
+                        processEnvironment = env
+                        sshArgs = Self.sshpassEnvArguments(session: session) + sshArgs
+                    }
                 }
             }
         } catch {
+            if let pwPath = resources.passwordFilePath {
+                Self.removePrivatePasswordFile(at: pwPath)
+            }
             if logFd >= 0 {
                 Darwin.close(logFd)
                 unlink(logPath)
             }
+            ApexLog.ssh.error("Failed to prepare tunnel command: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
             activeStates[id] = .failed(error.localizedDescription)
             throw error
         }
@@ -748,6 +834,7 @@ public final class SSHTunnelManager: ObservableObject {
         
         do {
             try process.run()
+            try? pipe.fileHandleForWriting.close()
             if logFd < 0 {
                 self.activeStates[id] = .active
             } else {
@@ -755,9 +842,11 @@ public final class SSHTunnelManager: ObservableObject {
             }
         } catch {
             pipe.fileHandleForReading.readabilityHandler = nil
+            try? pipe.fileHandleForWriting.close()
             cleanupTunnelResources(for: id)
             self.processes.removeValue(forKey: id)
             self.stderrPipes.removeValue(forKey: id)
+            ApexLog.ssh.error("Failed to launch tunnel process: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
             self.activeStates[id] = .failed(error.localizedDescription)
             throw SSHTunnelError.processStartFailed(error.localizedDescription)
         }
@@ -813,6 +902,9 @@ public final class SSHTunnelManager: ObservableObject {
         res.logSource?.cancel()
         if res.logSource == nil, let logPath = res.logPath {
             unlink(logPath)
+        }
+        if let pwPath = res.passwordFilePath {
+            Self.removePrivatePasswordFile(at: pwPath)
         }
         res.grants?.close()
         res.leases.forEach { $0.close() }
@@ -1053,7 +1145,7 @@ public final class SSHTunnelManager: ObservableObject {
 
         process.terminationHandler = { [weak manager] proc in
             pipe.fileHandleForReading.readabilityHandler = nil
-            let remaining = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
+            let remaining = Self.drainNonBlocking(fileDescriptor: pipe.fileHandleForReading.fileDescriptor, maxBytes: 8192)
             let stderrData = stderrBuffer.withLock { buf -> Data in
                 if !remaining.isEmpty {
                     buf.append(remaining)
@@ -1063,6 +1155,9 @@ public final class SSHTunnelManager: ObservableObject {
             }
             let procID = ObjectIdentifier(proc)
             let status = proc.terminationStatus
+            if status != 0 {
+                ApexLog.ssh.warning("SSH tunnel exited with status \(status, privacy: .public)")
+            }
             Task { @MainActor [weak manager] in
                 guard let manager, manager.processes[id].map(ObjectIdentifier.init) == procID else { return }
                 if logFd >= 0 {
@@ -1353,6 +1448,35 @@ public final class SSHTunnelManager: ObservableObject {
         try knownHostsManager.removeEntries(matchingEndpoint: host, port: port)
     }
 
+    /// Drains any buffered bytes from `fd` using `O_NONBLOCK` so inherited child write-ends
+    /// can never stall process termination handlers on a blocking `readToEnd()`.
+    nonisolated public static func drainNonBlocking(fileDescriptor fd: Int32, maxBytes: Int = 8192) -> Data {
+        guard fd >= 0, maxBytes > 0 else { return Data() }
+        let originalFlags = fcntl(fd, F_GETFL, 0)
+        if originalFlags >= 0 && (originalFlags & O_NONBLOCK) == 0 {
+            _ = fcntl(fd, F_SETFL, originalFlags | O_NONBLOCK)
+        }
+        defer {
+            if originalFlags >= 0 && (originalFlags & O_NONBLOCK) == 0 {
+                _ = fcntl(fd, F_SETFL, originalFlags)
+            }
+        }
+        var output = Data()
+        var chunk = [UInt8](repeating: 0, count: min(4096, maxBytes))
+        while output.count < maxBytes {
+            let remainingBudget = maxBytes - output.count
+            let n = Darwin.read(fd, &chunk, min(chunk.count, remainingBudget))
+            if n > 0 {
+                output.append(contentsOf: chunk.prefix(n))
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else {
+                break
+            }
+        }
+        return output
+    }
+
     nonisolated private static func terminateTunnelProcessTree(_ proc: Process) {
         guard proc.isRunning else { return }
         let pid = proc.processIdentifier
@@ -1360,22 +1484,27 @@ public final class SSHTunnelManager: ObservableObject {
             proc.terminate()
             return
         }
-        let children = childPIDs(of: pid)
-        for child in children.reversed() {
+        let initialChildren = childPIDs(of: pid)
+        for child in initialChildren.reversed() {
             kill(child, SIGTERM)
         }
         proc.terminate()
 
-        for _ in 0..<15 {
-            if !proc.isRunning {
-                return
+        // Offload grace-period reaping and SIGKILL escalation off @MainActor.
+        DispatchQueue.global(qos: .utility).async {
+            for _ in 0..<15 {
+                if !proc.isRunning {
+                    return
+                }
+                usleep(10_000)
             }
-            usleep(10_000)
+            guard proc.isRunning else { return }
+            let remainingChildren = childPIDs(of: pid)
+            for child in remainingChildren.reversed() {
+                kill(child, SIGKILL)
+            }
+            kill(pid, SIGKILL)
         }
-        for child in children.reversed() {
-            kill(child, SIGKILL)
-        }
-        kill(pid, SIGKILL)
     }
 
     nonisolated private static func childPIDs(of parent: pid_t) -> [pid_t] {

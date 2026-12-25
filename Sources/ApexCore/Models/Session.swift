@@ -117,6 +117,9 @@ public struct Session: Identifiable, Codable, Sendable, Equatable, Hashable {
     public var forwardAgent: Bool
     public var compression: Bool
     public var proxyCommand: String?
+    public var identityAgentPath: String?
+    public var customSSHOptions: [String]?
+    public var forwardX11: Bool?
 
     /// Ordered jump host IDs combining explicit `jumpServerChain` with legacy single `jumpServerId`.
     public var effectiveJumpServerChain: [UUID] {
@@ -139,6 +142,7 @@ public struct Session: Identifiable, Codable, Sendable, Equatable, Hashable {
     public var environmentVariables: [String: String]
     public var shellIntegrationEnabled: Bool?
     public var tmuxSessionName: String?
+    public var notes: String?
     
     // Timestamps
     public var createdAt: Date
@@ -153,10 +157,10 @@ public struct Session: Identifiable, Codable, Sendable, Equatable, Hashable {
     public enum CodingKeys: String, CodingKey {
         case id, name, host, port, username, authMethod, sessionType
         case folder, tags, colorHex, environmentTier, isPinned, jumpServerId, jumpServerChain
-        case forwardAgent, compression, proxyCommand
+        case forwardAgent, compression, proxyCommand, identityAgentPath, customSSHOptions, forwardX11
         case agentlessMonitorEnabled, sftpAutoSyncEnabled, keepAliveIntervalSeconds, terminalType
         case initialWorkingDirectory, startupCommand, environmentVariables
-        case shellIntegrationEnabled, tmuxSessionName
+        case shellIntegrationEnabled, tmuxSessionName, notes
         case createdAt, lastConnectedAt, updatedAt
     }
     
@@ -178,6 +182,9 @@ public struct Session: Identifiable, Codable, Sendable, Equatable, Hashable {
         forwardAgent: Bool = false,
         compression: Bool = false,
         proxyCommand: String? = nil,
+        identityAgentPath: String? = nil,
+        customSSHOptions: [String]? = nil,
+        forwardX11: Bool? = nil,
         agentlessMonitorEnabled: Bool = true,
         sftpAutoSyncEnabled: Bool = true,
         keepAliveIntervalSeconds: Int = 30,
@@ -187,6 +194,7 @@ public struct Session: Identifiable, Codable, Sendable, Equatable, Hashable {
         environmentVariables: [String: String] = [:],
         shellIntegrationEnabled: Bool? = nil,
         tmuxSessionName: String? = nil,
+        notes: String? = nil,
         createdAt: Date = Date(),
         lastConnectedAt: Date? = nil,
         updatedAt: Date? = nil
@@ -218,6 +226,17 @@ public struct Session: Identifiable, Codable, Sendable, Equatable, Hashable {
         self.compression = compression
         let cleanProxy = proxyCommand?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.proxyCommand = (cleanProxy?.isEmpty == true) ? nil : cleanProxy
+        let cleanIdentityAgent = identityAgentPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.identityAgentPath = (cleanIdentityAgent?.isEmpty == true) ? nil : cleanIdentityAgent
+        if let rawOptions = customSSHOptions {
+            let cleanedOptions = rawOptions
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            self.customSSHOptions = cleanedOptions.isEmpty ? nil : cleanedOptions
+        } else {
+            self.customSSHOptions = nil
+        }
+        self.forwardX11 = forwardX11
         self.agentlessMonitorEnabled = agentlessMonitorEnabled
         self.sftpAutoSyncEnabled = sftpAutoSyncEnabled
         self.keepAliveIntervalSeconds = keepAliveIntervalSeconds
@@ -228,6 +247,11 @@ public struct Session: Identifiable, Codable, Sendable, Equatable, Hashable {
         self.shellIntegrationEnabled = shellIntegrationEnabled
         let cleanTmux = tmuxSessionName?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.tmuxSessionName = (cleanTmux?.isEmpty == true) ? nil : cleanTmux
+        if let rawNotes = notes, !rawNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            self.notes = rawNotes
+        } else {
+            self.notes = nil
+        }
         self.createdAt = createdAt
         self.lastConnectedAt = lastConnectedAt
         self.updatedAt = updatedAt
@@ -267,6 +291,17 @@ public struct Session: Identifiable, Codable, Sendable, Equatable, Hashable {
         self.compression = try container.decodeIfPresent(Bool.self, forKey: .compression) ?? false
         let rawProxy = try container.decodeIfPresent(String.self, forKey: .proxyCommand)?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.proxyCommand = (rawProxy?.isEmpty == true) ? nil : rawProxy
+        let rawIdentityAgent = try container.decodeIfPresent(String.self, forKey: .identityAgentPath)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.identityAgentPath = (rawIdentityAgent?.isEmpty == true) ? nil : rawIdentityAgent
+        if let rawCustomOptions = try container.decodeIfPresent([String].self, forKey: .customSSHOptions) {
+            let cleaned = rawCustomOptions
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            self.customSSHOptions = cleaned.isEmpty ? nil : cleaned
+        } else {
+            self.customSSHOptions = nil
+        }
+        self.forwardX11 = try container.decodeIfPresent(Bool.self, forKey: .forwardX11)
         self.agentlessMonitorEnabled = try container.decodeIfPresent(Bool.self, forKey: .agentlessMonitorEnabled) ?? true
         self.sftpAutoSyncEnabled = try container.decodeIfPresent(Bool.self, forKey: .sftpAutoSyncEnabled) ?? true
         self.keepAliveIntervalSeconds = try container.decodeIfPresent(Int.self, forKey: .keepAliveIntervalSeconds) ?? 30
@@ -279,6 +314,12 @@ public struct Session: Identifiable, Codable, Sendable, Equatable, Hashable {
         self.shellIntegrationEnabled = try container.decodeIfPresent(Bool.self, forKey: .shellIntegrationEnabled)
         let rawTmux = try container.decodeIfPresent(String.self, forKey: .tmuxSessionName)?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.tmuxSessionName = (rawTmux?.isEmpty == true) ? nil : rawTmux
+        if let rawNotes = try container.decodeIfPresent(String.self, forKey: .notes),
+           !rawNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            self.notes = rawNotes
+        } else {
+            self.notes = nil
+        }
         self.createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         self.lastConnectedAt = try container.decodeIfPresent(Date.self, forKey: .lastConnectedAt)
         self.updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt)
@@ -311,6 +352,11 @@ public struct Session: Identifiable, Codable, Sendable, Equatable, Hashable {
             try container.encode(compression, forKey: .compression)
         }
         try container.encodeIfPresent(proxyCommand, forKey: .proxyCommand)
+        try container.encodeIfPresent(identityAgentPath, forKey: .identityAgentPath)
+        if let customSSHOptions, !customSSHOptions.isEmpty {
+            try container.encode(customSSHOptions, forKey: .customSSHOptions)
+        }
+        try container.encodeIfPresent(forwardX11, forKey: .forwardX11)
         try container.encode(agentlessMonitorEnabled, forKey: .agentlessMonitorEnabled)
         try container.encode(sftpAutoSyncEnabled, forKey: .sftpAutoSyncEnabled)
         try container.encode(keepAliveIntervalSeconds, forKey: .keepAliveIntervalSeconds)
@@ -322,6 +368,7 @@ public struct Session: Identifiable, Codable, Sendable, Equatable, Hashable {
         }
         try container.encodeIfPresent(shellIntegrationEnabled, forKey: .shellIntegrationEnabled)
         try container.encodeIfPresent(tmuxSessionName, forKey: .tmuxSessionName)
+        try container.encodeIfPresent(notes, forKey: .notes)
         try container.encode(createdAt, forKey: .createdAt)
         try container.encodeIfPresent(lastConnectedAt, forKey: .lastConnectedAt)
         try container.encodeIfPresent(updatedAt, forKey: .updatedAt)

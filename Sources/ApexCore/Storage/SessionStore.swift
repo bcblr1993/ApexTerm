@@ -81,6 +81,10 @@ public final class SessionStore: ObservableObject {
     
     private let fileManager = FileManager.default
     private let baseDirectory: URL
+    private var sessionsQuarantinedOnLoad = false
+    private var snippetsQuarantinedOnLoad = false
+    private var triggersQuarantinedOnLoad = false
+    private var foldersQuarantinedOnLoad = false
     
     public init(baseDirectory: URL? = nil) {
         if let baseDirectory = baseDirectory {
@@ -93,13 +97,17 @@ public final class SessionStore: ObservableObject {
         try? fileManager.createDirectory(at: self.baseDirectory, withIntermediateDirectories: true)
         loadAll()
         
-        if snippets.isEmpty {
+        if snippets.isEmpty && !snippetsQuarantinedOnLoad {
             self.snippets = Snippet.defaultCuratedSnippets
-            saveAll()
+            saveSnippets()
         }
         
-        if triggers.isEmpty {
+        if triggers.isEmpty && !triggersQuarantinedOnLoad {
             seedDefaultTriggers()
+        }
+
+        if baseDirectory == nil && !Self.isRunningUnderXCTest && !sessionsQuarantinedOnLoad {
+            _ = pruneStaleRemotePathDefaults()
         }
     }
 
@@ -146,52 +154,110 @@ public final class SessionStore: ObservableObject {
     }
     
     public func loadAll() {
-        if let data = try? Data(contentsOf: sessionsFileURL),
-           let decoded = try? JSONDecoder().decode([Session].self, from: data) {
+        sessionsQuarantinedOnLoad = false
+        snippetsQuarantinedOnLoad = false
+        triggersQuarantinedOnLoad = false
+        foldersQuarantinedOnLoad = false
+
+        switch CorruptFileQuarantine.loadJSON([Session].self, from: sessionsFileURL) {
+        case .loaded(let decoded):
             self.sessions = decoded
+        case .quarantined:
+            sessionsQuarantinedOnLoad = true
+            self.sessions = []
+        case .missingOrEmpty:
+            break
         }
         
-        if let data = try? Data(contentsOf: snippetsFileURL),
-           let decoded = try? JSONDecoder().decode([Snippet].self, from: data) {
+        switch CorruptFileQuarantine.loadJSON([Snippet].self, from: snippetsFileURL) {
+        case .loaded(let decoded):
             self.snippets = decoded
+        case .quarantined:
+            snippetsQuarantinedOnLoad = true
+            self.snippets = []
+        case .missingOrEmpty:
+            break
         }
         
-        if let data = try? Data(contentsOf: triggersFileURL),
-           let decoded = try? JSONDecoder().decode([Trigger].self, from: data) {
+        switch CorruptFileQuarantine.loadJSON([Trigger].self, from: triggersFileURL) {
+        case .loaded(let decoded):
             self.triggers = decoded
+        case .quarantined:
+            triggersQuarantinedOnLoad = true
+            self.triggers = []
+        case .missingOrEmpty:
+            break
         }
 
-        if let data = try? Data(contentsOf: foldersFileURL),
-           let decoded = try? JSONDecoder().decode([SessionFolder].self, from: data) {
+        switch CorruptFileQuarantine.loadJSON([SessionFolder].self, from: foldersFileURL) {
+        case .loaded(let decoded):
             self.folderRecords = Self.deduplicatedFolders(decoded)
             syncFoldersArray()
+        case .quarantined:
+            foldersQuarantinedOnLoad = true
+            self.folderRecords = []
+            self.folders = []
+        case .missingOrEmpty:
+            break
+        }
+    }
+
+    public func saveSessions() {
+        do {
+            let data = try JSONEncoder().encode(sessions)
+            try data.write(to: sessionsFileURL, options: .atomic)
+            sessionsQuarantinedOnLoad = false
+        } catch {
+            ApexLog.sync.error("Failed to save sessions.json: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
+        }
+    }
+
+    public func saveSnippets() {
+        do {
+            let data = try JSONEncoder().encode(snippets)
+            try data.write(to: snippetsFileURL, options: .atomic)
+            snippetsQuarantinedOnLoad = false
+        } catch {
+            ApexLog.sync.error("Failed to save snippets.json: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
+        }
+    }
+
+    public func saveTriggers() {
+        do {
+            let data = try JSONEncoder().encode(triggers)
+            try data.write(to: triggersFileURL, options: .atomic)
+            triggersQuarantinedOnLoad = false
+        } catch {
+            ApexLog.sync.error("Failed to save triggers.json: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
+        }
+    }
+
+    public func saveFolders() {
+        do {
+            let data = try JSONEncoder().encode(folderRecords)
+            try data.write(to: foldersFileURL, options: .atomic)
+            foldersQuarantinedOnLoad = false
+        } catch {
+            ApexLog.sync.error("Failed to save folders.json: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
         }
     }
     
     public func saveAll() {
-        if let data = try? JSONEncoder().encode(sessions) {
-            try? data.write(to: sessionsFileURL, options: .atomic)
-        }
-        if let data = try? JSONEncoder().encode(snippets) {
-            try? data.write(to: snippetsFileURL, options: .atomic)
-        }
-        if let data = try? JSONEncoder().encode(triggers) {
-            try? data.write(to: triggersFileURL, options: .atomic)
-        }
-        if let data = try? JSONEncoder().encode(folderRecords) {
-            try? data.write(to: foldersFileURL, options: .atomic)
-        }
+        saveSessions()
+        saveSnippets()
+        saveTriggers()
+        saveFolders()
     }
     
     public func addSession(_ session: Session) {
         sessions.append(session)
-        saveAll()
+        saveSessions()
     }
     
     public func updateSession(_ session: Session) {
         if let index = sessions.firstIndex(where: { $0.id == session.id }) {
             sessions[index] = session
-            saveAll()
+            saveSessions()
         }
     }
     
@@ -243,10 +309,13 @@ public final class SessionStore: ObservableObject {
         return dup
     }
 
+    public static let remotePathDefaultsPrefix = "workspace.remotePath."
+
     public func deleteSession(
         id: UUID,
         tunnelManager: SSHTunnelManager? = nil,
-        secretDeleter: ((String) -> Void)? = nil
+        secretDeleter: ((String) -> Void)? = nil,
+        defaults: UserDefaults = .standard
     ) {
         let target = sessions.first(where: { $0.id == id })
         sessions.removeAll(where: { $0.id == id })
@@ -300,26 +369,45 @@ public final class SessionStore: ObservableObject {
             manager.deleteTunnel(id: tunnel.id)
         }
 
-        saveAll()
+        // Clean up persisted SFTP remote path preference for the deleted session
+        defaults.removeObject(forKey: "\(Self.remotePathDefaultsPrefix)\(id.uuidString)")
+
+        saveSessions()
+    }
+
+    /// Removes orphaned `workspace.remotePath.<UUID>` keys from `UserDefaults` whose session no longer exists.
+    @discardableResult
+    public func pruneStaleRemotePathDefaults(in defaults: UserDefaults = .standard) -> Int {
+        guard !sessionsQuarantinedOnLoad else { return 0 }
+        let activeIDs = Set(sessions.map(\.id))
+        var removed = 0
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(Self.remotePathDefaultsPrefix) {
+            let suffix = String(key.dropFirst(Self.remotePathDefaultsPrefix.count))
+            if let uuid = UUID(uuidString: suffix), !activeIDs.contains(uuid) {
+                defaults.removeObject(forKey: key)
+                removed += 1
+            }
+        }
+        return removed
     }
     
     // MARK: - Snippet Management
     
     public func addSnippet(_ snippet: Snippet) {
         snippets.append(snippet)
-        saveAll()
+        saveSnippets()
     }
     
     public func updateSnippet(_ snippet: Snippet) {
         if let index = snippets.firstIndex(where: { $0.id == snippet.id }) {
             snippets[index] = snippet
-            saveAll()
+            saveSnippets()
         }
     }
     
     public func deleteSnippet(id: UUID) {
         snippets.removeAll(where: { $0.id == id })
-        saveAll()
+        saveSnippets()
     }
     
     // MARK: - Export & Import Backup Operations
@@ -364,23 +452,23 @@ public final class SessionStore: ObservableObject {
             }
             self.sessions = Self.sanitizeJumpServerReferences(in: self.sessions)
         }
-        saveAll()
+        saveSessions()
         return imported.count
     }
     
     public func replaceAllSessions(_ newSessions: [Session]) {
         self.sessions = Self.sanitizeJumpServerReferences(in: newSessions)
-        saveAll()
+        saveSessions()
     }
     
     public func replaceAllSnippets(_ newSnippets: [Snippet]) {
         self.snippets = newSnippets
-        saveAll()
+        saveSnippets()
     }
     
     public func replaceAllTriggers(_ newTriggers: [Trigger]) {
         self.triggers = newTriggers
-        saveAll()
+        saveTriggers()
     }
 
     // MARK: - Folder Management
@@ -473,7 +561,7 @@ public final class SessionStore: ObservableObject {
         )
         folderRecords.append(record)
         syncFoldersArray()
-        saveAll()
+        saveFolders()
         return .created(record)
     }
 
@@ -494,7 +582,7 @@ public final class SessionStore: ObservableObject {
             folderRecords.append(SessionFolder(name: clean, icon: icon, colorHex: colorHex, sortOrder: nextOrder, updatedAt: now))
         }
         syncFoldersArray()
-        saveAll()
+        saveFolders()
         return true
     }
 
@@ -559,7 +647,9 @@ public final class SessionStore: ObservableObject {
                 folderRecords.append(SessionFolder(name: collidingTarget, sortOrder: nextOrder, updatedAt: now))
             }
             syncFoldersArray()
-            saveAll()
+            saveSessions()
+            saveTriggers()
+            saveFolders()
             return .renamed(from: matchedOld, to: collidingTarget, updatedSessionCount: updatedCount, merged: true)
         }
 
@@ -571,7 +661,9 @@ public final class SessionStore: ObservableObject {
             folderRecords.append(SessionFolder(name: finalTarget, sortOrder: nextOrder, updatedAt: now))
         }
         syncFoldersArray()
-        saveAll()
+        saveSessions()
+        saveTriggers()
+        saveFolders()
         return .renamed(from: matchedOld, to: finalTarget, updatedSessionCount: updatedCount, merged: false)
     }
 
@@ -614,7 +706,9 @@ public final class SessionStore: ObservableObject {
             folderRecords.append(SessionFolder(name: target, sortOrder: nextOrder, updatedAt: now))
         }
         syncFoldersArray()
-        saveAll()
+        saveSessions()
+        saveTriggers()
+        saveFolders()
         return .merged(from: source, into: target, movedSessionCount: movedCount)
     }
 
@@ -655,7 +749,8 @@ public final class SessionStore: ObservableObject {
 
         folderRecords.removeAll { $0.name.caseInsensitiveCompare(matched) == .orderedSame }
         syncFoldersArray()
-        saveAll()
+        saveSessions()
+        saveFolders()
         return .deleted(name: matched, affectedSessionCount: memberIDs.count, mode: mode)
     }
 
@@ -671,7 +766,8 @@ public final class SessionStore: ObservableObject {
             folderRecords.append(SessionFolder(name: target, sortOrder: nextOrder, updatedAt: Date()))
         }
         syncFoldersArray()
-        saveAll()
+        saveSessions()
+        saveFolders()
         return true
     }
 
@@ -706,7 +802,7 @@ public final class SessionStore: ObservableObject {
 
         folderRecords = nextRecords
         syncFoldersArray()
-        saveAll()
+        saveFolders()
     }
 
     @discardableResult
@@ -720,7 +816,7 @@ public final class SessionStore: ObservableObject {
         let removed = before - folderRecords.count
         if removed > 0 {
             syncFoldersArray()
-            saveAll()
+            saveFolders()
         }
         return removed
     }
@@ -728,7 +824,7 @@ public final class SessionStore: ObservableObject {
     public func replaceAllFolderRecords(_ records: [SessionFolder]) {
         self.folderRecords = Self.deduplicatedFolders(records)
         syncFoldersArray()
-        saveAll()
+        saveFolders()
     }
 
     // MARK: - Trigger Management
@@ -739,25 +835,25 @@ public final class SessionStore: ObservableObject {
         } else {
             triggers.append(trigger)
         }
-        saveAll()
+        saveTriggers()
     }
 
     public func updateTrigger(_ trigger: Trigger) {
         if let index = triggers.firstIndex(where: { $0.id == trigger.id }) {
             triggers[index] = trigger
-            saveAll()
+            saveTriggers()
         }
     }
 
     public func deleteTrigger(id: UUID) {
         triggers.removeAll(where: { $0.id == id })
-        saveAll()
+        saveTriggers()
     }
 
     public func toggleTrigger(id: UUID) {
         guard let index = triggers.firstIndex(where: { $0.id == id }) else { return }
         triggers[index].isEnabled.toggle()
-        saveAll()
+        saveTriggers()
     }
 
     @discardableResult
@@ -776,7 +872,7 @@ public final class SessionStore: ObservableObject {
             }
         }
         if added > 0 {
-            saveAll()
+            saveTriggers()
         }
         return added
     }
@@ -787,13 +883,13 @@ public final class SessionStore: ObservableObject {
         guard let index = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
         sessions[index].isPinned.toggle()
         sessions[index].updatedAt = Date()
-        saveAll()
+        saveSessions()
     }
 
     public func markConnected(sessionID: UUID, at date: Date = Date()) {
         guard let index = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
         sessions[index].lastConnectedAt = date
-        saveAll()
+        saveSessions()
     }
 
     // MARK: - Quick Connect Parser
@@ -1030,6 +1126,6 @@ public final class SessionStore: ObservableObject {
             Trigger(name: "IP Address Highlighter", regexPattern: "\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b", action: .highlight(colorHex: "#0A84FF")),
             Trigger(name: "Success Highlighter", regexPattern: "(?i)(success|200 OK|active \\(running\\))", action: .highlight(colorHex: "#30D158"))
         ]
-        saveAll()
+        saveTriggers()
     }
 }

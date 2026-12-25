@@ -806,19 +806,42 @@ public enum KubernetesCommandBuilder: Sendable {
         return Int(firstToken) ?? 0
     }
 
+    private final class LockedISO8601DateParser: @unchecked Sendable {
+        private let lock = NSLock()
+        private let fractional: ISO8601DateFormatter = {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return formatter
+        }()
+        private let basic: ISO8601DateFormatter = {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime]
+            return formatter
+        }()
+
+        func parse(_ raw: String) -> Date? {
+            lock.lock()
+            defer { lock.unlock() }
+            return fractional.date(from: raw) ?? basic.date(from: raw)
+        }
+    }
+
+    private static let isoDateParser = LockedISO8601DateParser()
+
+    private static func parseISO8601Date(_ raw: String) -> Date? {
+        isoDateParser.parse(raw)
+    }
+
     private static func formatAge(_ raw: String, now: Date) -> String {
         guard !raw.isEmpty else { return "" }
-        guard raw.contains("T") && (raw.hasSuffix("Z") || raw.contains("+")) else {
+        guard let tIndex = raw.firstIndex(of: "T") else {
             return raw
         }
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let date = formatter.date(from: raw) ?? {
-            let basic = ISO8601DateFormatter()
-            basic.formatOptions = [.withInternetDateTime]
-            return basic.date(from: raw)
-        }()
-        guard let created = date else { return raw }
+        let timePart = raw[raw.index(after: tIndex)...]
+        guard timePart.hasSuffix("Z") || timePart.hasSuffix("z") || timePart.contains("+") || timePart.contains("-") else {
+            return raw
+        }
+        guard let created = parseISO8601Date(raw) else { return raw }
         let seconds = max(0, Int(now.timeIntervalSince(created)))
         if seconds < 60 { return "\(seconds)s" }
         let minutes = seconds / 60

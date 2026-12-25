@@ -66,8 +66,8 @@ public struct SFTPItem: Identifiable, Sendable, Codable, Equatable, Hashable {
     /// True when this item can be safely downloaded, renamed, chmodded, or deleted.
     /// Excludes the virtual `".."` entry and the filesystem root `"/"`.
     public var isModifiableRemoteItem: Bool {
-        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !isParentNavigationEntry && !trimmedPath.isEmpty && trimmedPath != "/"
+        let strippedNewlines = path.trimmingCharacters(in: .newlines)
+        return !isParentNavigationEntry && !strippedNewlines.isEmpty && strippedNewlines != "/"
     }
 
     /// Filters a selection of SFTP items to only those safe for batch download or deletion.
@@ -94,14 +94,27 @@ public enum SFTPChecksumAlgorithm: String, CaseIterable, Sendable, Identifiable 
 /// Utilities for remote file checksum calculation, hash verification, symbolic link creation, and server-side cloning.
 public enum SFTPInspectorHelper: Sendable {
 
+    /// Quotes a remote file path while preserving leading/trailing spaces in filenames
+    /// (unlike `shellQuotedWorkingDirectory`, which trims whitespace).
+    private static func shellQuotedRemoteFilePath(_ path: String) -> String {
+        if path == "~" {
+            return "\"$HOME\""
+        }
+        if path.hasPrefix("~/") {
+            let subpath = String(path.dropFirst(2))
+            return subpath.isEmpty ? "\"$HOME\"" : "\"$HOME\"/\(SessionStartupHelper.shellSingleQuoted(subpath))"
+        }
+        return SessionStartupHelper.shellSingleQuoted(path)
+    }
+
     /// Builds a multi-OS shell command to compute the SHA-256 or MD5 digest of `remotePath`.
     public static func buildChecksumCommand(remotePath: String, algorithm: SFTPChecksumAlgorithm) -> String {
-        let quoted = SessionStartupHelper.shellQuotedWorkingDirectory(remotePath)
+        let quoted = shellQuotedRemoteFilePath(remotePath)
         switch algorithm {
         case .sha256:
-            return "if command -v sha256sum >/dev/null 2>&1; then sha256sum \(quoted); elif command -v shasum >/dev/null 2>&1; then shasum -a 256 \(quoted); else openssl dgst -sha256 \(quoted); fi 2>/dev/null"
+            return "if command -v sha256sum >/dev/null 2>&1; then sha256sum -- \(quoted); elif command -v shasum >/dev/null 2>&1; then shasum -a 256 -- \(quoted); else openssl dgst -sha256 -- \(quoted); fi 2>/dev/null"
         case .md5:
-            return "if command -v md5sum >/dev/null 2>&1; then md5sum \(quoted); elif command -v md5 >/dev/null 2>&1; then md5 -q \(quoted); else openssl dgst -md5 \(quoted); fi 2>/dev/null"
+            return "if command -v md5sum >/dev/null 2>&1; then md5sum -- \(quoted); elif command -v md5 >/dev/null 2>&1; then md5 -q -- \(quoted); else openssl dgst -md5 -- \(quoted); fi 2>/dev/null"
         }
     }
 
@@ -142,18 +155,28 @@ public enum SFTPInspectorHelper: Sendable {
     }
 
     /// Builds a shell command to create a symbolic link (`ln -s targetPath linkPath`).
+    /// Inserts `--` whenever an operand begins with `-` to block option injection, while
+    /// preserving leading/trailing whitespace in filenames.
     public static func buildSymlinkCommand(targetPath: String, linkPath: String) -> String {
-        let quotedTarget = SessionStartupHelper.shellQuotedWorkingDirectory(targetPath)
-        let quotedLink = SessionStartupHelper.shellQuotedWorkingDirectory(linkPath)
-        return "ln -s \(quotedTarget) \(quotedLink)"
+        let quotedTarget = shellQuotedRemoteFilePath(targetPath)
+        let quotedLink = shellQuotedRemoteFilePath(linkPath)
+        let needsDelimiter = targetPath.hasPrefix("-") || linkPath.hasPrefix("-")
+        return needsDelimiter
+            ? "ln -s -- \(quotedTarget) \(quotedLink)"
+            : "ln -s \(quotedTarget) \(quotedLink)"
     }
 
     /// Builds a shell command to duplicate a file or directory directly on the remote server (`cp -p` / `cp -pR`).
+    /// Inserts `--` whenever an operand begins with `-` to block option injection, while
+    /// preserving leading/trailing whitespace in filenames.
     public static func buildServerSideDuplicateCommand(sourcePath: String, destinationPath: String, isDirectory: Bool) -> String {
-        let quotedSource = SessionStartupHelper.shellQuotedWorkingDirectory(sourcePath)
-        let quotedDest = SessionStartupHelper.shellQuotedWorkingDirectory(destinationPath)
+        let quotedSource = shellQuotedRemoteFilePath(sourcePath)
+        let quotedDest = shellQuotedRemoteFilePath(destinationPath)
         let flags = isDirectory ? "-pR" : "-p"
-        return "cp \(flags) \(quotedSource) \(quotedDest)"
+        let needsDelimiter = sourcePath.hasPrefix("-") || destinationPath.hasPrefix("-")
+        return needsDelimiter
+            ? "cp \(flags) -- \(quotedSource) \(quotedDest)"
+            : "cp \(flags) \(quotedSource) \(quotedDest)"
     }
 
     /// Generates a collision-free duplicate name in the same directory (e.g. `config copy.yaml`, `bundle copy.tar.gz`).

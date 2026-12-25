@@ -161,8 +161,8 @@ final class V32TriggerAndURLSecurityTests: XCTestCase {
         let defaultsA = UserDefaults(suiteName: suiteA)!
         let defaultsB = UserDefaults(suiteName: suiteB)!
         defer {
-            defaultsA.removePersistentDomain(forName: suiteA)
-            defaultsB.removePersistentDomain(forName: suiteB)
+            defaultsA.removePersistentDomainAndPlist(forName: suiteA)
+            defaultsB.removePersistentDomainAndPlist(forName: suiteB)
         }
 
         let tplStoreA = BatchCommandTemplateStore(defaults: defaultsA, storageKey: "tplA")

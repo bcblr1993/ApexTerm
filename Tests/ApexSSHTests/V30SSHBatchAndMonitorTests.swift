@@ -239,7 +239,7 @@ final class V30SSHBatchAndMonitorTests: XCTestCase {
 
         let suite = "v30-tunnel-bridge-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomainAndPlist(forName: suite) }
         let fileStore = FileAccessStore(defaults: defaults)
         let storeSession = Session(
             name: "StoreTunnel",

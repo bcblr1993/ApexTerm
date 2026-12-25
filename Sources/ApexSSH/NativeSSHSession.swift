@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import ApexCore
 import os
 
@@ -33,7 +34,44 @@ actor ControlSocketGate {
 }
 
 /// Real native SSH session implementation using Darwin POSIX PTY, bundled standalone sshpass, and real-time probe
-public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
+public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unchecked Sendable {
+    public enum DestinationValidationError: LocalizedError, Sendable, Equatable {
+        case invalidUsername(String)
+        case invalidHost(String)
+
+        public var errorDescription: String? {
+            switch self {
+            case .invalidUsername(let username):
+                return "无效的 SSH 用户名 '\(username)'：不能以 '-' 开头或包含空白/控制字符"
+            case .invalidHost(let host):
+                return "无效的 SSH 主机名 '\(host)'：不能以 '-' 开头或包含空白/控制字符"
+            }
+        }
+    }
+
+    /// Rejects leading-`-` usernames/hosts (and whitespace/control chars) to block OpenSSH option injection.
+    public static func validateDestination(username: String, host: String) throws {
+        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        var trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedHost.hasPrefix("[") && trimmedHost.hasSuffix("]") && trimmedHost.count >= 2 {
+            trimmedHost = String(trimmedHost.dropFirst().dropLast())
+        }
+        guard !trimmedUser.isEmpty,
+              !trimmedUser.hasPrefix("-"),
+              !trimmedUser.contains(where: { $0.isWhitespace || $0 == "\0" || $0 == "\r" || $0 == "\n" }) else {
+            throw DestinationValidationError.invalidUsername(username)
+        }
+        guard !trimmedHost.isEmpty,
+              !trimmedHost.hasPrefix("-"),
+              !trimmedHost.contains(where: { $0.isWhitespace || $0 == "\0" || $0 == "\r" || $0 == "\n" }) else {
+            throw DestinationValidationError.invalidHost(host)
+        }
+    }
+
+    /// Passively measured SSH round-trip latency (milliseconds) updated from connect, monitor,
+    /// and one-shot probe round-trips without spawning any extra SSH processes.
+    @Published public private(set) var lastLatencyMs: Int?
+
     public let session: Session
     private let distributionChannel: DistributionChannel
     private let fileAccessStore: FileAccessStore
@@ -137,6 +175,9 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     private var pooledLease: SSHControlMasterPool.Lease?
     private let controlSocketGate = ControlSocketGate()
     private let inputQueue = DispatchQueue(label: "com.apexterm.pty-input", qos: .userInteractive)
+    /// Dedicated serial queue for PTY output, connection log, and ZMODEM flush callbacks so `outputHandler`
+    /// is never invoked concurrently out of order.
+    private let ptyIOQueue = DispatchQueue(label: "com.apexterm.pty-output", qos: .userInteractive)
     private var childPid: pid_t = -1
     private var currentDimensions: (columns: Int, rows: Int) = (120, 35)
     private var readSource: DispatchSourceRead?
@@ -234,16 +275,23 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     private var keepAliveTask: Task<Void, Never>?
     private var selfHealTask: Task<Void, Never>?
     private var selfHealTaskID: UUID?
+    private var connectedWakeObserverID: UUID?
+    private var wakeHealthCheckTask: Task<Void, Never>?
     private var pendingShellIntegrationTask: Task<Void, Never>?
     private var pendingShellIntegrationToken: UUID?
     private var activeMonitorStreamProcess: Process?
     private var processActivityToken: NSObjectProtocol?
     private var lastPTYActivityTime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    private var lastPromptRegexScanUptime: TimeInterval = 0
+    private var handshakeStartUptimeNs: UInt64 = 0
     private var keepAlivePixelToggle: UInt16 = 0
     private var explicitDisconnectRequested = false
     private var recentInputLineBuffer = ""
     private var hasUserSentInputSinceConnect = false
     private var lastUserExitCommandAt: Date = .distantPast
+    /// Injectable hook for fast wake/network-change health check verification in tests.
+    var wakeHealthCheckAction: (@Sendable () async -> Bool)?
+    var wakeHealthCheckTimeout: Duration = .seconds(3)
     
     private let monitor = AgentlessMonitor()
     private var prevCpu: AgentlessMonitor.CpuTickState?
@@ -279,11 +327,33 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
 
     public var isMonitorForegroundActive: Bool {
         get { stateLock.withLock { storedMonitorForegroundActive } }
-        set { stateLock.withLock { storedMonitorForegroundActive = newValue } }
+        set { setMonitorForegroundActive(newValue) }
     }
 
     public func setMonitorForegroundActive(_ active: Bool) {
-        stateLock.withLock { storedMonitorForegroundActive = active }
+        let processToInterrupt: Process? = stateLock.withLock {
+            guard storedMonitorForegroundActive != active else { return nil }
+            storedMonitorForegroundActive = active
+            let proc = activeMonitorStreamProcess
+            activeMonitorStreamProcess = nil
+            return proc
+        }
+        if let proc = processToInterrupt {
+            Self.stopCancelledProcess(proc)
+        }
+    }
+
+    func recordLatencySample(ms: Int) {
+        let clamped = max(1, ms)
+        stateLock.withLock {
+            lastLatencyMs = clamped
+        }
+    }
+
+    private func clearLatencySample() {
+        stateLock.withLock {
+            lastLatencyMs = nil
+        }
     }
 
     public var tmuxSessionName: String? {
@@ -663,7 +733,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     }
 
     private func scheduleZmodemIdleFlushTimer() {
-        let timer = DispatchSource.makeTimerSource(queue: inputQueue)
+        let timer = DispatchSource.makeTimerSource(queue: ptyIOQueue)
         timer.schedule(deadline: .now() + .milliseconds(35))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
@@ -1054,6 +1124,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         sshArgs.append(contentsOf: advancedConnectionArgs(channel: .interactiveSSH))
         sshArgs.append(contentsOf: [
             "-p", "\(session.port)",
+            "--",
             "\(session.username)@\(sshDestinationHost)"
         ])
         let configuredTmux = stateLock.withLock { storedTmuxSessionName }
@@ -1066,6 +1137,12 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     
     public func connect() async throws {
         guard !Task.isCancelled else { throw CancellationError() }
+        do {
+            try Self.validateDestination(username: session.username, host: session.host)
+        } catch {
+            self.connectionState = .failed(error.localizedDescription)
+            throw error
+        }
         let attemptId = UUID()
         let isReconnectAttempt = stateLock.withLock { hasEstablishedConnectionOnce }
 
@@ -1101,6 +1178,8 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             prevDiskIO = nil
             cachedStaticHostInfo = nil
             storedIsSuspendedWaitingForNetworkOrWake = false
+            lastLatencyMs = nil
+            lastPromptRegexScanUptime = 0
         }
         let initialStep = SSHConnectionState.connecting(step: "正在准备连接 \(session.host):\(session.port)...")
         let initialHandler = stateLock.withLock { () -> (@Sendable (SSHConnectionState) -> Void)? in
@@ -1270,6 +1349,9 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         posix_spawnattr_setsigdefault(&spawnAttributes, &defaultSignals)
         posix_spawnattr_setflags(&spawnAttributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF))
         posix_spawnattr_setpgroup(&spawnAttributes, 0)
+        stateLock.withLock {
+            self.handshakeStartUptimeNs = DispatchTime.now().uptimeNanoseconds
+        }
         let spawnResult = posix_spawnp(&pid, binaryPath, &fileActions, &spawnAttributes, cArgs, cEnv)
         for ptr in cArgs {
             if let p = ptr { free(p) }
@@ -1297,7 +1379,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             let logSource = DispatchSource.makeFileSystemObjectSource(
                 fileDescriptor: logFd,
                 eventMask: [.write, .extend, .attrib],
-                queue: DispatchQueue.global(qos: .userInteractive)
+                queue: ptyIOQueue
             )
             let processSource = DispatchSource.makeProcessSource(
                 identifier: pid,
@@ -1306,7 +1388,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             )
             let source = DispatchSource.makeReadSource(
                 fileDescriptor: master,
-                queue: DispatchQueue.global(qos: .userInteractive)
+                queue: ptyIOQueue
             )
 
             logSource.setEventHandler { [weak self] in
@@ -1406,6 +1488,8 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                         var probe: Task<Void, Never>?
                         var shellIntegration: Task<Void, Never>?
                         var monitorProc: Process?
+                        var wakeObserverToRemove: UUID?
+                        var wakeCheckTask: Task<Void, Never>?
                         var keyAccess: FileAccessLease?
                         var certAccess: FileAccessLease?
                         var grants: ChildProcessFileGrants?
@@ -1417,6 +1501,14 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                             return EOFAction(isCurrent: false, wasEstablished: false)
                         }
                         self.isPTYClosed = true
+                        // Atomically clear both `readSource` and `ptyMasterFd` under `stateLock`
+                        // before cancelling `source` so no concurrent teardown can double-close `master`.
+                        if self.readSource === source {
+                            self.readSource = nil
+                            if self.ptyMasterFd == master {
+                                self.ptyMasterFd = -1
+                            }
+                        }
                         if self.isActiveAttemptEstablished {
                             let ka = self.keepAliveTask
                             self.keepAliveTask = nil
@@ -1427,6 +1519,10 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                             self.pendingShellIntegrationToken = nil
                             let mProc = self.activeMonitorStreamProcess
                             self.activeMonitorStreamProcess = nil
+                            let wObs = self.connectedWakeObserverID
+                            self.connectedWakeObserverID = nil
+                            let wTask = self.wakeHealthCheckTask
+                            self.wakeHealthCheckTask = nil
                             let kAccess = self.connectionKeyAccess
                             let cAccess = self.connectionCertAccess
                             let gReq = self.connectionGrantRequest
@@ -1435,7 +1531,6 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                             self.connectionGrantRequest = nil
                             let exitedPid = self.childPid
                             self.childPid = -1
-                            self.readSource = nil
                             let userInitiated = self.explicitDisconnectRequested || Date().timeIntervalSince(self.lastUserExitCommandAt) < 4.0
                             let shouldHeal = self.autoSelfHealEnabled && !userInitiated && !self.session.isLocal
                             var sHandler: (@Sendable (SSHConnectionState) -> Void)?
@@ -1451,6 +1546,8 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                                 probe: pr,
                                 shellIntegration: si,
                                 monitorProc: mProc,
+                                wakeObserverToRemove: wObs,
+                                wakeCheckTask: wTask,
                                 keyAccess: kAccess,
                                 certAccess: cAccess,
                                 grants: gReq,
@@ -1482,6 +1579,10 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                         action.keepAlive?.cancel()
                         action.probe?.cancel()
                         action.shellIntegration?.cancel()
+                        action.wakeCheckTask?.cancel()
+                        if let obsID = action.wakeObserverToRemove {
+                            self.networkWakeMonitor.removeObserver(obsID)
+                        }
                         if let mProc = action.monitorProc {
                             Self.stopCancelledProcess(mProc)
                         }
@@ -1513,8 +1614,8 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                     self.endSessionActivityAssertion()
                     self.stateLock.withLock {
                         if self.ptyMasterFd == master { self.ptyMasterFd = -1 }
-                        close(master)
                     }
+                    close(master)
                 } else {
                     close(master)
                 }
@@ -1589,6 +1690,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         }
 
         startChannelKeepAliveLoop()
+        startConnectedWakeObserver(attemptId: attemptId)
         
         // Probe user's real home directory out-of-band (non-PTY exec channel) for ~ path resolution.
         // Never auto-type shell integration scripts into remote SSH PTY stdin (ECHO would pollute the screen).
@@ -1778,6 +1880,11 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                     self.hasEstablishedConnectionOnce = true
                     self.storedReconnectAttemptsUsed = 0
                     self.storedIsSuspendedWaitingForNetworkOrWake = false
+                    if self.handshakeStartUptimeNs > 0 {
+                        let elapsedNs = DispatchTime.now().uptimeNanoseconds &- self.handshakeStartUptimeNs
+                        let elapsedMs = max(1, Int(elapsedNs / 1_000_000))
+                        self.lastLatencyMs = elapsedMs
+                    }
                     continuationToResume = tracker.continuation
                     tracker.continuation = nil
                     if continuationToResume != nil {
@@ -2205,8 +2312,13 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     }
 
     private func disconnect(cancelSelfHeal: Bool) async {
-        let (healTask, monitorProc) = stateLock.withLock { () -> (Task<Void, Never>?, Process?) in
-            explicitDisconnectRequested = true
+        let (healTask, monitorProc, wakeObsID, wakeTask) = stateLock.withLock {
+            () -> (Task<Void, Never>?, Process?, UUID?, Task<Void, Never>?) in
+            // Only mark explicit user disconnect when `cancelSelfHeal == true`; internal self-heal
+            // cleanup must preserve auto-reconnect eligibility.
+            if cancelSelfHeal {
+                explicitDisconnectRequested = true
+            }
             let ht: Task<Void, Never>?
             if cancelSelfHeal {
                 ht = selfHealTask
@@ -2218,9 +2330,20 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             }
             let mp = activeMonitorStreamProcess
             activeMonitorStreamProcess = nil
-            return (ht, mp)
+            let obsID = connectedWakeObserverID
+            connectedWakeObserverID = nil
+            let wt = wakeHealthCheckTask
+            wakeHealthCheckTask = nil
+            if cancelSelfHeal {
+                lastLatencyMs = nil
+            }
+            return (ht, mp, obsID, wt)
         }
         healTask?.cancel()
+        wakeTask?.cancel()
+        if let wakeObsID {
+            networkWakeMonitor.removeObserver(wakeObsID)
+        }
         if let monitorProc {
             Self.stopCancelledProcess(monitorProc)
         }
@@ -2276,7 +2399,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             return
         }
         let proc = Process()
-        let args = ["-O", "exit", "-o", controlOpt, "-p", "\(port)", destination]
+        let args = ["-O", "exit", "-o", controlOpt, "-p", "\(port)", "--", destination]
         var grants: ChildProcessFileGrants?
         if distributionChannel == .appStore,
            FileManager.default.isExecutableFile(atPath: bridgeExecutableURL.path) {
@@ -2350,8 +2473,11 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     }
 
     private func terminatePTYProcess(cancelSelfHeal: Bool) {
-        let (ht, mProc) = stateLock.withLock { () -> (Task<Void, Never>?, Process?) in
-            explicitDisconnectRequested = true
+        let (ht, mProc, wakeObsID, wakeTask) = stateLock.withLock {
+            () -> (Task<Void, Never>?, Process?, UUID?, Task<Void, Never>?) in
+            if cancelSelfHeal {
+                explicitDisconnectRequested = true
+            }
             let heal: Task<Void, Never>?
             if cancelSelfHeal {
                 heal = selfHealTask
@@ -2363,9 +2489,17 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             }
             let mp = activeMonitorStreamProcess
             activeMonitorStreamProcess = nil
-            return (heal, mp)
+            let obsID = connectedWakeObserverID
+            connectedWakeObserverID = nil
+            let wt = wakeHealthCheckTask
+            wakeHealthCheckTask = nil
+            return (heal, mp, obsID, wt)
         }
         ht?.cancel()
+        wakeTask?.cancel()
+        if let wakeObsID {
+            networkWakeMonitor.removeObserver(wakeObsID)
+        }
         if let mProc {
             Self.stopCancelledProcess(mProc)
         }
@@ -2438,10 +2572,11 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             if hasNewline {
                 hasPendingCommandExecution = true
             }
-            return ptyMasterFd >= 0 ? dup(ptyMasterFd) : -1
+            return ptyMasterFd >= 0 ? fcntl(ptyMasterFd, F_DUPFD_CLOEXEC, 0) : -1
         }
         guard descriptor >= 0 else { return }
-        // A duplicated descriptor prevents queued input from reaching a reused fd after reconnect.
+        // A CLOEXEC duplicated descriptor prevents queued input from reaching a reused fd after reconnect
+        // and stops leaking the PTY master FD to child processes such as ControlPersist masters.
         inputQueue.async {
             defer { close(descriptor) }
             Self.writePTYInput(data, to: descriptor)
@@ -2520,7 +2655,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         let validRows = max(3, rows)
         let target: (fd: Int32, pid: pid_t) = stateLock.withLock {
             currentDimensions = (validCols, validRows)
-            let dupFd = ptyMasterFd >= 0 ? dup(ptyMasterFd) : -1
+            let dupFd = ptyMasterFd >= 0 ? fcntl(ptyMasterFd, F_DUPFD_CLOEXEC, 0) : -1
             return (dupFd, childPid)
         }
         guard target.fd >= 0 else { return }
@@ -2651,13 +2786,18 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         let needsGate = !disableControlPersist
             && controlSocketOption != "ControlPath=none"
             && !FileManager.default.fileExists(atPath: controlSocketPath)
-        if needsGate { await controlSocketGate.acquire() }
+        guard needsGate else {
+            return try await operation()
+        }
+        let pooledKey = stateLock.withLock { pooledLease?.key }
+        let gate: ControlSocketGate = pooledKey.map { controlPool.creationGate(for: $0) } ?? controlSocketGate
+        await gate.acquire()
         do {
             let value = try await operation()
-            if needsGate { await controlSocketGate.release() }
+            await gate.release()
             return value
         } catch {
-            if needsGate { await controlSocketGate.release() }
+            await gate.release()
             throw error
         }
     }
@@ -2689,6 +2829,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     }
 
     private func runOneShotProbeOutput(_ cmd: String) async -> String? {
+        guard (try? Self.validateDestination(username: session.username, host: session.host)) != nil else { return nil }
         guard (try? await resolvePasswordIfNeeded()) != nil else { return nil }
         _ = ensurePoolLeaseIfNeeded()
         return await withControlSocketGate {
@@ -2713,6 +2854,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                     "-o", "ConnectTimeout=5",
                 ] + authArgs + jumpArgs + ctrlArgs + [
                     "-p", "\(session.port)",
+                    "--",
                     "\(session.username)@\(sshDestinationHost)",
                     cmd
                 ]
@@ -2723,6 +2865,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                     "-o", "ConnectTimeout=5",
                 ] + authArgs + jumpArgs + ctrlArgs + [
                     "-p", "\(session.port)",
+                    "--",
                     "\(session.username)@\(sshDestinationHost)",
                     cmd
                 ]
@@ -2732,8 +2875,11 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             do {
                 let grants = try configureStoreProcess(process, accesses: [keyAccess, certAccess])
                 defer { grants?.close() }
+                let startNs = DispatchTime.now().uptimeNanoseconds
                 let data = try await Self.runProbeProcess(process)
                 guard process.terminationStatus == 0 else { return nil }
+                let elapsedMs = Int((DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000)
+                self.recordLatencySample(ms: elapsedMs)
                 return String(data: data, encoding: .utf8)
             } catch {
                 return nil
@@ -2816,10 +2962,28 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     }()
 
     private func parseOSC7DirectoryChange(data: Data) {
-        let parsed = stateLock.withLock { directoryStream.consume(data) }
+        let (parsed, inAltScreen) = stateLock.withLock {
+            (directoryStream.consume(data), alternateScreenTracker.isInAlternateScreen)
+        }
         for path in parsed.paths { resolveAndDispatchDirectory(path) }
+        // Skip expensive prompt-regex fallback when OSC 7 already reported CWD or when an alt-screen TUI is active.
+        guard parsed.paths.isEmpty, !inAltScreen else { return }
         let text = parsed.text
         guard !text.isEmpty else { return }
+
+        // Throttle prompt-regex fallback during bulk output bursts so streaming throughput stays high.
+        let now = ProcessInfo.processInfo.systemUptime
+        let hasPromptCue = text.contains(where: { $0 == "$" || $0 == "#" || $0 == "%" || $0 == ">" })
+        let shouldScanRegex: Bool = stateLock.withLock {
+            let elapsed = now - lastPromptRegexScanUptime
+            let minInterval: TimeInterval = hasPromptCue ? 0.025 : 0.15
+            if elapsed < minInterval {
+                return false
+            }
+            lastPromptRegexScanUptime = now
+            return true
+        }
+        guard shouldScanRegex else { return }
 
         // 3. Shell prompt CWD tracking fallback using sliding window to handle packet fragmentation
         var clean = text
@@ -2877,8 +3041,11 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                 let now = ProcessInfo.processInfo.systemUptime
                 let shouldPulse: (fd: Int32, pid: pid_t, cols: Int, rows: Int, pixel: UInt16)? = self.stateLock.withLock {
                     guard self.ptyMasterFd >= 0, self.childPid > 0 else { return nil }
+                    // Skip synthetic SIGWINCH pulses while alt-screen TUIs (vim/htop/btop/tmux) are active
+                    // to avoid 15s full-screen redraw flicker; OpenSSH ServerAliveInterval maintains transport liveness.
+                    guard !self.alternateScreenTracker.isInAlternateScreen else { return nil }
                     guard now - self.lastPTYActivityTime >= Double(intervalSeconds - 1) else { return nil }
-                    let dupFd = dup(self.ptyMasterFd)
+                    let dupFd = fcntl(self.ptyMasterFd, F_DUPFD_CLOEXEC, 0)
                     guard dupFd >= 0 else { return nil }
                     self.keepAlivePixelToggle = self.keepAlivePixelToggle == 0 ? 1 : 0
                     return (dupFd, self.childPid, self.currentDimensions.columns, self.currentDimensions.rows, self.keepAlivePixelToggle)
@@ -2922,6 +3089,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                 "-o", "ConnectTimeout=3",
             ] + authArgs + jumpArgs + ctrlArgs + [
                 "-p", "\(self.session.port)",
+                "--",
                 "\(self.session.username)@\(self.sshDestinationHost)",
                 command
             ]
@@ -2932,6 +3100,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                 "-o", "ConnectTimeout=3",
             ] + authArgs + jumpArgs + ctrlArgs + [
                 "-p", "\(self.session.port)",
+                "--",
                 "\(self.session.username)@\(self.sshDestinationHost)",
                 command
             ]
@@ -2952,10 +3121,13 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             do {
                 let grants = try self.configureStoreProcess(process, accesses: [keyAccess, certAccess])
                 defer { grants?.close() }
+                let startNs = DispatchTime.now().uptimeNanoseconds
                 let outData = try await Self.runProbeProcess(process)
                 if process.terminationStatus == 0,
                    !Task.isCancelled,
                    let raw = String(data: outData, encoding: .utf8) {
+                    let elapsedMs = Int((DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000)
+                    self.recordLatencySample(ms: elapsedMs)
                     let info = AgentlessMonitor.parseStaticHostInfo(raw)
                     self.stateLock.withLock {
                         self.cachedStaticHostInfo = info
@@ -3008,10 +3180,13 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             do {
                 let grants = try self.configureStoreProcess(process, accesses: [keyAccess, certAccess])
                 defer { grants?.close() }
+                let startNs = DispatchTime.now().uptimeNanoseconds
                 let outData = try await Self.runProbeProcess(process)
 
                 if process.terminationStatus == 0, !Task.isCancelled,
                    self.connectionState == .connected {
+                    let elapsedMs = Int((DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000)
+                    self.recordLatencySample(ms: elapsedMs)
                     if let output = String(data: outData, encoding: .utf8) {
                         self.dispatchParsedAgentlessFrame(output)
                     }
@@ -3190,7 +3365,110 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
         stateLock.withLock { probeTask = task }
     }
 
-    // MARK: - Network & Wake Self-Healing Reconnect (v1.32.0)
+    // MARK: - Connected Sleep/Wake Fast Health Check & Network Self-Healing (v1.32.0 / v1.36.0)
+
+    /// Observes `NetworkWakeMonitor` while `.connected` so sleep/wake or interface changes trigger
+    /// a fast health check and immediate reconnect instead of stalling 2.5–10 minutes on dead TCP.
+    func startConnectedWakeObserver(attemptId: UUID) {
+        guard !session.isLocal else { return }
+        let previous = stateLock.withLock { () -> (UUID?, Task<Void, Never>?) in
+            let prevObs = connectedWakeObserverID
+            let prevTask = wakeHealthCheckTask
+            connectedWakeObserverID = nil
+            wakeHealthCheckTask = nil
+            return (prevObs, prevTask)
+        }
+        previous.1?.cancel()
+        if let prevObs = previous.0 {
+            networkWakeMonitor.removeObserver(prevObs)
+        }
+
+        let obsID = networkWakeMonitor.addObserver { [weak self] event, state in
+            guard let self else { return }
+            let shouldCheck: Bool
+            switch event {
+            case .systemDidWake:
+                shouldCheck = state.canAttemptReconnect
+            case .networkChanged(let isAvailable, let interfaceChanged):
+                shouldCheck = isAvailable && interfaceChanged && !state.isSystemSleeping
+            case .systemWillSleep:
+                shouldCheck = false
+            }
+            guard shouldCheck else { return }
+            self.triggerConnectedWakeHealthCheck(for: attemptId)
+        }
+
+        let cancelImmediately = stateLock.withLock { () -> Bool in
+            guard self.activeAttemptId == attemptId,
+                  self.isActiveAttemptEstablished,
+                  self.storedConnectionState == .connected else {
+                return true
+            }
+            self.connectedWakeObserverID = obsID
+            return false
+        }
+        if cancelImmediately {
+            networkWakeMonitor.removeObserver(obsID)
+        }
+    }
+
+    private func triggerConnectedWakeHealthCheck(for attemptId: UUID) {
+        let shouldSpawn = stateLock.withLock { () -> Bool in
+            guard self.activeAttemptId == attemptId,
+                  self.isActiveAttemptEstablished,
+                  self.storedConnectionState == .connected,
+                  !self.explicitDisconnectRequested else {
+                return false
+            }
+            return true
+        }
+        guard shouldSpawn else { return }
+
+        let task = Task.detached(priority: .utility) { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            let timeout = self.wakeHealthCheckTimeout
+            let customCheck = self.wakeHealthCheckAction
+            let isAlive: Bool = await withTaskGroup(of: Bool.self) { group in
+                group.addTask {
+                    if let customCheck {
+                        return await customCheck()
+                    }
+                    return await self.runOneShotProbeOutput("true") != nil
+                }
+                group.addTask {
+                    try? await Task.sleep(for: timeout)
+                    return false
+                }
+                let first = await group.next() ?? false
+                group.cancelAll()
+                return first
+            }
+            guard !Task.isCancelled else { return }
+            guard !isAlive else { return }
+
+            let shouldRecover = self.stateLock.withLock { () -> Bool in
+                self.activeAttemptId == attemptId
+                    && self.storedConnectionState == .connected
+                    && !self.explicitDisconnectRequested
+            }
+            guard shouldRecover else { return }
+
+            await self.disconnect(cancelSelfHeal: false)
+            if self.autoSelfHealEnabled {
+                self.scheduleSelfHealingReconnectIfNeeded()
+            }
+        }
+
+        let prev = stateLock.withLock { () -> Task<Void, Never>? in
+            guard self.activeAttemptId == attemptId, self.storedConnectionState == .connected else {
+                return task
+            }
+            let old = self.wakeHealthCheckTask
+            self.wakeHealthCheckTask = task
+            return old
+        }
+        prev?.cancel()
+    }
 
     /// Triggers network/sleep-aware staggered reconnection when an established session disconnects unexpectedly.
     public func scheduleSelfHealingReconnectIfNeeded() {
@@ -3393,6 +3671,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                 "-o", "ConnectTimeout=\(connectTimeout)",
             ] + authArgs + jumpArgs + ctrlArgs + [
                 "-p", "\(self.session.port)",
+                "--",
                 "\(self.session.username)@\(self.sshDestinationHost)",
                 command
             ]
@@ -3403,6 +3682,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                 "-o", "ConnectTimeout=\(connectTimeout)",
             ] + authArgs + jumpArgs + ctrlArgs + [
                 "-p", "\(self.session.port)",
+                "--",
                 "\(self.session.username)@\(self.sshDestinationHost)",
                 command
             ]
@@ -3411,6 +3691,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
 
     /// Executes a one-shot remote command over multiplexed SSH socket
     public func executeCommand(_ command: String) async throws -> String {
+        try Self.validateDestination(username: session.username, host: session.host)
         try await resolvePasswordIfNeeded()
         _ = ensurePoolLeaseIfNeeded()
         return try await withControlSocketGate {
@@ -3425,13 +3706,19 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             process.standardError = FileHandle.nullDevice
             let grants = try self.configureStoreProcess(process, accesses: [keyAccess, certAccess])
             defer { grants?.close() }
+            let startNs = DispatchTime.now().uptimeNanoseconds
             let outData = try await Self.runProbeProcess(process)
+            if process.terminationStatus == 0 {
+                let elapsedMs = Int((DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000)
+                self.recordLatencySample(ms: elapsedMs)
+            }
             return String(data: outData, encoding: .utf8) ?? ""
         }
     }
 
     /// Executes a one-shot remote command and captures stdout, stderr, exit code, and duration in milliseconds.
     public func executeCommandWithResult(_ command: String) async throws -> SSHCommandResult {
+        try Self.validateDestination(username: session.username, host: session.host)
         try await resolvePasswordIfNeeded()
         _ = ensurePoolLeaseIfNeeded()
         return try await withControlSocketGate {
@@ -3455,6 +3742,9 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             let startNs = DispatchTime.now().uptimeNanoseconds
             let (outData, errData) = try await Self.runProcessWithOutput(process, outPipe: outPipe, errPipe: errPipe)
             let durationMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+            if process.terminationStatus == 0 {
+                self.recordLatencySample(ms: Int(durationMs.rounded()))
+            }
             return SSHCommandResult(
                 stdout: String(decoding: outData, as: UTF8.self),
                 stderr: String(decoding: errData, as: UTF8.self),
@@ -3473,6 +3763,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     /// Tests connectivity and credential authentication to the remote SSH server
     public func testConnection(explicitPassword: String? = nil, timeoutSeconds: Int = 5) async -> SSHTestConnectionResult {
         do {
+            try Self.validateDestination(username: session.username, host: session.host)
             if let explicitPassword {
                 stateLock.withLock { self.resolvedPassword = explicitPassword }
                 try await resolveJumpServerIfNeeded()
@@ -3530,6 +3821,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             "-o", "ControlMaster=no",
         ] + authArgs + jumpArgs + [
             "-p", "\(self.session.port)",
+            "--",
             "\(self.session.username)@\(self.sshDestinationHost)",
             probeCommand
         ]
@@ -3563,6 +3855,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
             let elapsedMs = max(1, Int(Date().timeIntervalSince(start) * 1000))
             
             if process.terminationStatus == 0 {
+                self.recordLatencySample(ms: elapsedMs)
                 let info = String(data: stdoutData, encoding: .utf8)?
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 let cleanInfo = (info == "ok" || info?.isEmpty == true) ? nil : info
@@ -3714,6 +4007,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     
     // SFTP implementation
     public func listDirectory(path: String) async throws -> [SFTPItem] {
+        try Self.validateDestination(username: session.username, host: session.host)
         try await resolvePasswordIfNeeded()
         _ = ensurePoolLeaseIfNeeded()
         let keyAccess = try acquirePrivateKeyAccess()
@@ -3755,6 +4049,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                     "-o", "StrictHostKeyChecking=accept-new",
                 ] + authArgs + jumpArgs + ctrlArgs + [
                     "-p", "\(session.port)",
+                    "--",
                     "\(session.username)@\(sshDestinationHost)",
                     cmd
                 ]
@@ -3764,6 +4059,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                     "-o", "StrictHostKeyChecking=accept-new",
                 ] + authArgs + jumpArgs + ctrlArgs + [
                     "-p", "\(session.port)",
+                    "--",
                     "\(session.username)@\(sshDestinationHost)",
                     cmd
                 ]
@@ -3957,130 +4253,138 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     }
 
     public func downloadFile(remotePath: String, localURL: URL, progress: @Sendable @escaping (Double) -> Void) async throws {
+        try Self.validateDestination(username: session.username, host: session.host)
         try await resolvePasswordIfNeeded()
         _ = ensurePoolLeaseIfNeeded()
         let resolvedRemotePath = await resolveRemotePathForTransfer(remotePath)
-        let keyAccess = try acquirePrivateKeyAccess()
-        defer { keyAccess?.close() }
-        let certAccess = try acquireCertificateAccess()
-        defer { certAccess?.close() }
-        let localAccess = distributionChannel == .appStore ? try fileAccessStore.acquire(localURL) : nil
-        defer { localAccess?.close() }
-        let accessibleURL = localAccess?.url ?? localURL
-        let process = Process()
-        process.standardInput = FileHandle.nullDevice
-        let sshpass = self.sshpassExecutablePath
-        
-        var baseArgs: [String] = [
-            "-r",
-            "-o", "StrictHostKeyChecking=accept-new",
-            "-o", "ConnectTimeout=10",
-            "-o", "ServerAliveInterval=15",
-            "-o", "ServerAliveCountMax=3"
-        ]
-        baseArgs.append(contentsOf: scpControlMasterArguments())
-        baseArgs.append(contentsOf: sshAuthArgs(privateKeyURL: keyAccess?.url, certificateURL: certAccess?.url))
-        baseArgs.append(contentsOf: advancedConnectionArgs(channel: .scp))
-        // Modern scp uses SFTP: the remote path is already one argv operand.
-        // Shell quote characters would become part of the filename.
-        let escapedRemote = resolvedRemotePath
-        baseArgs.append(contentsOf: [
-            "-P", "\(session.port)",
-            Self.scpRemoteSpecifier(username: session.username, host: session.host, path: escapedRemote),
-            accessibleURL.path
-        ])
-        
-        if let pw = currentResolvedPassword, !pw.isEmpty, let passBin = sshpass {
-            process.executableURL = URL(fileURLWithPath: passBin)
-            process.arguments = sshpassArguments(secret: pw, tool: "/usr/bin/scp") + baseArgs
-        } else {
-            let hasStoreAuth = distributionChannel == .appStore && !(currentResolvedPassword?.isEmpty ?? true)
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/scp")
-            process.arguments = (hasStoreAuth ? [] : ["-o", "BatchMode=yes"]) + baseArgs
+        try await withControlSocketGate {
+            let keyAccess = try acquirePrivateKeyAccess()
+            defer { keyAccess?.close() }
+            let certAccess = try acquireCertificateAccess()
+            defer { certAccess?.close() }
+            let localAccess = distributionChannel == .appStore ? try fileAccessStore.acquire(localURL) : nil
+            defer { localAccess?.close() }
+            let accessibleURL = localAccess?.url ?? localURL
+            let process = Process()
+            process.standardInput = FileHandle.nullDevice
+            let sshpass = self.sshpassExecutablePath
+            
+            var baseArgs: [String] = [
+                "-r",
+                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "ConnectTimeout=10",
+                "-o", "ServerAliveInterval=15",
+                "-o", "ServerAliveCountMax=3"
+            ]
+            baseArgs.append(contentsOf: scpControlMasterArguments())
+            baseArgs.append(contentsOf: sshAuthArgs(privateKeyURL: keyAccess?.url, certificateURL: certAccess?.url))
+            baseArgs.append(contentsOf: advancedConnectionArgs(channel: .scp))
+            // Modern scp uses SFTP: the remote path is already one argv operand.
+            // Shell quote characters would become part of the filename.
+            let escapedRemote = resolvedRemotePath
+            baseArgs.append(contentsOf: [
+                "-P", "\(session.port)",
+                "--",
+                Self.scpRemoteSpecifier(username: session.username, host: session.host, path: escapedRemote),
+                accessibleURL.path
+            ])
+            
+            if let pw = currentResolvedPassword, !pw.isEmpty, let passBin = sshpass {
+                process.executableURL = URL(fileURLWithPath: passBin)
+                process.arguments = sshpassArguments(secret: pw, tool: "/usr/bin/scp") + baseArgs
+            } else {
+                let hasStoreAuth = distributionChannel == .appStore && !(currentResolvedPassword?.isEmpty ?? true)
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/scp")
+                process.arguments = (hasStoreAuth ? [] : ["-o", "BatchMode=yes"]) + baseArgs
+            }
+            let errPipe = Pipe()
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = errPipe
+            let grants = try configureStoreProcess(process, accesses: [keyAccess, certAccess, localAccess])
+            defer { grants?.close() }
+            let errorOutput = try await Self.runSCPProcess(process, standardError: errPipe)
+            guard process.terminationStatus == 0 else {
+                let errMsg = String(data: errorOutput, encoding: .utf8) ?? "scp download failed"
+                throw NSError(domain: "ApexSSH", code: Int(process.terminationStatus), userInfo: [NSLocalizedDescriptionKey: errMsg])
+            }
+            progress(1.0)
         }
-        let errPipe = Pipe()
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = errPipe
-        let grants = try configureStoreProcess(process, accesses: [keyAccess, certAccess, localAccess])
-        defer { grants?.close() }
-        let errorOutput = try await Self.runSCPProcess(process, standardError: errPipe)
-        guard process.terminationStatus == 0 else {
-            let errMsg = String(data: errorOutput, encoding: .utf8) ?? "scp download failed"
-            throw NSError(domain: "ApexSSH", code: Int(process.terminationStatus), userInfo: [NSLocalizedDescriptionKey: errMsg])
-        }
-        progress(1.0)
     }
     
     public func uploadFile(localURL: URL, remotePath: String, progress: @Sendable @escaping (Double) -> Void) async throws {
+        try Self.validateDestination(username: session.username, host: session.host)
         try await resolvePasswordIfNeeded()
         _ = ensurePoolLeaseIfNeeded()
         let resolvedRemotePath = await resolveRemotePathForTransfer(remotePath)
-        let keyAccess = try acquirePrivateKeyAccess()
-        defer { keyAccess?.close() }
-        let certAccess = try acquireCertificateAccess()
-        defer { certAccess?.close() }
-        let localAccess = distributionChannel == .appStore ? try fileAccessStore.acquire(localURL) : nil
-        defer { localAccess?.close() }
-        let accessibleURL = localAccess?.url ?? localURL
-        let process = Process()
-        process.standardInput = FileHandle.nullDevice
-        let sshpass = self.sshpassExecutablePath
-        
-        var baseArgs: [String] = [
-            "-r",
-            "-o", "StrictHostKeyChecking=accept-new",
-            "-o", "ConnectTimeout=10",
-            "-o", "ServerAliveInterval=15",
-            "-o", "ServerAliveCountMax=3"
-        ]
-        baseArgs.append(contentsOf: scpControlMasterArguments())
-        baseArgs.append(contentsOf: sshAuthArgs(privateKeyURL: keyAccess?.url, certificateURL: certAccess?.url))
-        baseArgs.append(contentsOf: advancedConnectionArgs(channel: .scp))
-        // Modern scp uses SFTP: the remote path is already one argv operand.
-        // Shell quote characters would become part of the filename.
-        let escapedRemote = resolvedRemotePath
-        baseArgs.append(contentsOf: [
-            "-P", "\(session.port)",
-            accessibleURL.path,
-            Self.scpRemoteSpecifier(username: session.username, host: session.host, path: escapedRemote)
-        ])
-        
-        if let pw = currentResolvedPassword, !pw.isEmpty, let passBin = sshpass {
-            process.executableURL = URL(fileURLWithPath: passBin)
-            process.arguments = sshpassArguments(secret: pw, tool: "/usr/bin/scp") + baseArgs
-        } else {
-            let hasStoreAuth = distributionChannel == .appStore && !(currentResolvedPassword?.isEmpty ?? true)
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/scp")
-            process.arguments = (hasStoreAuth ? [] : ["-o", "BatchMode=yes"]) + baseArgs
-        }
-        let errPipe = Pipe()
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = errPipe
-        let grants = try configureStoreProcess(process, accesses: [keyAccess, certAccess, localAccess])
-        defer { grants?.close() }
-        let totalBytes = max(1, TransferManager.currentTransferredBytes(at: accessibleURL))
-        let progressMonitor = Task.detached(priority: .utility) {
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 150_000_000)
-                guard !Task.isCancelled, process.isRunning else { continue }
-                let pid = process.processIdentifier
-                if pid > 0 {
-                    let readBytes = Self.currentUploadReadBytes(forPid: pid, targetURL: accessibleURL)
-                    if readBytes > 0 {
-                        let fraction = min(0.99, Double(readBytes) / Double(totalBytes))
-                        progress(fraction)
+        try await withControlSocketGate {
+            let keyAccess = try acquirePrivateKeyAccess()
+            defer { keyAccess?.close() }
+            let certAccess = try acquireCertificateAccess()
+            defer { certAccess?.close() }
+            let localAccess = distributionChannel == .appStore ? try fileAccessStore.acquire(localURL) : nil
+            defer { localAccess?.close() }
+            let accessibleURL = localAccess?.url ?? localURL
+            let process = Process()
+            process.standardInput = FileHandle.nullDevice
+            let sshpass = self.sshpassExecutablePath
+            
+            var baseArgs: [String] = [
+                "-r",
+                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "ConnectTimeout=10",
+                "-o", "ServerAliveInterval=15",
+                "-o", "ServerAliveCountMax=3"
+            ]
+            baseArgs.append(contentsOf: scpControlMasterArguments())
+            baseArgs.append(contentsOf: sshAuthArgs(privateKeyURL: keyAccess?.url, certificateURL: certAccess?.url))
+            baseArgs.append(contentsOf: advancedConnectionArgs(channel: .scp))
+            // Modern scp uses SFTP: the remote path is already one argv operand.
+            // Shell quote characters would become part of the filename.
+            let escapedRemote = resolvedRemotePath
+            baseArgs.append(contentsOf: [
+                "-P", "\(session.port)",
+                "--",
+                accessibleURL.path,
+                Self.scpRemoteSpecifier(username: session.username, host: session.host, path: escapedRemote)
+            ])
+            
+            if let pw = currentResolvedPassword, !pw.isEmpty, let passBin = sshpass {
+                process.executableURL = URL(fileURLWithPath: passBin)
+                process.arguments = sshpassArguments(secret: pw, tool: "/usr/bin/scp") + baseArgs
+            } else {
+                let hasStoreAuth = distributionChannel == .appStore && !(currentResolvedPassword?.isEmpty ?? true)
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/scp")
+                process.arguments = (hasStoreAuth ? [] : ["-o", "BatchMode=yes"]) + baseArgs
+            }
+            let errPipe = Pipe()
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = errPipe
+            let grants = try configureStoreProcess(process, accesses: [keyAccess, certAccess, localAccess])
+            defer { grants?.close() }
+            let totalBytes = max(1, TransferManager.currentTransferredBytes(at: accessibleURL))
+            let progressMonitor = Task.detached(priority: .utility) {
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    guard !Task.isCancelled, process.isRunning else { continue }
+                    let pid = process.processIdentifier
+                    if pid > 0 {
+                        let readBytes = Self.currentUploadReadBytes(forPid: pid, targetURL: accessibleURL)
+                        if readBytes > 0 {
+                            let fraction = min(0.99, Double(readBytes) / Double(totalBytes))
+                            progress(fraction)
+                        }
                     }
                 }
             }
+            defer { progressMonitor.cancel() }
+            let errorOutput = try await Self.runSCPProcess(process, standardError: errPipe)
+            progressMonitor.cancel()
+            guard process.terminationStatus == 0 else {
+                let errMsg = String(data: errorOutput, encoding: .utf8) ?? "scp upload failed"
+                throw NSError(domain: "ApexSSH", code: Int(process.terminationStatus), userInfo: [NSLocalizedDescriptionKey: errMsg])
+            }
+            progress(1.0)
         }
-        defer { progressMonitor.cancel() }
-        let errorOutput = try await Self.runSCPProcess(process, standardError: errPipe)
-        progressMonitor.cancel()
-        guard process.terminationStatus == 0 else {
-            let errMsg = String(data: errorOutput, encoding: .utf8) ?? "scp upload failed"
-            throw NSError(domain: "ApexSSH", code: Int(process.terminationStatus), userInfo: [NSLocalizedDescriptionKey: errMsg])
-        }
-        progress(1.0)
     }
 
     /// Inspects open vnode file descriptors of `rootPid` (and any child processes like `scp` under `sshpass`)
@@ -4220,6 +4524,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
     }
 
     private func executeRemoteCommand(_ cmd: String) async throws {
+        try Self.validateDestination(username: session.username, host: session.host)
         try await resolvePasswordIfNeeded()
         _ = ensurePoolLeaseIfNeeded()
         try await withControlSocketGate {
@@ -4243,6 +4548,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                     "-o", "StrictHostKeyChecking=accept-new",
                 ] + authArgs + jumpArgs + ctrlArgs + [
                     "-p", "\(session.port)",
+                    "--",
                     "\(session.username)@\(sshDestinationHost)",
                     cmd
                 ]
@@ -4252,6 +4558,7 @@ public final class NativeSSHSession: SSHSessionProtocol, @unchecked Sendable {
                     "-o", "StrictHostKeyChecking=accept-new",
                 ] + authArgs + jumpArgs + ctrlArgs + [
                     "-p", "\(session.port)",
+                    "--",
                     "\(session.username)@\(sshDestinationHost)",
                     cmd
                 ]

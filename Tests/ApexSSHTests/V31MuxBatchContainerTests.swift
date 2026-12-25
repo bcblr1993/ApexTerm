@@ -196,7 +196,7 @@ final class V31MuxBatchContainerTests: XCTestCase {
     func testTC_V31_03_BatchCommandTemplatePersistenceAndInterpolation() throws {
         let suite = "v31-batch-tpl-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomainAndPlist(forName: suite) }
 
         let store = BatchCommandTemplateStore(defaults: defaults, storageKey: "test.batch.templates")
         XCTAssertGreaterThanOrEqual(store.templates.count, BatchCommandTemplate.curatedDefaults.count)

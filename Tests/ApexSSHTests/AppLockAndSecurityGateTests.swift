@@ -43,14 +43,14 @@ final class AppLockAndSecurityGateTests: XCTestCase {
     private func makeIsolatedDefaults() -> (defaults: UserDefaults, suiteName: String) {
         let suiteName = "com.apexterm.tests.applock.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
+        defaults.removePersistentDomainAndPlist(forName: suiteName)
         return (defaults, suiteName)
     }
 
     // MARK: - TC-V29-17: App Lock unlock with Touch ID and failure retention
     func testTCV29_17_AppLockUnlockSuccessAndFailureHandling() async {
         let (defaults, suite) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomainAndPlist(forName: suite) }
 
         let auth = MockBiometricAuthenticator(nextResult: .failure(AppLockError.authenticationFailed))
         let manager = AppLockManager(userDefaults: defaults, authenticator: auth)
@@ -77,7 +77,7 @@ final class AppLockAndSecurityGateTests: XCTestCase {
     // MARK: - TC-V29-18: Idle timeout auto-lock and activity countdown reset
     func testTCV29_18_IdleTimeoutAndRecordUserActivityReset() async {
         let (defaults, suite) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomainAndPlist(forName: suite) }
 
         let start = Date(timeIntervalSince1970: 1_700_000_000)
         let manager = AppLockManager(
@@ -115,7 +115,7 @@ final class AppLockAndSecurityGateTests: XCTestCase {
     // MARK: - TC-V29-19: Background lock requires both appLockEnabled and lockOnAppBackground
     func testTCV29_19_LockOnAppBackgroundRequiresBothFlagsEnabled() {
         let (defaults, suite) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomainAndPlist(forName: suite) }
 
         let manager = AppLockManager(userDefaults: defaults, authenticator: MockBiometricAuthenticator())
 
@@ -147,7 +147,7 @@ final class AppLockAndSecurityGateTests: XCTestCase {
     // MARK: - TC-V29-20: Sensitive action gate bypasses when disabled and enforces when enabled
     func testTCV29_20_SensitiveActionSecurityGateEnforcement() async {
         let (defaults, suite) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomainAndPlist(forName: suite) }
 
         let auth = MockBiometricAuthenticator(nextResult: .failure(AppLockError.authenticationCancelled))
         let manager = AppLockManager(userDefaults: defaults, authenticator: auth)

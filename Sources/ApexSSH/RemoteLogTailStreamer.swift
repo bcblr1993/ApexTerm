@@ -542,6 +542,39 @@ public final class RemoteLogTailStreamer: ObservableObject {
         )
     }
 
+    /// Builds SSH argv for remote `tail -F` streaming, allocating a remote PTY (`-tt`)
+    /// so closing local `ssh` delivers SIGHUP immediately even on quiet logs.
+    nonisolated static func buildSSHStreamArguments(
+        session: Session,
+        authArgs: [String],
+        jumpArgs: [String],
+        controlArgs: [String],
+        tailCommand: String,
+        includeBatchMode: Bool
+    ) -> [String] {
+        let host = strippedDestinationHost(session.host)
+        let target = "\(session.username)@\(host)"
+        var args: [String] = []
+        if includeBatchMode {
+            args.append(contentsOf: ["-o", "BatchMode=yes"])
+        }
+        args.append(contentsOf: [
+            "-tt",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "ConnectTimeout=10",
+        ])
+        args.append(contentsOf: authArgs)
+        args.append(contentsOf: jumpArgs)
+        args.append(contentsOf: controlArgs)
+        args.append(contentsOf: [
+            "-p", "\(session.port)",
+            "--",
+            target,
+            tailCommand
+        ])
+        return args
+    }
+
     nonisolated private static func makeNativeSSHStream(
         nativeSession: NativeSSHSession,
         tailCommand: String
@@ -563,6 +596,10 @@ public final class RemoteLogTailStreamer: ObservableObject {
                     certAccess?.close()
                 }
                 do {
+                    try NativeSSHSession.validateDestination(
+                        username: nativeSession.session.username,
+                        host: nativeSession.session.host
+                    )
                     let resolvedSecret = await SSHTunnelManager.resolveSecret(for: nativeSession.session)
                     keyAccess = try nativeSession.acquirePrivateKeyAccess()
                     certAccess = try nativeSession.acquireCertificateAccess()
@@ -579,8 +616,6 @@ public final class RemoteLogTailStreamer: ObservableObject {
                     )
                     let jumpArgs = nativeSession.advancedConnectionArgs(channel: .nonInteractiveSSH)
                     let ctrlArgs = nativeSession.controlMasterArguments
-                    let host = strippedDestinationHost(nativeSession.session.host)
-                    let target = "\(nativeSession.session.username)@\(host)"
                     let channel = DistributionChannel.current
 
                     var binaryPath = "/usr/bin/ssh"
@@ -589,25 +624,24 @@ public final class RemoteLogTailStreamer: ObservableObject {
                     if let secret = resolvedSecret, !secret.isEmpty,
                        let passBin = nativeSession.sshpassExecutablePath {
                         binaryPath = passBin
-                        args = nativeSession.sshpassArguments(secret: secret, tool: "/usr/bin/ssh") + [
-                            "-o", "StrictHostKeyChecking=accept-new",
-                            "-o", "ConnectTimeout=10",
-                        ] + authArgs + jumpArgs + ctrlArgs + [
-                            "-p", "\(nativeSession.session.port)",
-                            "--",
-                            target,
-                            tailCommand
-                        ]
+                        let sshArgs = buildSSHStreamArguments(
+                            session: nativeSession.session,
+                            authArgs: authArgs,
+                            jumpArgs: jumpArgs,
+                            controlArgs: ctrlArgs,
+                            tailCommand: tailCommand,
+                            includeBatchMode: false
+                        )
+                        args = nativeSession.sshpassArguments(secret: secret, tool: "/usr/bin/ssh") + sshArgs
                     } else {
-                        args = (hasStoreAuth ? [] : ["-o", "BatchMode=yes"]) + [
-                            "-o", "StrictHostKeyChecking=accept-new",
-                            "-o", "ConnectTimeout=10",
-                        ] + authArgs + jumpArgs + ctrlArgs + [
-                            "-p", "\(nativeSession.session.port)",
-                            "--",
-                            target,
-                            tailCommand
-                        ]
+                        args = buildSSHStreamArguments(
+                            session: nativeSession.session,
+                            authArgs: authArgs,
+                            jumpArgs: jumpArgs,
+                            controlArgs: ctrlArgs,
+                            tailCommand: tailCommand,
+                            includeBatchMode: !hasStoreAuth
+                        )
                     }
 
                     let process = Process()
@@ -768,6 +802,20 @@ public final class RemoteLogTailStreamer: ObservableObject {
         }
     }
 
+    /// Exposed for testing: streams stdout/stderr lines of an arbitrary local process, draining both
+    /// pipes to EOF via `DispatchGroup` before completing.
+    nonisolated static func makeProcessLineStreamForTesting(
+        executableURL: URL,
+        arguments: [String]
+    ) -> AsyncThrowingStream<String, Error> {
+        makeProcessLineStream(
+            executableURL: executableURL,
+            arguments: arguments,
+            grants: nil,
+            accesses: []
+        )
+    }
+
     nonisolated private static func streamProcessPipes(
         process: Process,
         stdoutPipe: Pipe,
@@ -778,22 +826,38 @@ public final class RemoteLogTailStreamer: ObservableObject {
         let stderrTail = OSAllocatedUnfairLock(initialState: Data())
         let accumulator = PipeLineAccumulator()
         let ioQueue = DispatchQueue(label: "com.apexterm.remote-log-tail.io", qos: .userInitiated)
+        let drainGroup = DispatchGroup()
 
         let stdoutFD = stdoutPipe.fileHandleForReading.fileDescriptor
         let stderrFD = stderrPipe.fileHandleForReading.fileDescriptor
+        let stdoutFlags = fcntl(stdoutFD, F_GETFL, 0)
+        if stdoutFlags >= 0 { _ = fcntl(stdoutFD, F_SETFL, stdoutFlags | O_NONBLOCK) }
+        let stderrFlags = fcntl(stderrFD, F_GETFL, 0)
+        if stderrFlags >= 0 { _ = fcntl(stderrFD, F_SETFL, stderrFlags | O_NONBLOCK) }
+
         let stdoutSource = DispatchSource.makeReadSource(fileDescriptor: stdoutFD, queue: ioQueue)
         let stderrSource = DispatchSource.makeReadSource(fileDescriptor: stderrFD, queue: ioQueue)
 
+        drainGroup.enter()
         var readBuffer = [UInt8](repeating: 0, count: 16_384)
         stdoutSource.setEventHandler {
-            let n = read(stdoutFD, &readBuffer, readBuffer.count)
-            if n > 0 {
-                let chunk = Data(readBuffer[0..<n])
-                if let readyLines = accumulator.appendChunk(chunk), !readyLines.isEmpty {
-                    continuation.yield(readyLines)
+            while true {
+                let n = read(stdoutFD, &readBuffer, readBuffer.count)
+                if n > 0 {
+                    let chunk = Data(readBuffer[0..<n])
+                    if let readyLines = accumulator.appendChunk(chunk), !readyLines.isEmpty {
+                        continuation.yield(readyLines)
+                    }
+                } else if n == 0 {
+                    if !stdoutSource.isCancelled { stdoutSource.cancel() }
+                    break
+                } else {
+                    let err = errno
+                    if err == EINTR { continue }
+                    if err == EAGAIN || err == EWOULDBLOCK { break }
+                    if !stdoutSource.isCancelled { stdoutSource.cancel() }
+                    break
                 }
-            } else if n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN) {
-                stdoutSource.cancel()
             }
         }
         stdoutSource.setCancelHandler {
@@ -802,25 +866,37 @@ public final class RemoteLogTailStreamer: ObservableObject {
                 continuation.yield(trailing)
             }
             try? stdoutPipe.fileHandleForReading.close()
+            drainGroup.leave()
         }
 
+        drainGroup.enter()
         var errBuffer = [UInt8](repeating: 0, count: 4096)
         stderrSource.setEventHandler {
-            let n = read(stderrFD, &errBuffer, errBuffer.count)
-            if n > 0 {
-                let chunk = Data(errBuffer[0..<n])
-                stderrTail.withLock { buf in
-                    buf.append(chunk)
-                    if buf.count > 16_384 {
-                        buf = Data(buf.suffix(16_384))
+            while true {
+                let n = read(stderrFD, &errBuffer, errBuffer.count)
+                if n > 0 {
+                    let chunk = Data(errBuffer[0..<n])
+                    stderrTail.withLock { buf in
+                        buf.append(chunk)
+                        if buf.count > 16_384 {
+                            buf = Data(buf.suffix(16_384))
+                        }
                     }
+                } else if n == 0 {
+                    if !stderrSource.isCancelled { stderrSource.cancel() }
+                    break
+                } else {
+                    let err = errno
+                    if err == EINTR { continue }
+                    if err == EAGAIN || err == EWOULDBLOCK { break }
+                    if !stderrSource.isCancelled { stderrSource.cancel() }
+                    break
                 }
-            } else if n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN) {
-                stderrSource.cancel()
             }
         }
         stderrSource.setCancelHandler {
             try? stderrPipe.fileHandleForReading.close()
+            drainGroup.leave()
         }
 
         stdoutSource.resume()
@@ -853,6 +929,8 @@ public final class RemoteLogTailStreamer: ObservableObject {
                         }
                     }
                 } catch {
+                    try? stdoutPipe.fileHandleForWriting.close()
+                    try? stderrPipe.fileHandleForWriting.close()
                     let shouldResume = resumed.withLock { flag -> Bool in
                         if flag { return false }
                         flag = true
@@ -864,8 +942,10 @@ public final class RemoteLogTailStreamer: ObservableObject {
                 }
             }
         } catch {
-            stdoutSource.cancel()
-            stderrSource.cancel()
+            ioQueue.async {
+                if !stdoutSource.isCancelled { stdoutSource.cancel() }
+                if !stderrSource.isCancelled { stderrSource.cancel() }
+            }
             if isCancelled() || error is CancellationError {
                 continuation.finish()
                 return
@@ -873,12 +953,25 @@ public final class RemoteLogTailStreamer: ObservableObject {
             throw error
         }
 
-        // Drain any buffered pipe data before closing dispatch sources
+        // Wait for both stdout and stderr pipe sources to drain to EOF via DispatchGroup.
+        // A bounded fallback timeout ensures a leaked grandchild FD cannot hang completion forever.
         await withCheckedContinuation { (drainCont: CheckedContinuation<Void, Never>) in
-            ioQueue.async {
+            let resumed = OSAllocatedUnfairLock(initialState: false)
+            let timeoutItem = DispatchWorkItem {
                 if !stdoutSource.isCancelled { stdoutSource.cancel() }
                 if !stderrSource.isCancelled { stderrSource.cancel() }
-                drainCont.resume()
+            }
+            ioQueue.asyncAfter(deadline: .now() + .milliseconds(750), execute: timeoutItem)
+            drainGroup.notify(queue: ioQueue) {
+                timeoutItem.cancel()
+                let shouldResume = resumed.withLock { done -> Bool in
+                    if done { return false }
+                    done = true
+                    return true
+                }
+                if shouldResume {
+                    drainCont.resume()
+                }
             }
         }
 

@@ -85,7 +85,7 @@ final class V30CoreSecurityTests: XCTestCase {
     private func makeIsolatedDefaults(prefix: String = "v30") -> (defaults: UserDefaults, suite: String) {
         let suite = "com.apexterm.tests.\(prefix).\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
+        defaults.removePersistentDomainAndPlist(forName: suite)
         return (defaults, suite)
     }
 
@@ -93,7 +93,7 @@ final class V30CoreSecurityTests: XCTestCase {
 
     func testTCV30_01_AppLockAuthenticatedDowngradeProtectionAndLockNotification() async {
         let (defaults, suite) = makeIsolatedDefaults(prefix: "applock")
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomainAndPlist(forName: suite) }
 
         let auth = MockBiometricAuthenticator(nextResult: .success(()))
         let manager = AppLockManager(userDefaults: defaults, authenticator: auth)
@@ -183,7 +183,7 @@ final class V30CoreSecurityTests: XCTestCase {
 
     func testTCV30_02_SensitivePasteboardHelperConcealedMarkersAndConditionalAutoClear() {
         let (defaults, suite) = makeIsolatedDefaults(prefix: "pasteboard")
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomainAndPlist(forName: suite) }
 
         let pasteboard = MockPasteboard()
         var scheduledActions: [(delay: TimeInterval, action: @MainActor () -> Void)] = []
@@ -291,7 +291,7 @@ final class V30CoreSecurityTests: XCTestCase {
 
         // Locked notification redaction
         let (defaults, suite) = makeIsolatedDefaults(prefix: "notify")
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomainAndPlist(forName: suite) }
 
         let sink = MockNotificationDeliverer()
         var locked = true

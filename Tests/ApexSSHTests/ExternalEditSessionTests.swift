@@ -10,7 +10,7 @@ final class ExternalEditSessionTests: XCTestCase {
     private func makeIsolatedDefaults() -> (UserDefaults, String) {
         let suiteName = "ExternalEditSessionTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
+        defaults.removePersistentDomainAndPlist(forName: suiteName)
         return (defaults, suiteName)
     }
 
@@ -29,7 +29,7 @@ final class ExternalEditSessionTests: XCTestCase {
     // MARK: - TC-V29-01: Opening creates isolated temp file with downloaded bytes and records initial SHA-256 hash
     func testTC_V29_01_OpenCreatesIsolatedTempFileAndRecordsInitialSHA256() async throws {
         let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defer { defaults.removePersistentDomainAndPlist(forName: suiteName) }
 
         let initialContent = Data("server {\n    listen 8080;\n}\n".utf8)
         let manager = ExternalEditSessionManager(
@@ -78,7 +78,7 @@ final class ExternalEditSessionTests: XCTestCase {
     // MARK: - TC-V29-02: Atomic rename replacement triggers debounced auto-upload once with new bytes
     func testTC_V29_02_AtomicRenameSaveTriggersDebouncedAutoUploadOnce() async throws {
         let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defer { defaults.removePersistentDomainAndPlist(forName: suiteName) }
 
         final class UploadRecorder: @unchecked Sendable {
             private let lock = NSLock()
@@ -147,7 +147,7 @@ final class ExternalEditSessionTests: XCTestCase {
     // MARK: - TC-V29-03: Touching or rewriting identical content does NOT trigger redundant upload
     func testTC_V29_03_IdenticalContentTouchOrRewriteDoesNotUpload() async throws {
         let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defer { defaults.removePersistentDomainAndPlist(forName: suiteName) }
 
         let uploadCount = OSAllocatedUnfairLock(initialState: 0)
         let initialData = Data("APP_ENV=production\nLOG_LEVEL=info\n".utf8)
@@ -192,7 +192,7 @@ final class ExternalEditSessionTests: XCTestCase {
     // MARK: - TC-V29-04: Upload failure sets .error(...) status and manual retry recovers to .synced
     func testTC_V29_04_UploadFailureSetsErrorAndManualRetryRecoversToSynced() async throws {
         let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defer { defaults.removePersistentDomainAndPlist(forName: suiteName) }
 
         struct MockUploadError: LocalizedError {
             var errorDescription: String? { "SFTP permission denied" }
@@ -268,7 +268,7 @@ final class ExternalEditSessionTests: XCTestCase {
     // MARK: - TC-V29-05: stopAll(forTabID:) stops watchers only for that tab and deletes temp staging files
     func testTC_V29_05_StopAllForTabIDIsolatesOtherTabsAndDeletesTempFiles() async throws {
         let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defer { defaults.removePersistentDomainAndPlist(forName: suiteName) }
 
         let uploadedPaths = OSAllocatedUnfairLock(initialState: [String]())
         let manager = ExternalEditSessionManager(

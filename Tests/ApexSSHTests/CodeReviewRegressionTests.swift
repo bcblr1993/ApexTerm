@@ -509,7 +509,7 @@ final class CodeReviewRegressionTests: XCTestCase {
     func testEnhancedKeepAliveSettingControlsNativeSSHSession() {
         let suiteName = "com.apexterm.tests.keepalive.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defer { defaults.removePersistentDomainAndPlist(forName: suiteName) }
 
         XCTAssertTrue(NativeSSHSession.isEnhancedKeepAliveEnabled(defaults: defaults), "Enhanced keep-alive must default to true")
         defaults.set(false, forKey: "settings.ssh.keepAliveEnhanced")

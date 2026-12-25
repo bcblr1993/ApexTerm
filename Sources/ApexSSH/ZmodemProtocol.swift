@@ -708,9 +708,32 @@ public struct ZmodemFrameDecoder: Sendable {
 
     /// Consumes raw incoming bytes and returns decoded ZMODEM events in stream order.
     public mutating func consume(_ data: Data) -> [ZmodemDecoderEvent] {
+        guard !data.isEmpty else { return [] }
         var events: [ZmodemDecoderEvent] = []
-        let bytes = Array(data)
-        var index = 0
+        data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            var index = 0
+            while index < bytes.count {
+                let step = consumeNextEvent(in: bytes, from: index)
+                if let event = step.event {
+                    events.append(event)
+                }
+                if step.nextIndex <= index {
+                    break
+                }
+                index = step.nextIndex
+            }
+        }
+        return events
+    }
+
+    /// Batch-decodes a contiguous byte buffer starting at `startIndex`, returning as soon as
+    /// one complete ZMODEM event is decoded or the buffer slice is exhausted.
+    public mutating func consumeNextEvent(
+        in bytes: UnsafeBufferPointer<UInt8>,
+        from startIndex: Int
+    ) -> (event: ZmodemDecoderEvent?, nextIndex: Int) {
+        var index = startIndex
 
         while index < bytes.count {
             let byte = bytes[index]
@@ -724,8 +747,7 @@ public struct ZmodemFrameDecoder: Sendable {
                     consecutiveCanCount = 0
                     expectingOO = false
                     ooOSeenCount = 0
-                    events.append(.cancel)
-                    continue
+                    return (.cancel, index)
                 }
             } else {
                 consecutiveCanCount = 0
@@ -738,7 +760,7 @@ public struct ZmodemFrameDecoder: Sendable {
                         if ooOSeenCount >= 2 {
                             expectingOO = false
                             ooOSeenCount = 0
-                            events.append(.overAndOut)
+                            return (.overAndOut, index)
                         }
                         continue
                     } else if byte == ZmodemConstants.cr || byte == ZmodemConstants.lf || byte == ZmodemConstants.xon {
@@ -777,7 +799,7 @@ public struct ZmodemFrameDecoder: Sendable {
                     state = .sawZPAD
                 default:
                     state = .scanningHeader
-                    events.append(.error(.malformedFrame("Unknown header encoding byte 0x\(String(byte, radix: 16))")))
+                    return (.error(.malformedFrame("Unknown header encoding byte 0x\(String(byte, radix: 16))")), index)
                 }
 
             case .readingHex(var hexChars):
@@ -790,8 +812,7 @@ public struct ZmodemFrameDecoder: Sendable {
                     if byte == ZmodemConstants.zpad {
                         state = .sawZPAD
                     }
-                    events.append(.error(.malformedFrame("Invalid hex digit in ZHEX header")))
-                    continue
+                    return (.error(.malformedFrame("Invalid hex digit in ZHEX header")), index)
                 }
                 hexChars.append(nibble)
                 if hexChars.count < 14 {
@@ -807,13 +828,11 @@ public struct ZmodemFrameDecoder: Sendable {
                     let expectedCRC = ZmodemCRC.crc16(payload)
                     guard receivedCRC == expectedCRC else {
                         state = .scanningHeader
-                        events.append(.error(.invalidCRC))
-                        continue
+                        return (.error(.invalidCRC), index)
                     }
                     guard let frameType = ZmodemFrameType(rawValue: payload[0]) else {
                         state = .scanningHeader
-                        events.append(.error(.malformedFrame("Unknown frame type \(payload[0])")))
-                        continue
+                        return (.error(.malformedFrame("Unknown frame type \(payload[0])")), index)
                     }
                     let header = ZmodemHeader(
                         encoding: .hex,
@@ -831,15 +850,14 @@ public struct ZmodemFrameDecoder: Sendable {
                     continue
                 } else if byte == ZmodemConstants.lf || byte == 0x8A {
                     state = .scanningHeader
-                    events.append(.header(header))
+                    return (.header(header), index)
                 } else if byte == ZmodemConstants.xon {
                     state = .scanningHeader
-                    events.append(.header(header))
+                    return (.header(header), index)
                 } else {
-                    // Header was already CRC-validated; emit and replay this byte.
+                    // Header was already CRC-validated; emit and replay this byte on the next call.
                     state = .scanningHeader
-                    events.append(.header(header))
-                    index -= 1
+                    return (.header(header), index - 1)
                 }
 
             case .readingBinary(let useCRC32, var decoded, let afterZDLE):
@@ -853,8 +871,7 @@ public struct ZmodemFrameDecoder: Sendable {
                     }
                     guard let unescaped = Self.decodeZDLEByte(byte) else {
                         state = .scanningHeader
-                        events.append(.error(.malformedFrame("Invalid ZDLE escape 0x\(String(byte, radix: 16)) in header")))
-                        continue
+                        return (.error(.malformedFrame("Invalid ZDLE escape 0x\(String(byte, radix: 16)) in header")), index)
                     }
                     decoded.append(unescaped)
                 } else if byte == ZmodemConstants.zdle {
@@ -885,12 +902,10 @@ public struct ZmodemFrameDecoder: Sendable {
 
                     state = .scanningHeader
                     guard crcValid else {
-                        events.append(.error(.invalidCRC))
-                        continue
+                        return (.error(.invalidCRC), index)
                     }
                     guard let frameType = ZmodemFrameType(rawValue: payload[0]) else {
-                        events.append(.error(.malformedFrame("Unknown frame type \(payload[0])")))
-                        continue
+                        return (.error(.malformedFrame("Unknown frame type \(payload[0])")), index)
                     }
                     let header = ZmodemHeader(
                         encoding: useCRC32 ? .bin32 : .bin16,
@@ -900,7 +915,7 @@ public struct ZmodemFrameDecoder: Sendable {
                         p2: payload[3],
                         p3: payload[4]
                     )
-                    events.append(.header(header))
+                    return (.header(header), index)
                 }
 
             case .readingSubpacket(let useCRC32, var payload, let afterZDLE):
@@ -923,8 +938,7 @@ public struct ZmodemFrameDecoder: Sendable {
                     }
                     guard let unescaped = Self.decodeZDLEByte(byte) else {
                         state = .scanningHeader
-                        events.append(.error(.malformedFrame("Invalid ZDLE escape 0x\(String(byte, radix: 16)) in subpacket")))
-                        continue
+                        return (.error(.malformedFrame("Invalid ZDLE escape 0x\(String(byte, radix: 16)) in subpacket")), index)
                     }
                     payload.append(unescaped)
                 } else if byte == ZmodemConstants.zdle {
@@ -938,8 +952,7 @@ public struct ZmodemFrameDecoder: Sendable {
 
                 if payload.count > maxSubpacketBytes {
                     state = .scanningHeader
-                    events.append(.error(.subpacketTooLarge(payload.count)))
-                    continue
+                    return (.error(.subpacketTooLarge(payload.count)), index)
                 }
 
                 state = .readingSubpacket(useCRC32: useCRC32, payload: payload, afterZDLE: false)
@@ -954,8 +967,7 @@ public struct ZmodemFrameDecoder: Sendable {
                     }
                     guard let unescaped = Self.decodeZDLEByte(byte) else {
                         state = .scanningHeader
-                        events.append(.error(.malformedFrame("Invalid ZDLE escape in subpacket CRC")))
-                        continue
+                        return (.error(.malformedFrame("Invalid ZDLE escape in subpacket CRC")), index)
                     }
                     crcBytes.append(unescaped)
                 } else if byte == ZmodemConstants.zdle {
@@ -997,8 +1009,7 @@ public struct ZmodemFrameDecoder: Sendable {
 
                     guard crcValid else {
                         state = .scanningHeader
-                        events.append(.error(.invalidCRC))
-                        continue
+                        return (.error(.invalidCRC), index)
                     }
 
                     if end.frameContinues {
@@ -1006,12 +1017,12 @@ public struct ZmodemFrameDecoder: Sendable {
                     } else {
                         state = .scanningHeader
                     }
-                    events.append(.dataSubpacket(payload: payload, end: end))
+                    return (.dataSubpacket(payload: payload, end: end), index)
                 }
             }
         }
 
-        return events
+        return (nil, index)
     }
 
     private static func parseHexNibble(_ byte: UInt8) -> UInt8? {

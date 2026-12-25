@@ -341,12 +341,17 @@ public struct ZmodemStreamDetector: Sendable {
 
 /// Coordinates ZMODEM send/receive transfers over an SSH/PTY byte stream.
 /// Safe to wire directly into `NativeSSHSession` (`setOutputHandler` / `sendInputSync`) and `WorkspaceView`.
-public final class ZmodemTransferSession: Sendable {
+public final class ZmodemTransferSession: @unchecked Sendable {
     private enum Mode {
         case idle
         case awaitingFiles(remoteHeader: ZmodemHeader)
         case receiving(ReceiveContext)
         case sending(SendContext)
+    }
+
+    private enum TimeoutKind {
+        case postZfin
+        case inactivity
     }
 
     private struct ReceiveContext {
@@ -357,8 +362,10 @@ public final class ZmodemTransferSession: Sendable {
         }
 
         struct ActiveFile {
+            let rawFilename: String
             let filename: String
             let destinationURL: URL
+            let stagingURL: URL
             let fileHandle: FileHandle
             let expectedSize: UInt64?
             var bytesWritten: UInt64
@@ -389,6 +396,7 @@ public final class ZmodemTransferSession: Sendable {
         var currentFileSize: UInt64 = 0
         var currentFileName: String = ""
         var currentOffset: UInt64 = 0
+        var windowStartOffset: UInt64 = 0
         var useCRC32: Bool
         var remoteBufferSize: UInt16
         var phase: Phase
@@ -414,16 +422,37 @@ public final class ZmodemTransferSession: Sendable {
         )
     }
 
+    /// Tiny lock-free-friendly snapshot protected by `OSAllocatedUnfairLock` (never held across disk I/O or fsync).
+    private struct SnapshotState {
+        var isActive: Bool = false
+        var hasPendingDetectorBytes: Bool = false
+        var lastProgress: ZmodemTransferProgress = ZmodemTransferProgress(
+            direction: .receive,
+            phase: .idle
+        )
+        var generation: UInt64 = 0
+        var cancelRequestedGeneration: UInt64? = nil
+        var timeoutTimer: DispatchSourceTimer? = nil
+    }
+
     public let downloadDirectory: URL
     public let securityPolicy: ZmodemSecurityPolicy
     public let chunkSize: Int
     public let preferCRC32: Bool
+    public let postZfinTimeout: TimeInterval
+    public let inactivityTimeout: TimeInterval
 
     private let onSendBytes: @Sendable (Data) -> Void
     private let onPassthroughBytes: (@Sendable (Data) -> Void)?
     private let onProgress: (@Sendable (ZmodemTransferProgress) -> Void)?
     private let onSendRequested: (@Sendable (ZmodemHeader) -> Void)?
-    private let state: OSAllocatedUnfairLock<InternalState>
+    /// Fast-path snapshot lock for `@MainActor` queries (`isActive`, `currentProgress`, `hasPendingDetectorBytes`, `cancel()`).
+    /// NEVER held across filesystem operations (`open`, `write`, `read`, `synchronize`, `rename`, `createDirectory`).
+    private let snapshotLock: OSAllocatedUnfairLock<SnapshotState>
+    /// Serializes protocol framing and disk I/O on the PTY/worker path independently of `snapshotLock`.
+    private let ioLock = NSLock()
+    private var protocolState: InternalState
+    private let timerQueue = DispatchQueue(label: "com.apexterm.zmodem.timer", qos: .utility)
 
     private static let maxConsecutiveErrors = 10
 
@@ -432,6 +461,8 @@ public final class ZmodemTransferSession: Sendable {
         securityPolicy: ZmodemSecurityPolicy = .default,
         chunkSize: Int = 1024,
         preferCRC32: Bool = true,
+        postZfinTimeout: TimeInterval = 2.0,
+        inactivityTimeout: TimeInterval = 30.0,
         onSendBytes: @escaping @Sendable (Data) -> Void,
         onPassthroughBytes: (@Sendable (Data) -> Void)? = nil,
         onProgress: (@Sendable (ZmodemTransferProgress) -> Void)? = nil,
@@ -441,34 +472,231 @@ public final class ZmodemTransferSession: Sendable {
         self.securityPolicy = securityPolicy
         self.chunkSize = min(8192, max(256, chunkSize))
         self.preferCRC32 = preferCRC32
+        self.postZfinTimeout = max(0.05, postZfinTimeout)
+        self.inactivityTimeout = max(0.1, inactivityTimeout)
         self.onSendBytes = onSendBytes
         self.onPassthroughBytes = onPassthroughBytes
         self.onProgress = onProgress
         self.onSendRequested = onSendRequested
-        self.state = OSAllocatedUnfairLock(
-            initialState: InternalState(
-                decoder: ZmodemFrameDecoder(maxSubpacketBytes: securityPolicy.maxSubpacketBytes)
-            )
+        self.protocolState = InternalState(
+            decoder: ZmodemFrameDecoder(maxSubpacketBytes: securityPolicy.maxSubpacketBytes)
         )
+        self.snapshotLock = OSAllocatedUnfairLock(initialState: SnapshotState())
+    }
+
+    deinit {
+        cancelTimeoutTimer()
+        cleanupActiveHandlesAndStaging(&protocolState)
     }
 
     public var currentProgress: ZmodemTransferProgress {
-        state.withLock { $0.lastProgress }
+        snapshotLock.withLock { $0.lastProgress }
     }
 
     public var isActive: Bool {
-        state.withLock { state in
-            switch state.mode {
-            case .idle:
-                return false
-            case .awaitingFiles, .receiving, .sending:
-                return true
-            }
-        }
+        snapshotLock.withLock { $0.isActive }
     }
 
     public var hasPendingDetectorBytes: Bool {
-        state.withLock { $0.detector.hasPendingBytes }
+        snapshotLock.withLock { $0.hasPendingDetectorBytes }
+    }
+
+    private func syncSnapshotAndTimer(from s: InternalState, generation: UInt64) {
+        let active: Bool
+        let timeoutSpec: (TimeInterval, TimeoutKind)?
+        switch s.mode {
+        case .idle:
+            active = false
+            timeoutSpec = nil
+        case .awaitingFiles:
+            active = true
+            timeoutSpec = (inactivityTimeout, .inactivity)
+        case .receiving(let ctx):
+            active = true
+            timeoutSpec = ctx.finSent ? (postZfinTimeout, .postZfin) : (inactivityTimeout, .inactivity)
+        case .sending:
+            active = true
+            timeoutSpec = (inactivityTimeout, .inactivity)
+        }
+
+        let oldTimer = snapshotLock.withLock { snap -> DispatchSourceTimer? in
+            let prev = snap.timeoutTimer
+            snap.timeoutTimer = nil
+            snap.isActive = active
+            snap.hasPendingDetectorBytes = s.detector.hasPendingBytes
+            snap.lastProgress = s.lastProgress
+            if let spec = timeoutSpec {
+                let timer = DispatchSource.makeTimerSource(queue: timerQueue)
+                let delayMs = max(10, Int(spec.0 * 1000.0))
+                timer.schedule(deadline: .now() + .milliseconds(delayMs))
+                timer.setEventHandler { [weak self] in
+                    self?.handleTimeoutFired(expectedGeneration: generation, kind: spec.1)
+                }
+                snap.timeoutTimer = timer
+                timer.resume()
+            }
+            return prev
+        }
+        oldTimer?.cancel()
+    }
+
+    private func cancelTimeoutTimer() {
+        let oldTimer = snapshotLock.withLock { snap -> DispatchSourceTimer? in
+            let prev = snap.timeoutTimer
+            snap.timeoutTimer = nil
+            return prev
+        }
+        oldTimer?.cancel()
+    }
+
+    private func cleanupActiveHandlesAndStaging(_ s: inout InternalState) {
+        switch s.mode {
+        case .receiving(var ctx):
+            if let active = ctx.activeFile {
+                try? active.fileHandle.close()
+                try? FileManager.default.removeItem(at: active.stagingURL)
+                ctx.activeFile = nil
+            }
+            s.mode = .receiving(ctx)
+        case .sending(var ctx):
+            try? ctx.currentHandle?.close()
+            ctx.currentHandle = nil
+            s.mode = .sending(ctx)
+        case .idle, .awaitingFiles:
+            break
+        }
+    }
+
+    private func handleTimeoutFired(expectedGeneration: UInt64, kind: TimeoutKind) {
+        let outcome: (outgoing: [Data], progress: ZmodemTransferProgress?)? = ioLock.withLock {
+            let stillCurrent = snapshotLock.withLock { snap -> Bool in
+                snap.generation == expectedGeneration && snap.cancelRequestedGeneration == nil
+            }
+            guard stillCurrent else { return nil }
+
+            var outgoing: [Data] = []
+            var progress: ZmodemTransferProgress?
+
+            switch protocolState.mode {
+            case .idle:
+                return nil
+
+            case .receiving(var ctx) where kind == .postZfin && ctx.finSent:
+                // Remote `sz` already exchanged ZEOF + ZFIN but dropped/omitted "OO".
+                // Complete cleanly and return terminal to `.idle` instead of freezing forever.
+                if let active = ctx.activeFile {
+                    try? active.fileHandle.close()
+                    try? FileManager.default.removeItem(at: active.stagingURL)
+                    ctx.activeFile = nil
+                }
+                let lastCompleted = ctx.completedFiles.last
+                let done = ZmodemTransferProgress(
+                    direction: .receive,
+                    phase: .completed,
+                    currentFileName: lastCompleted?.filename,
+                    currentFileIndex: ctx.completedFiles.count,
+                    totalFiles: ctx.completedFiles.count,
+                    bytesTransferred: ctx.totalBytesTransferred,
+                    totalBytes: ctx.totalBytesTransferred,
+                    completedFiles: ctx.completedFiles,
+                    bytesPerSecond: Self.throughput(bytes: ctx.totalBytesTransferred, since: ctx.startedAt)
+                )
+                protocolState.lastProgress = done
+                protocolState.mode = .idle
+                protocolState.detector.reset()
+                protocolState.decoder.reset()
+                progress = done
+
+            case .receiving(var ctx):
+                if let active = ctx.activeFile {
+                    try? active.fileHandle.close()
+                    try? FileManager.default.removeItem(at: active.stagingURL)
+                    ctx.activeFile = nil
+                }
+                outgoing.append(ZmodemConstants.cancelSequence)
+                let failed = ZmodemTransferProgress(
+                    direction: .receive,
+                    phase: .failed("ZMODEM 接收超时，已自动恢复终端输出"),
+                    currentFileName: protocolState.lastProgress.currentFileName,
+                    currentFileIndex: ctx.completedFiles.count,
+                    totalFiles: protocolState.lastProgress.totalFiles,
+                    bytesTransferred: ctx.totalBytesTransferred,
+                    totalBytes: protocolState.lastProgress.totalBytes,
+                    completedFiles: ctx.completedFiles,
+                    errorMessage: "ZMODEM 接收超时，已自动恢复终端输出"
+                )
+                protocolState.lastProgress = failed
+                protocolState.mode = .idle
+                protocolState.detector.reset()
+                protocolState.decoder.reset()
+                progress = failed
+
+            case .sending(var ctx):
+                try? ctx.currentHandle?.close()
+                ctx.currentHandle = nil
+                outgoing.append(ZmodemConstants.cancelSequence)
+                let failed = ZmodemTransferProgress(
+                    direction: .send,
+                    phase: .failed("ZMODEM 发送超时，已自动恢复终端输出"),
+                    currentFileName: ctx.currentFileName.isEmpty ? nil : ctx.currentFileName,
+                    currentFileIndex: ctx.currentIndex,
+                    totalFiles: ctx.files.count,
+                    bytesTransferred: ctx.totalBytesSentBeforeCurrent + ctx.currentOffset,
+                    totalBytes: ctx.totalBytesAllFiles,
+                    completedFiles: ctx.completedFiles,
+                    errorMessage: "ZMODEM 发送超时，已自动恢复终端输出"
+                )
+                protocolState.lastProgress = failed
+                protocolState.mode = .idle
+                protocolState.detector.reset()
+                protocolState.decoder.reset()
+                progress = failed
+
+            case .awaitingFiles:
+                let failed = ZmodemTransferProgress(
+                    direction: .send,
+                    phase: .failed("等待选择 ZMODEM 上传文件超时"),
+                    errorMessage: "等待选择 ZMODEM 上传文件超时"
+                )
+                protocolState.lastProgress = failed
+                protocolState.mode = .idle
+                protocolState.detector.reset()
+                protocolState.decoder.reset()
+                progress = failed
+            }
+
+            let nextGen = snapshotLock.withLock { snap -> UInt64 in
+                snap.generation &+= 1
+                return snap.generation
+            }
+            syncSnapshotAndTimer(from: protocolState, generation: nextGen)
+            return (outgoing, progress)
+        }
+
+        guard let outcome else { return }
+        for chunk in outcome.outgoing {
+            onSendBytes(chunk)
+        }
+        if let progress = outcome.progress {
+            onProgress?(progress)
+        }
+    }
+
+    private func reconcilePendingCancelUnderIOLock() -> Bool {
+        let shouldReset = snapshotLock.withLock { snap -> Bool in
+            guard snap.cancelRequestedGeneration != nil else { return false }
+            snap.cancelRequestedGeneration = nil
+            return true
+        }
+        guard shouldReset else { return false }
+        cleanupActiveHandlesAndStaging(&protocolState)
+        protocolState.queuedSendFiles.removeAll()
+        protocolState.mode = .idle
+        protocolState.detector.reset()
+        protocolState.decoder.reset()
+        let latestProgress = snapshotLock.withLock { $0.lastProgress }
+        protocolState.lastProgress = latestProgress
+        return true
     }
 
     /// Consumes incoming bytes from the remote PTY.
@@ -482,7 +710,10 @@ public final class ZmodemTransferSession: Sendable {
             pendingOutgoing: [Data],
             pendingProgress: [ZmodemTransferProgress],
             pendingSendRequest: ZmodemHeader?
-        ) = state.withLock { s in
+        ) = ioLock.withLock {
+            _ = reconcilePendingCancelUnderIOLock()
+            let generation = snapshotLock.withLock { $0.generation }
+
             var pendingOutgoing: [Data] = []
             var pendingProgress: [ZmodemTransferProgress] = []
             var pendingSendRequest: ZmodemHeader?
@@ -490,23 +721,28 @@ public final class ZmodemTransferSession: Sendable {
             var remainingToProcess = data
 
             while !remainingToProcess.isEmpty {
-                switch s.mode {
+                if snapshotLock.withLock({ $0.cancelRequestedGeneration != nil }) {
+                    _ = reconcilePendingCancelUnderIOLock()
+                    break
+                }
+
+                switch protocolState.mode {
                 case .idle:
-                    if s.pendingCancelTailCAN > 0 || s.pendingCancelTailBS > 0 {
+                    if protocolState.pendingCancelTailCAN > 0 || protocolState.pendingCancelTailBS > 0 {
                         let bytes = Array(remainingToProcess)
                         var idx = 0
-                        while idx < bytes.count && s.pendingCancelTailCAN > 0 && bytes[idx] == ZmodemConstants.zdle {
+                        while idx < bytes.count && protocolState.pendingCancelTailCAN > 0 && bytes[idx] == ZmodemConstants.zdle {
                             idx += 1
-                            s.pendingCancelTailCAN -= 1
+                            protocolState.pendingCancelTailCAN -= 1
                         }
-                        while idx < bytes.count && s.pendingCancelTailBS > 0 && bytes[idx] == ZmodemConstants.bs {
-                            s.pendingCancelTailCAN = 0
+                        while idx < bytes.count && protocolState.pendingCancelTailBS > 0 && bytes[idx] == ZmodemConstants.bs {
+                            protocolState.pendingCancelTailCAN = 0
                             idx += 1
-                            s.pendingCancelTailBS -= 1
+                            protocolState.pendingCancelTailBS -= 1
                         }
                         if idx < bytes.count {
-                            s.pendingCancelTailCAN = 0
-                            s.pendingCancelTailBS = 0
+                            protocolState.pendingCancelTailCAN = 0
+                            protocolState.pendingCancelTailBS = 0
                             remainingToProcess = Data(bytes[idx...])
                         } else {
                             remainingToProcess = Data()
@@ -514,7 +750,7 @@ public final class ZmodemTransferSession: Sendable {
                         }
                     }
 
-                    let scan = s.detector.consume(remainingToProcess)
+                    let scan = protocolState.detector.consume(remainingToProcess)
                     if !scan.passthroughData.isEmpty {
                         passthrough.append(scan.passthroughData)
                     }
@@ -523,46 +759,46 @@ public final class ZmodemTransferSession: Sendable {
                     if let trigger = scan.detectedTrigger {
                         switch trigger {
                         case .receiveReady:
-                            s.decoder.reset()
-                            s.mode = .receiving(ReceiveContext())
+                            protocolState.decoder.reset()
+                            protocolState.mode = .receiving(ReceiveContext())
                             let progress = ZmodemTransferProgress(
                                 direction: .receive,
                                 phase: .handshaking
                             )
-                            s.lastProgress = progress
+                            protocolState.lastProgress = progress
                             pendingProgress.append(progress)
                             remainingToProcess = scan.remainingZmodemData
 
                         case .sendRequested(let remoteHeader):
-                            if !s.queuedSendFiles.isEmpty {
-                                let files = s.queuedSendFiles
-                                s.queuedSendFiles.removeAll()
+                            if !protocolState.queuedSendFiles.isEmpty {
+                                let files = protocolState.queuedSendFiles
+                                protocolState.queuedSendFiles.removeAll()
                                 beginSendingLocked(
-                                    &s,
+                                    &protocolState,
                                     files: files,
                                     remoteHeader: remoteHeader,
                                     outgoing: &pendingOutgoing,
                                     progressOut: &pendingProgress
                                 )
                             } else {
-                                s.mode = .awaitingFiles(remoteHeader: remoteHeader)
+                                protocolState.mode = .awaitingFiles(remoteHeader: remoteHeader)
                                 let progress = ZmodemTransferProgress(
                                     direction: .send,
                                     phase: .awaitingFiles
                                 )
-                                s.lastProgress = progress
+                                protocolState.lastProgress = progress
                                 pendingProgress.append(progress)
                                 pendingSendRequest = remoteHeader
                             }
 
                         case .cancelled:
                             let progress = ZmodemTransferProgress(
-                                direction: s.lastProgress.direction,
+                                direction: protocolState.lastProgress.direction,
                                 phase: .cancelled,
-                                completedFiles: s.lastProgress.completedFiles,
+                                completedFiles: protocolState.lastProgress.completedFiles,
                                 errorMessage: ZmodemError.cancelled.localizedDescription
                             )
-                            s.lastProgress = progress
+                            protocolState.lastProgress = progress
                             pendingProgress.append(progress)
                             remainingToProcess = scan.remainingZmodemData
                         }
@@ -570,40 +806,51 @@ public final class ZmodemTransferSession: Sendable {
 
                 case .awaitingFiles:
                     // Ignore terminal echo noise until caller either calls `startSending(files:)` or `cancel()`.
-                    let scan = s.detector.consume(remainingToProcess)
+                    let scan = protocolState.detector.consume(remainingToProcess)
                     if !scan.passthroughData.isEmpty {
                         passthrough.append(scan.passthroughData)
                     }
                     if case .cancelled = scan.detectedTrigger {
-                        s.mode = .idle
+                        protocolState.mode = .idle
                         let progress = ZmodemTransferProgress(
                             direction: .send,
                             phase: .cancelled,
                             errorMessage: ZmodemError.cancelled.localizedDescription
                         )
-                        s.lastProgress = progress
+                        protocolState.lastProgress = progress
                         pendingProgress.append(progress)
                     }
                     remainingToProcess = Data()
 
                 case .receiving, .sending:
-                    let chunkBytes = Array(remainingToProcess)
+                    let currentChunk = remainingToProcess
                     remainingToProcess = Data()
 
-                    for idx in chunkBytes.indices {
-                        let events = s.decoder.consume(Data([chunkBytes[idx]]))
-                        for event in events {
-                            switch s.mode {
+                    var leftover: Data?
+                    currentChunk.withUnsafeBytes { raw in
+                        let bytes = raw.bindMemory(to: UInt8.self)
+                        var offset = 0
+                        while offset < bytes.count {
+                            if snapshotLock.withLock({ $0.cancelRequestedGeneration != nil }) {
+                                _ = reconcilePendingCancelUnderIOLock()
+                                break
+                            }
+                            let step = protocolState.decoder.consumeNextEvent(in: bytes, from: offset)
+                            offset = step.nextIndex
+                            guard let event = step.event else {
+                                break
+                            }
+                            switch protocolState.mode {
                             case .receiving:
                                 handleReceiveEventLocked(
-                                    &s,
+                                    &protocolState,
                                     event: event,
                                     outgoing: &pendingOutgoing,
                                     progressOut: &pendingProgress
                                 )
                             case .sending:
                                 handleSendEventLocked(
-                                    &s,
+                                    &protocolState,
                                     event: event,
                                     outgoing: &pendingOutgoing,
                                     progressOut: &pendingProgress
@@ -611,26 +858,39 @@ public final class ZmodemTransferSession: Sendable {
                             case .idle, .awaitingFiles:
                                 break
                             }
-                        }
 
-                        // If session returned to idle mid-packet (e.g. after "OO" or cancel),
-                        // consume any trailing abort CAN/BS bytes (even across packet splits),
-                        // then pass remaining bytes back through the idle detector.
-                        if case .idle = s.mode {
-                            if case .cancelled = s.lastProgress.phase {
-                                s.pendingCancelTailCAN = 5
-                                s.pendingCancelTailBS = 5
+                            // If session returned to idle mid-packet (e.g. after "OO" or cancel),
+                            // consume any trailing abort CAN/BS bytes (even across packet splits),
+                            // then pass remaining bytes back through the idle detector.
+                            if case .idle = protocolState.mode {
+                                if case .cancelled = protocolState.lastProgress.phase {
+                                    protocolState.pendingCancelTailCAN = 5
+                                    protocolState.pendingCancelTailBS = 5
+                                }
+                                if offset < bytes.count {
+                                    leftover = Data(bytes[offset..<bytes.count])
+                                }
+                                break
                             }
-                            let nextIndex = chunkBytes.index(after: idx)
-                            if nextIndex < chunkBytes.endIndex {
-                                remainingToProcess = Data(chunkBytes[nextIndex...])
-                            }
-                            break
                         }
+                    }
+                    if let leftover {
+                        remainingToProcess = leftover
                     }
                 }
             }
 
+            let cancelledDuringProcessing = snapshotLock.withLock { $0.cancelRequestedGeneration != nil }
+            if cancelledDuringProcessing {
+                _ = reconcilePendingCancelUnderIOLock()
+                return (passthrough, [], [], nil)
+            }
+
+            let nextGeneration = snapshotLock.withLock { snap -> UInt64 in
+                snap.generation = generation &+ 1
+                return snap.generation
+            }
+            syncSnapshotAndTimer(from: protocolState, generation: nextGeneration)
             return (passthrough, pendingOutgoing, pendingProgress, pendingSendRequest)
         }
 
@@ -653,9 +913,14 @@ public final class ZmodemTransferSession: Sendable {
     /// Flushes any held ambiguous idle bytes (e.g. trailing `*` or `r`) to terminal passthrough.
     @discardableResult
     public func flushIdlePassthrough() -> Data {
-        let flushed = state.withLock { s -> Data in
-            guard case .idle = s.mode else { return Data() }
-            return s.detector.flushIdlePending()
+        let flushed = ioLock.withLock { () -> Data in
+            _ = reconcilePendingCancelUnderIOLock()
+            guard case .idle = protocolState.mode else { return Data() }
+            let out = protocolState.detector.flushIdlePending()
+            snapshotLock.withLock { snap in
+                snap.hasPendingDetectorBytes = protocolState.detector.hasPendingBytes
+            }
+            return out
         }
         if !flushed.isEmpty {
             onPassthroughBytes?(flushed)
@@ -668,14 +933,15 @@ public final class ZmodemTransferSession: Sendable {
     public func startSending(files: [URL], sendZRQINIT: Bool = false) throws {
         let validFiles = try validateSendFiles(files)
 
-        let result: (pendingOutgoing: [Data], pendingProgress: [ZmodemTransferProgress]) = state.withLock { s in
+        let result: (pendingOutgoing: [Data], pendingProgress: [ZmodemTransferProgress]) = ioLock.withLock {
+            _ = reconcilePendingCancelUnderIOLock()
             var pendingOutgoing: [Data] = []
             var pendingProgress: [ZmodemTransferProgress] = []
 
-            switch s.mode {
+            switch protocolState.mode {
             case .awaitingFiles(let remoteHeader):
                 beginSendingLocked(
-                    &s,
+                    &protocolState,
                     files: validFiles,
                     remoteHeader: remoteHeader,
                     outgoing: &pendingOutgoing,
@@ -691,9 +957,9 @@ public final class ZmodemTransferSession: Sendable {
                         phase: .waitingZRINIT,
                         totalBytesAllFiles: totalBytes
                     )
-                    s.decoder.reset()
-                    s.detector.reset()
-                    s.mode = .sending(ctx)
+                    protocolState.decoder.reset()
+                    protocolState.detector.reset()
+                    protocolState.mode = .sending(ctx)
                     let progress = ZmodemTransferProgress(
                         direction: .send,
                         phase: .handshaking,
@@ -702,16 +968,21 @@ public final class ZmodemTransferSession: Sendable {
                         bytesTransferred: 0,
                         totalBytes: totalBytes
                     )
-                    s.lastProgress = progress
+                    protocolState.lastProgress = progress
                     pendingProgress.append(progress)
                     pendingOutgoing.append(ZmodemHeader(encoding: .hex, type: .zrqinit).encode())
                 } else {
-                    s.queuedSendFiles = validFiles
+                    protocolState.queuedSendFiles = validFiles
                 }
             case .receiving, .sending:
-                s.queuedSendFiles = validFiles
+                protocolState.queuedSendFiles = validFiles
             }
 
+            let nextGen = snapshotLock.withLock { snap -> UInt64 in
+                snap.generation &+= 1
+                return snap.generation
+            }
+            syncSnapshotAndTimer(from: protocolState, generation: nextGen)
             return (pendingOutgoing, pendingProgress)
         }
 
@@ -724,101 +995,73 @@ public final class ZmodemTransferSession: Sendable {
     }
 
     /// Cancels any active or awaiting transfer and emits the standard 5x CAN + 5x BS abort sequence.
+    /// Never stalls the caller (e.g. `@MainActor`) on in-flight disk writes or `fsync`.
     public func cancel() {
-        let result: (shouldSendCancel: Bool, progressToEmit: ZmodemTransferProgress?) = state.withLock { s in
-            var progressToEmit: ZmodemTransferProgress?
-            var shouldSendCancel = false
-
-            switch s.mode {
-            case .idle:
-                s.queuedSendFiles.removeAll()
-                s.detector.reset()
-                s.decoder.reset()
-            case .awaitingFiles:
-                shouldSendCancel = true
-                s.queuedSendFiles.removeAll()
-                s.mode = .idle
-                s.detector.reset()
-                s.decoder.reset()
-                let progress = ZmodemTransferProgress(
-                    direction: .send,
-                    phase: .cancelled,
-                    errorMessage: ZmodemError.cancelled.localizedDescription
-                )
-                s.lastProgress = progress
-                progressToEmit = progress
-            case .receiving(var ctx):
-                shouldSendCancel = true
-                try? ctx.activeFile?.fileHandle.close()
-                ctx.activeFile = nil
-                s.mode = .idle
-                s.detector.reset()
-                s.decoder.reset()
-                let progress = ZmodemTransferProgress(
-                    direction: .receive,
-                    phase: .cancelled,
-                    currentFileName: s.lastProgress.currentFileName,
-                    currentFileIndex: ctx.completedFiles.count,
-                    totalFiles: s.lastProgress.totalFiles,
-                    bytesTransferred: ctx.totalBytesTransferred,
-                    totalBytes: s.lastProgress.totalBytes,
-                    completedFiles: ctx.completedFiles,
-                    errorMessage: ZmodemError.cancelled.localizedDescription
-                )
-                s.lastProgress = progress
-                progressToEmit = progress
-            case .sending(var ctx):
-                shouldSendCancel = true
-                try? ctx.currentHandle?.close()
-                ctx.currentHandle = nil
-                s.queuedSendFiles.removeAll()
-                s.mode = .idle
-                s.detector.reset()
-                s.decoder.reset()
-                let progress = ZmodemTransferProgress(
-                    direction: .send,
-                    phase: .cancelled,
-                    currentFileName: ctx.currentFileName.isEmpty ? nil : ctx.currentFileName,
-                    currentFileIndex: ctx.currentIndex,
-                    totalFiles: ctx.files.count,
-                    bytesTransferred: ctx.totalBytesSentBeforeCurrent + ctx.currentOffset,
-                    totalBytes: ctx.totalBytesAllFiles,
-                    completedFiles: ctx.completedFiles,
-                    errorMessage: ZmodemError.cancelled.localizedDescription
-                )
-                s.lastProgress = progress
-                progressToEmit = progress
+        let fastOutcome: (shouldSendCancel: Bool, progressToEmit: ZmodemTransferProgress?, oldTimer: DispatchSourceTimer?) = snapshotLock.withLock { snap in
+            let prevTimer = snap.timeoutTimer
+            snap.timeoutTimer = nil
+            snap.generation &+= 1
+            snap.cancelRequestedGeneration = snap.generation
+            guard snap.isActive else {
+                snap.hasPendingDetectorBytes = false
+                return (false, nil, prevTimer)
             }
+            snap.isActive = false
+            snap.hasPendingDetectorBytes = false
+            let cancelled = ZmodemTransferProgress(
+                direction: snap.lastProgress.direction,
+                phase: .cancelled,
+                currentFileName: snap.lastProgress.currentFileName,
+                currentFileIndex: snap.lastProgress.currentFileIndex,
+                totalFiles: snap.lastProgress.totalFiles,
+                bytesTransferred: snap.lastProgress.bytesTransferred,
+                totalBytes: snap.lastProgress.totalBytes,
+                completedFiles: snap.lastProgress.completedFiles,
+                errorMessage: ZmodemError.cancelled.localizedDescription
+            )
+            snap.lastProgress = cancelled
+            return (true, cancelled, prevTimer)
+        }
+        fastOutcome.oldTimer?.cancel()
 
-            return (shouldSendCancel, progressToEmit)
+        // Try immediate cleanup if ioLock is uncontended; otherwise clean up asynchronously on timerQueue.
+        if ioLock.try() {
+            _ = reconcilePendingCancelUnderIOLock()
+            ioLock.unlock()
+        } else {
+            timerQueue.async { [weak self] in
+                guard let self else { return }
+                self.ioLock.withLock {
+                    _ = self.reconcilePendingCancelUnderIOLock()
+                }
+            }
         }
 
-        if result.shouldSendCancel {
+        if fastOutcome.shouldSendCancel {
             onSendBytes(ZmodemConstants.cancelSequence)
         }
-        if let progressToEmit = result.progressToEmit {
+        if let progressToEmit = fastOutcome.progressToEmit {
             onProgress?(progressToEmit)
         }
     }
 
     /// Resets session state back to idle without sending abort bytes.
     public func reset() {
-        state.withLock { s in
-            switch s.mode {
-            case .receiving(var ctx):
-                try? ctx.activeFile?.fileHandle.close()
-                ctx.activeFile = nil
-            case .sending(var ctx):
-                try? ctx.currentHandle?.close()
-                ctx.currentHandle = nil
-            case .idle, .awaitingFiles:
-                break
+        cancelTimeoutTimer()
+        ioLock.withLock {
+            cleanupActiveHandlesAndStaging(&protocolState)
+            protocolState.mode = .idle
+            protocolState.detector.reset()
+            protocolState.decoder.reset()
+            protocolState.queuedSendFiles.removeAll()
+            protocolState.lastProgress = ZmodemTransferProgress(direction: .receive, phase: .idle)
+            snapshotLock.withLock { snap in
+                snap.generation &+= 1
+                snap.cancelRequestedGeneration = nil
+                snap.isActive = false
+                snap.hasPendingDetectorBytes = false
+                snap.lastProgress = protocolState.lastProgress
             }
-            s.mode = .idle
-            s.detector.reset()
-            s.decoder.reset()
-            s.queuedSendFiles.removeAll()
-            s.lastProgress = ZmodemTransferProgress(direction: .receive, phase: .idle)
         }
     }
 
@@ -845,8 +1088,11 @@ public final class ZmodemTransferSession: Sendable {
                 s.mode = .receiving(ctx)
 
             case .zfile:
-                try? ctx.activeFile?.fileHandle.close()
-                ctx.activeFile = nil
+                if let prev = ctx.activeFile {
+                    try? prev.fileHandle.close()
+                    try? FileManager.default.removeItem(at: prev.stagingURL)
+                    ctx.activeFile = nil
+                }
                 ctx.expectingSubpacketFor = .zfile
                 s.decoder.expectDataSubpacket(useCRC32: header.encoding == .bin32)
                 s.mode = .receiving(ctx)
@@ -889,38 +1135,55 @@ public final class ZmodemTransferSession: Sendable {
                     return
                 }
 
-                try? active.fileHandle.synchronize()
-                try? active.fileHandle.close()
-                let finished = ZmodemCompletedFile(
-                    filename: active.filename,
-                    localURL: active.destinationURL,
-                    bytesTransferred: active.bytesWritten
-                )
-                ctx.completedFiles.append(finished)
-                ctx.activeFile = nil
-                ctx.expectingSubpacketFor = nil
-                ctx.consecutiveErrors = 0
+                do {
+                    try active.fileHandle.synchronize()
+                    try active.fileHandle.close()
+                    let finalURL = try Self.finalizeStagingFile(
+                        stagingURL: active.stagingURL,
+                        intendedDestinationURL: active.destinationURL,
+                        rawFilename: active.rawFilename,
+                        in: downloadDirectory,
+                        policy: securityPolicy
+                    )
+                    let finished = ZmodemCompletedFile(
+                        filename: finalURL.lastPathComponent,
+                        localURL: finalURL,
+                        bytesTransferred: active.bytesWritten
+                    )
+                    ctx.completedFiles.append(finished)
+                    ctx.activeFile = nil
+                    ctx.expectingSubpacketFor = nil
+                    ctx.consecutiveErrors = 0
 
-                let progress = ZmodemTransferProgress(
-                    direction: .receive,
-                    phase: .transferring,
-                    currentFileName: finished.filename,
-                    currentFileIndex: ctx.completedFiles.count,
-                    totalFiles: nil,
-                    bytesTransferred: active.bytesWritten,
-                    totalBytes: active.expectedSize ?? active.bytesWritten,
-                    completedFiles: ctx.completedFiles,
-                    bytesPerSecond: Self.throughput(bytes: ctx.totalBytesTransferred, since: ctx.startedAt)
-                )
-                s.lastProgress = progress
-                progressOut.append(progress)
+                    let progress = ZmodemTransferProgress(
+                        direction: .receive,
+                        phase: .transferring,
+                        currentFileName: finished.filename,
+                        currentFileIndex: ctx.completedFiles.count,
+                        totalFiles: nil,
+                        bytesTransferred: active.bytesWritten,
+                        totalBytes: active.expectedSize ?? active.bytesWritten,
+                        completedFiles: ctx.completedFiles,
+                        bytesPerSecond: Self.throughput(bytes: ctx.totalBytesTransferred, since: ctx.startedAt)
+                    )
+                    s.lastProgress = progress
+                    progressOut.append(progress)
 
-                outgoing.append(makeZRINITHeader().encode())
-                s.mode = .receiving(ctx)
+                    outgoing.append(makeZRINITHeader().encode())
+                    s.mode = .receiving(ctx)
+                } catch {
+                    try? active.fileHandle.close()
+                    try? FileManager.default.removeItem(at: active.stagingURL)
+                    ctx.activeFile = nil
+                    failReceiveLocked(&s, ctx: &ctx, error: .ioError(error.localizedDescription), outgoing: &outgoing, progressOut: &progressOut)
+                }
 
             case .zfin:
-                try? ctx.activeFile?.fileHandle.close()
-                ctx.activeFile = nil
+                if let active = ctx.activeFile {
+                    try? active.fileHandle.close()
+                    try? FileManager.default.removeItem(at: active.stagingURL)
+                    ctx.activeFile = nil
+                }
                 ctx.finSent = true
                 outgoing.append(ZmodemHeader(encoding: .hex, type: .zfin).encode())
                 s.decoder.expectOverAndOut()
@@ -982,11 +1245,17 @@ public final class ZmodemTransferSession: Sendable {
                         in: downloadDirectory,
                         policy: securityPolicy
                     )
-                    let handle = try Self.openExclusiveFileForWrite(at: destinationURL, allowOverwrite: securityPolicy.allowOverwrite)
                     let safeName = destinationURL.lastPathComponent
+                    let stagingURL = downloadDirectory.appendingPathComponent(
+                        ".\(safeName).\(UUID().uuidString.prefix(8)).aetherpart",
+                        isDirectory: false
+                    )
+                    let handle = try Self.openExclusiveFileForWrite(at: stagingURL, allowOverwrite: false)
                     ctx.activeFile = ReceiveContext.ActiveFile(
+                        rawFilename: info.rawFilename,
                         filename: safeName,
                         destinationURL: destinationURL,
+                        stagingURL: stagingURL,
                         fileHandle: handle,
                         expectedSize: info.fileSize,
                         bytesWritten: 0,
@@ -1026,9 +1295,9 @@ public final class ZmodemTransferSession: Sendable {
 
                 let nextBytesWritten = active.bytesWritten + UInt64(payload.count)
                 if nextBytesWritten > securityPolicy.maxFileSizeBytes {
-                    let destination = active.destinationURL
+                    let staging = active.stagingURL
                     try? active.fileHandle.close()
-                    try? FileManager.default.removeItem(at: destination)
+                    try? FileManager.default.removeItem(at: staging)
                     ctx.activeFile = nil
                     failReceiveLocked(
                         &s,
@@ -1083,8 +1352,11 @@ public final class ZmodemTransferSession: Sendable {
             }
 
         case .overAndOut:
-            try? ctx.activeFile?.fileHandle.close()
-            ctx.activeFile = nil
+            if let active = ctx.activeFile {
+                try? active.fileHandle.close()
+                try? FileManager.default.removeItem(at: active.stagingURL)
+                ctx.activeFile = nil
+            }
             let lastCompleted = ctx.completedFiles.last
             let progress = ZmodemTransferProgress(
                 direction: .receive,
@@ -1135,8 +1407,11 @@ public final class ZmodemTransferSession: Sendable {
         outgoing: inout [Data],
         progressOut: inout [ZmodemTransferProgress]
     ) {
-        try? ctx.activeFile?.fileHandle.close()
-        ctx.activeFile = nil
+        if let active = ctx.activeFile {
+            try? active.fileHandle.close()
+            try? FileManager.default.removeItem(at: active.stagingURL)
+            ctx.activeFile = nil
+        }
         outgoing.append(ZmodemConstants.cancelSequence)
         let progress = ZmodemTransferProgress(
             direction: .receive,
@@ -1161,8 +1436,11 @@ public final class ZmodemTransferSession: Sendable {
         ctx: inout ReceiveContext,
         progressOut: inout [ZmodemTransferProgress]
     ) {
-        try? ctx.activeFile?.fileHandle.close()
-        ctx.activeFile = nil
+        if let active = ctx.activeFile {
+            try? active.fileHandle.close()
+            try? FileManager.default.removeItem(at: active.stagingURL)
+            ctx.activeFile = nil
+        }
         let progress = ZmodemTransferProgress(
             direction: .receive,
             phase: .cancelled,
@@ -1327,7 +1605,9 @@ public final class ZmodemTransferSession: Sendable {
                 if ctx.phase == .waitingZRPOS {
                     sendCurrentZFileLocked(&s, ctx: &ctx, outgoing: &outgoing, progressOut: &progressOut)
                 } else {
-                    sendDataFromLocked(&s, ctx: &ctx, offset: ctx.currentOffset, outgoing: &outgoing, progressOut: &progressOut)
+                    // Resend from the start of the unacknowledged window rather than `ctx.currentOffset`
+                    // (which already points to the end of the window) so corrupted blocks are never skipped.
+                    sendDataFromLocked(&s, ctx: &ctx, offset: ctx.windowStartOffset, outgoing: &outgoing, progressOut: &progressOut)
                 }
 
             case .zabort, .zcan:
@@ -1372,6 +1652,7 @@ public final class ZmodemTransferSession: Sendable {
             ctx.currentFileSize = fileSize
             ctx.currentFileName = url.lastPathComponent
             ctx.currentOffset = 0
+            ctx.windowStartOffset = 0
             ctx.phase = .waitingZRPOS
 
             let encoding: ZmodemFrameEncoding = ctx.useCRC32 ? .bin32 : .bin16
@@ -1446,6 +1727,7 @@ public final class ZmodemTransferSession: Sendable {
 
         do {
             try handle.seek(toOffset: offset)
+            ctx.windowStartOffset = offset
             ctx.currentOffset = offset
 
             var packet = ZmodemHeader(
@@ -1629,6 +1911,43 @@ public final class ZmodemTransferSession: Sendable {
             let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
             return sum + size
         }
+    }
+
+    /// Atomically moves a completed `.aetherpart` staging file to its final destination.
+    private static func finalizeStagingFile(
+        stagingURL: URL,
+        intendedDestinationURL: URL,
+        rawFilename: String,
+        in directory: URL,
+        policy: ZmodemSecurityPolicy
+    ) throws -> URL {
+        if policy.allowOverwrite {
+            if Darwin.rename(stagingURL.path, intendedDestinationURL.path) == 0 {
+                return intendedDestinationURL
+            }
+            let reason = String(cString: strerror(errno))
+            throw ZmodemError.ioError("Failed to finalize '\(intendedDestinationURL.lastPathComponent)': \(reason)")
+        }
+
+        // Non-overwrite mode: use atomic link(2) + unlink(2) so an existing destination is never clobbered.
+        var candidate = intendedDestinationURL
+        for attempt in 0..<8 {
+            if Darwin.link(stagingURL.path, candidate.path) == 0 {
+                _ = Darwin.unlink(stagingURL.path)
+                return candidate
+            }
+            if errno == EEXIST, attempt < 7 {
+                candidate = try ZmodemPathSanitizer.resolveUniqueDestinationURL(
+                    filename: rawFilename,
+                    in: directory,
+                    policy: policy
+                )
+                continue
+            }
+            let reason = String(cString: strerror(errno))
+            throw ZmodemError.ioError("Failed to finalize '\(candidate.lastPathComponent)': \(reason)")
+        }
+        throw ZmodemError.ioError("Failed to finalize '\(intendedDestinationURL.lastPathComponent)': destination collision")
     }
 
     private static func openExclusiveFileForWrite(at url: URL, allowOverwrite: Bool) throws -> FileHandle {

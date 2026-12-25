@@ -71,6 +71,7 @@ public final class TransferManager: ObservableObject {
     private var externalCancelHandlers: [UUID: @Sendable () -> Void] = [:]
     private var retryContexts: [UUID: RetryContext] = [:]
     private var retainedStagingURLs: [UUID: URL] = [:]
+    private var activeStagingURLs: [UUID: URL] = [:]
     private var runningTransferCount: Int = 0
     private var slotWaiters: [(id: UUID, maxConcurrent: Int, continuation: CheckedContinuation<Bool, Never>)] = []
     private var lastSpeedSampleTime: [UUID: Date] = [:]
@@ -202,48 +203,78 @@ public final class TransferManager: ObservableObject {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
+    /// Computes a deterministic `.aetherpart` staging filename keyed by SHA-256 of
+    /// `(sessionID, remotePath, localURL)` so retries resume only their own partial transfer
+    /// and never collide across unrelated hosts or remote paths sharing the same basename.
+    nonisolated public static func deterministicStagingURL(
+        sessionID: UUID,
+        remotePath: String,
+        localURL: URL,
+        distributionChannel: DistributionChannel = .current
+    ) -> URL {
+        let canonical = "\(sessionID.uuidString)\u{0000}\(remotePath)\u{0000}\(localURL.standardizedFileURL.path)"
+        let digest = SHA256.hash(data: Data(canonical.utf8))
+        let hash = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        let fileName = localURL.lastPathComponent
+        let destDir = localURL.deletingLastPathComponent()
+        if distributionChannel != .appStore,
+           FileManager.default.isWritableFile(atPath: destDir.path) {
+            return destDir.appendingPathComponent(".\(fileName).\(hash).aetherpart")
+        } else {
+            return FileManager.default.temporaryDirectory
+                .appendingPathComponent("\(fileName).\(hash).aetherpart")
+        }
+    }
+
     /// Detects a non-empty `.aetherpart` staging file eligible for resume when retrying a download.
+    /// Never globs arbitrary `.(fileName).*.aetherpart` files across unrelated hosts or paths.
     nonisolated public static func detectResumablePartialFile(
         for localURL: URL,
         preferredStagingURL: URL? = nil,
+        sessionID: UUID? = nil,
+        remotePath: String? = nil,
+        excluding activeStagingURLs: Set<URL> = [],
         distributionChannel: DistributionChannel = .current
     ) -> URL? {
         let fm = FileManager.default
-        if let preferredStagingURL {
+        let excludedPaths = Set(activeStagingURLs.map { $0.standardizedFileURL.path })
+
+        func isValidPartial(_ url: URL) -> Bool {
+            guard !excludedPaths.contains(url.standardizedFileURL.path) else { return false }
             var isDir: ObjCBool = false
-            if fm.fileExists(atPath: preferredStagingURL.path, isDirectory: &isDir),
-               !isDir.boolValue,
-               currentTransferredBytes(at: preferredStagingURL) > 0 {
-                return preferredStagingURL
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+                return false
             }
+            return currentTransferredBytes(at: url) > 0
         }
+
+        if let preferredStagingURL, isValidPartial(preferredStagingURL) {
+            return preferredStagingURL
+        }
+        if let sessionID, let remotePath {
+            let deterministic = deterministicStagingURL(
+                sessionID: sessionID,
+                remotePath: remotePath,
+                localURL: localURL,
+                distributionChannel: distributionChannel
+            )
+            return isValidPartial(deterministic) ? deterministic : nil
+        }
+        // Fallback when caller does not supply `(sessionID, remotePath)`: check only exact canonical
+        // `.<fileName>.aetherpart` / `<fileName>.aetherpart`, never globbing task/host-scoped hashes.
         let fileName = localURL.lastPathComponent
         let destDir = localURL.deletingLastPathComponent()
-        let searchDirs: [URL] = distributionChannel != .appStore
-            ? [destDir, fm.temporaryDirectory]
-            : [fm.temporaryDirectory]
-
-        var bestCandidate: (url: URL, bytes: Int64)?
-        for dir in searchDirs {
-            guard let contents = try? fm.contentsOfDirectory(
-                at: dir,
-                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
-                options: []
-            ) else { continue }
-            for candidate in contents {
-                let name = candidate.lastPathComponent
-                let matchesCanonical = name == ".\(fileName).aetherpart" || name == "\(fileName).aetherpart"
-                let matchesTaskScoped = (name.hasPrefix(".\(fileName).") || name.hasPrefix("\(fileName)."))
-                    && name.hasSuffix(".aetherpart")
-                guard matchesCanonical || matchesTaskScoped else { continue }
-                let bytes = currentTransferredBytes(at: candidate)
-                guard bytes > 0 else { continue }
-                if bestCandidate == nil || bytes > bestCandidate!.bytes {
-                    bestCandidate = (candidate, bytes)
-                }
-            }
+        var candidates: [URL] = []
+        if distributionChannel != .appStore {
+            candidates.append(destDir.appendingPathComponent(".\(fileName).aetherpart"))
+            candidates.append(destDir.appendingPathComponent("\(fileName).aetherpart"))
         }
-        return bestCandidate?.url
+        candidates.append(fm.temporaryDirectory.appendingPathComponent(".\(fileName).aetherpart"))
+        candidates.append(fm.temporaryDirectory.appendingPathComponent("\(fileName).aetherpart"))
+        for candidate in candidates where isValidPartial(candidate) {
+            return candidate
+        }
+        return nil
     }
 
     /// Builds `rsync --partial` arguments for resuming an interrupted download into `stagingURL`.
@@ -307,10 +338,10 @@ public final class TransferManager: ObservableObject {
         }
         let accessLease = try? accessResult.get()
         let localURL = accessLease?.url ?? localURL
-        let fileSize = max(
-            Self.currentTransferredBytes(at: localURL),
-            (try? FileManager.default.attributesOfItem(atPath: localURL.path)[.size] as? Int64) ?? 0
-        )
+        // Avoid blocking @MainActor with recursive directory traversal; compute directory sizes off-actor in executeUpload.
+        let attrs = try? FileManager.default.attributesOfItem(atPath: localURL.path)
+        let isDirectoryUpload = (attrs?[.type] as? FileAttributeType) == .typeDirectory
+        let fileSize: Int64 = isDirectoryUpload ? 0 : ((attrs?[.size] as? NSNumber)?.int64Value ?? 0)
         let taskId = UUID()
         let task = TransferTask(
             id: taskId,
@@ -333,7 +364,16 @@ public final class TransferManager: ObservableObject {
 
         let runner = Task { [weak self] in
             defer {
-                self?.retryContexts[taskId]?.closeAccessLease()
+                if let self {
+                    let keepLeaseForRetry: Bool = {
+                        guard let current = self.tasks.first(where: { $0.id == taskId }) else { return false }
+                        if case .failed = current.status { return true }
+                        return false
+                    }()
+                    if !keepLeaseForRetry {
+                        self.retryContexts[taskId]?.closeAccessLease()
+                    }
+                }
             }
             guard let self = self else { return }
             do {
@@ -354,6 +394,7 @@ public final class TransferManager: ObservableObject {
                 localURL: localURL,
                 remotePath: remotePath,
                 tabID: tabID,
+                isDirectoryUpload: isDirectoryUpload,
                 onCompleted: onCompleted,
                 onResult: onResult
             )
@@ -443,7 +484,16 @@ public final class TransferManager: ObservableObject {
 
         let runner = Task { [weak self] in
             defer {
-                self?.retryContexts[taskId]?.closeAccessLease()
+                if let self {
+                    let keepLeaseForRetry: Bool = {
+                        guard let current = self.tasks.first(where: { $0.id == taskId }) else { return false }
+                        if case .failed = current.status { return true }
+                        return false
+                    }()
+                    if !keepLeaseForRetry {
+                        self.retryContexts[taskId]?.closeAccessLease()
+                    }
+                }
             }
             guard let self = self else { return }
             do {
@@ -480,11 +530,15 @@ public final class TransferManager: ObservableObject {
             let waiter = slotWaiters.remove(at: waiterIdx)
             waiter.continuation.resume(returning: false)
         }
-        activeTaskHandles[id]?.cancel()
-        activeTaskHandles.removeValue(forKey: id)
+        let hadActiveRunner = activeTaskHandles.removeValue(forKey: id)
+        hadActiveRunner?.cancel()
         let externalCancel = externalCancelHandlers.removeValue(forKey: id)
         if let stalePart = retainedStagingURLs.removeValue(forKey: id) {
             try? FileManager.default.removeItem(at: stalePart)
+        }
+        activeStagingURLs.removeValue(forKey: id)
+        if hadActiveRunner == nil {
+            retryContexts[id]?.closeAccessLease()
         }
         checksumStatuses.removeValue(forKey: id)
         resumedTaskIDs.remove(id)
@@ -537,10 +591,14 @@ public final class TransferManager: ObservableObject {
         guard let context = retryContexts[id], let session = context.session else { return nil }
         let retainedLease = context.takeAccessLease()
         let preferredPart = retainedStagingURLs.removeValue(forKey: id)
+        let activeParts = Set(activeStagingURLs.values)
         let resumeURL = task.direction == .download
             ? Self.detectResumablePartialFile(
                 for: task.localURL,
                 preferredStagingURL: preferredPart,
+                sessionID: session.session.id,
+                remotePath: task.remotePath,
+                excluding: activeParts,
                 distributionChannel: distributionChannel
             )
             : nil
@@ -576,6 +634,7 @@ public final class TransferManager: ObservableObject {
         for waiter in allWaiters {
             waiter.continuation.resume(returning: false)
         }
+        let activeIds = Set(activeTaskHandles.keys)
         for (_, handle) in activeTaskHandles {
             handle.cancel()
         }
@@ -586,6 +645,10 @@ public final class TransferManager: ObservableObject {
             try? FileManager.default.removeItem(at: stalePart)
         }
         retainedStagingURLs.removeAll()
+        activeStagingURLs.removeAll()
+        for (id, ctx) in retryContexts where !activeIds.contains(id) {
+            ctx.closeAccessLease()
+        }
         lastSpeedSampleTime.removeAll()
         lastSampledBytes.removeAll()
         let now = Date()
@@ -740,6 +803,7 @@ public final class TransferManager: ObservableObject {
         localURL: URL,
         remotePath: String,
         tabID: UUID?,
+        isDirectoryUpload: Bool = false,
         onCompleted: (@Sendable () -> Void)?,
         onResult: (@Sendable (Result<String, Error>) -> Void)? = nil
     ) async {
@@ -767,6 +831,15 @@ public final class TransferManager: ObservableObject {
         tasks[idx].startedAt = Date()
         lastSpeedSampleTime[taskId] = Date()
         lastSampledBytes[taskId] = 0
+
+        if isDirectoryUpload {
+            let computedDirBytes = await Task.detached(priority: .utility) {
+                Self.currentTransferredBytes(at: localURL)
+            }.value
+            if let currentIdx = tasks.firstIndex(where: { $0.id == taskId }) {
+                tasks[currentIdx].totalBytes = max(tasks[currentIdx].totalBytes, computedDirBytes)
+            }
+        }
         
         do {
             try await session.uploadFile(localURL: localURL, remotePath: remotePath) { [weak self] fraction in
@@ -880,19 +953,36 @@ public final class TransferManager: ObservableObject {
         if let resumeStagingURL {
             stagingURL = resumeStagingURL
             resumedTaskIDs.insert(taskId)
-            initialBytes = Self.currentTransferredBytes(at: stagingURL)
-            tasks[idx].transferredBytes = initialBytes
+            initialBytes = await Task.detached(priority: .utility) {
+                Self.currentTransferredBytes(at: stagingURL)
+            }.value
+            if let currentIdx = tasks.firstIndex(where: { $0.id == taskId }) {
+                tasks[currentIdx].transferredBytes = initialBytes
+            }
         } else {
-            let destDir = localURL.deletingLastPathComponent()
-            if distributionChannel != .appStore,
-               FileManager.default.isWritableFile(atPath: destDir.path) {
-                stagingURL = destDir.appendingPathComponent(".\(localURL.lastPathComponent).\(taskId.uuidString.prefix(8)).aetherpart")
+            let candidate = Self.deterministicStagingURL(
+                sessionID: session.session.id,
+                remotePath: remotePath,
+                localURL: localURL,
+                distributionChannel: distributionChannel
+            )
+            let activePaths = Set(activeStagingURLs.values.map { $0.standardizedFileURL.path })
+            if activePaths.contains(candidate.standardizedFileURL.path) {
+                let destDir = localURL.deletingLastPathComponent()
+                if distributionChannel != .appStore,
+                   FileManager.default.isWritableFile(atPath: destDir.path) {
+                    stagingURL = destDir.appendingPathComponent(".\(localURL.lastPathComponent).\(taskId.uuidString.prefix(8)).aetherpart")
+                } else {
+                    stagingURL = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("\(localURL.lastPathComponent).\(taskId.uuidString.prefix(8)).aetherpart")
+                }
             } else {
-                stagingURL = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("\(localURL.lastPathComponent).\(taskId.uuidString.prefix(8)).aetherpart")
+                stagingURL = candidate
             }
             initialBytes = 0
         }
+        activeStagingURLs[taskId] = stagingURL
+        defer { activeStagingURLs.removeValue(forKey: taskId) }
         lastSpeedSampleTime[taskId] = Date()
         lastSampledBytes[taskId] = initialBytes
         let totalBytes = tasks[idx].totalBytes
@@ -947,9 +1037,12 @@ public final class TransferManager: ObservableObject {
             try Task.checkCancellation()
             progressMonitor.cancel()
 
-            var isDirObj: ObjCBool = false
-            let stagingExists = FileManager.default.fileExists(atPath: stagingURL.path, isDirectory: &isDirObj)
-            if verifyChecksumAfterTransfer && stagingExists && !isDirObj.boolValue {
+            let (stagingExists, isDirectory): (Bool, Bool) = await Task.detached(priority: .utility) {
+                var isDirObj: ObjCBool = false
+                let exists = FileManager.default.fileExists(atPath: stagingURL.path, isDirectory: &isDirObj)
+                return (exists, isDirObj.boolValue)
+            }.value
+            if verifyChecksumAfterTransfer && stagingExists && !isDirectory {
                 checksumStatuses[taskId] = .verifying
                 let localHex = try await Task.detached(priority: .utility) {
                     try Self.computeLocalSHA256(at: stagingURL)
@@ -974,27 +1067,24 @@ public final class TransferManager: ObservableObject {
                 }
             }
 
-            if stagingExists {
-                let parentDir = localURL.deletingLastPathComponent()
-                if !FileManager.default.fileExists(atPath: parentDir.path) {
-                    try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            // Offload blocking filesystem replace/move and size traversal off @MainActor.
+            let actualSize: Int64 = try await Task.detached(priority: .utility) {
+                let fm = FileManager.default
+                if stagingExists {
+                    let parentDir = localURL.deletingLastPathComponent()
+                    if !fm.fileExists(atPath: parentDir.path) {
+                        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+                    }
+                    if fm.fileExists(atPath: localURL.path) {
+                        _ = try fm.replaceItemAt(localURL, withItemAt: stagingURL)
+                    } else {
+                        try fm.moveItem(at: stagingURL, to: localURL)
+                    }
                 }
-                if FileManager.default.fileExists(atPath: localURL.path) {
-                    _ = try FileManager.default.replaceItemAt(localURL, withItemAt: stagingURL)
-                } else {
-                    try FileManager.default.moveItem(at: stagingURL, to: localURL)
-                }
-            }
+                return Self.currentTransferredBytes(at: localURL)
+            }.value
             retainedStagingURLs.removeValue(forKey: taskId)
 
-            let actualSize: Int64
-            if isDirObj.boolValue {
-                actualSize = await Task.detached(priority: .utility) {
-                    Self.currentTransferredBytes(at: localURL)
-                }.value
-            } else {
-                actualSize = Self.currentTransferredBytes(at: localURL)
-            }
             if let finalIdx = tasks.firstIndex(where: { $0.id == taskId }) {
                 let finalBytes = actualSize > 0 ? actualSize : tasks[finalIdx].totalBytes
                 tasks[finalIdx].totalBytes = max(tasks[finalIdx].totalBytes, finalBytes)
@@ -1014,10 +1104,15 @@ public final class TransferManager: ObservableObject {
                 if case .mismatch = checksumStatuses[taskId] { return true }
                 return false
             }()
-            if !isCancelled && !isChecksumMismatch && Self.currentTransferredBytes(at: stagingURL) > 0 {
+            let partialBytes: Int64 = await Task.detached(priority: .utility) {
+                Self.currentTransferredBytes(at: stagingURL)
+            }.value
+            if !isCancelled && !isChecksumMismatch && partialBytes > 0 {
                 retainedStagingURLs[taskId] = stagingURL
             } else {
-                try? FileManager.default.removeItem(at: stagingURL)
+                await Task.detached(priority: .utility) {
+                    try? FileManager.default.removeItem(at: stagingURL)
+                }.value
                 retainedStagingURLs.removeValue(forKey: taskId)
             }
             if let finalIdx = tasks.firstIndex(where: { $0.id == taskId }) {

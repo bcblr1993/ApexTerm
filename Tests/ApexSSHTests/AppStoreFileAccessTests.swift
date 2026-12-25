@@ -25,7 +25,7 @@ final class AppStoreFileAccessTests: XCTestCase {
     func testMovedPrivateKeyUsesResolvedPathAndRetainsGrant() throws {
         let (directory, defaults, suite) = try fixture()
         defer {
-            defaults.removePersistentDomain(forName: suite)
+            defaults.removePersistentDomainAndPlist(forName: suite)
             try? FileManager.default.removeItem(at: directory)
         }
         let original = directory.appendingPathComponent("original-key")
@@ -49,7 +49,7 @@ final class AppStoreFileAccessTests: XCTestCase {
     func testUnreadableStoreKeyFailsBeforePTYAndReleasesGrant() async throws {
         let (directory, defaults, suite) = try fixture()
         defer {
-            defaults.removePersistentDomain(forName: suite)
+            defaults.removePersistentDomainAndPlist(forName: suite)
             try? FileManager.default.removeItem(at: directory)
         }
         let probe = AccessProbe()
@@ -74,7 +74,7 @@ final class AppStoreFileAccessTests: XCTestCase {
     func testQueuedUploadKeepsTransientGrantUntilCompletion() async throws {
         let (directory, defaults, suite) = try fixture()
         defer {
-            defaults.removePersistentDomain(forName: suite)
+            defaults.removePersistentDomainAndPlist(forName: suite)
             try? FileManager.default.removeItem(at: directory)
         }
         let file = directory.appendingPathComponent("upload.txt")
@@ -99,7 +99,7 @@ final class AppStoreFileAccessTests: XCTestCase {
     func testQueuedDownloadReturnsMovedDestinationAndReleasesGrant() async throws {
         let (directory, defaults, suite) = try fixture()
         defer {
-            defaults.removePersistentDomain(forName: suite)
+            defaults.removePersistentDomainAndPlist(forName: suite)
             try? FileManager.default.removeItem(at: directory)
         }
         let original = directory.appendingPathComponent("original")
@@ -136,7 +136,7 @@ final class AppStoreFileAccessTests: XCTestCase {
     func testCancelledQueuedUploadReleasesItsGrant() async throws {
         let (directory, defaults, suite) = try fixture()
         defer {
-            defaults.removePersistentDomain(forName: suite)
+            defaults.removePersistentDomainAndPlist(forName: suite)
             try? FileManager.default.removeItem(at: directory)
         }
         let file = directory.appendingPathComponent("cancel.txt")
@@ -161,7 +161,7 @@ final class AppStoreFileAccessTests: XCTestCase {
     func testInvalidLocalURLProducesFailedRecordWithoutStartingAccess() async throws {
         let (directory, defaults, suite) = try fixture()
         defer {
-            defaults.removePersistentDomain(forName: suite)
+            defaults.removePersistentDomainAndPlist(forName: suite)
             try? FileManager.default.removeItem(at: directory)
         }
         let probe = AccessProbe()

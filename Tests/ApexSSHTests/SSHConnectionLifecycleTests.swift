@@ -386,7 +386,7 @@ final class SSHConnectionLifecycleTests: XCTestCase {
         let suite = "apex_conn_04_\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer {
-            defaults.removePersistentDomain(forName: suite)
+            defaults.removePersistentDomainAndPlist(forName: suite)
             try? FileManager.default.removeItem(at: tempDir)
         }
 
@@ -473,7 +473,7 @@ final class SSHConnectionLifecycleTests: XCTestCase {
         let suite = "apex_conn_05_\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer {
-            defaults.removePersistentDomain(forName: suite)
+            defaults.removePersistentDomainAndPlist(forName: suite)
             try? FileManager.default.removeItem(at: tempDir)
         }
 
@@ -812,7 +812,7 @@ final class SSHConnectionLifecycleTests: XCTestCase {
         let suite = "apex_conn_09_\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer {
-            defaults.removePersistentDomain(forName: suite)
+            defaults.removePersistentDomainAndPlist(forName: suite)
             try? FileManager.default.removeItem(at: tempDir)
         }
 

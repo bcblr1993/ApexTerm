@@ -13,7 +13,7 @@ final class V30SFTPAndEditorTests: XCTestCase {
     private func makeIsolatedDefaults() -> (UserDefaults, String) {
         let suiteName = "V30SFTPAndEditorTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
+        defaults.removePersistentDomainAndPlist(forName: suiteName)
         return (defaults, suiteName)
     }
 
@@ -32,7 +32,7 @@ final class V30SFTPAndEditorTests: XCTestCase {
     // MARK: - TC-V30-20: External-edit remote conflict detection & .conflict recovery
     func testTC_V30_20_ExternalEditRemoteConflictDetectionAndRecovery() async throws {
         let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defer { defaults.removePersistentDomainAndPlist(forName: suiteName) }
 
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("v30-ext-conflict-\(UUID().uuidString)", isDirectory: true)
@@ -156,7 +156,7 @@ final class V30SFTPAndEditorTests: XCTestCase {
     // MARK: - TC-V30-21: Startup stale dir sweep, pendingForcedUpload, uploadTask cancel & streaming SHA-256
     func testTC_V30_21_StaleSweepPendingForcedUploadUploadCancelAndStreamingSHA256() async throws {
         let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defer { defaults.removePersistentDomainAndPlist(forName: suiteName) }
 
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("v30-ext-sweep-\(UUID().uuidString)", isDirectory: true)

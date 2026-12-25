@@ -508,58 +508,15 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
 
         var pid: pid_t = 0
         if DistributionChannel.current == .appStore {
-            var slave: Int32 = 0
-            guard openpty(&master, &slave, nil, nil, &win) == 0 else {
-                cleanupShellIntegrationTempDir()
-                let err = NSError(domain: "ApexLocalTerminal", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法分配 Darwin PTY"])
-                connectionState = .failed(err.localizedDescription)
-                throw err
-            }
-
-            var fileActions: posix_spawn_file_actions_t?
-            posix_spawn_file_actions_init(&fileActions)
-            defer { posix_spawn_file_actions_destroy(&fileActions) }
-
-            posix_spawn_file_actions_adddup2(&fileActions, slave, STDIN_FILENO)
-            posix_spawn_file_actions_adddup2(&fileActions, slave, STDOUT_FILENO)
-            posix_spawn_file_actions_adddup2(&fileActions, slave, STDERR_FILENO)
-            if slave > STDERR_FILENO {
-                posix_spawn_file_actions_addclose(&fileActions, slave)
-            }
-            posix_spawn_file_actions_addclose(&fileActions, master)
-            posix_spawn_file_actions_addchdir_np(&fileActions, workingDir)
-
-            var spawnAttributes: posix_spawnattr_t?
-            posix_spawnattr_init(&spawnAttributes)
-            defer { posix_spawnattr_destroy(&spawnAttributes) }
-
-            var signalMask = sigset_t()
-            sigemptyset(&signalMask)
-            posix_spawnattr_setsigmask(&spawnAttributes, &signalMask)
-            var defaultSignals = sigset_t()
-            sigemptyset(&defaultSignals)
-            sigaddset(&defaultSignals, SIGWINCH)
-            posix_spawnattr_setsigdefault(&spawnAttributes, &defaultSignals)
-            posix_spawnattr_setflags(&spawnAttributes, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF))
-
-            var cArgs: [UnsafeMutablePointer<CChar>?] = launchPlan.argv.map { strdup($0) }
-            cArgs.append(nil)
-            var cEnv: [UnsafeMutablePointer<CChar>?] = envVars.map { strdup("\($0.key)=\($0.value)") }
-            cEnv.append(nil)
-
-            let spawnResult = posix_spawnp(&pid, shellPath, &fileActions, &spawnAttributes, cArgs, cEnv)
-
-            for p in cArgs { if let ptr = p { free(ptr) } }
-            for p in cEnv { if let ptr = p { free(ptr) } }
-            close(slave)
-
-            guard spawnResult == 0 else {
-                close(master)
-                cleanupShellIntegrationTempDir()
-                let err = NSError(domain: "ApexLocalTerminal", code: Int(spawnResult), userInfo: [NSLocalizedDescriptionKey: "启动本地 Shell 失败 (code: \(spawnResult))"])
-                connectionState = .failed(err.localizedDescription)
-                throw err
-            }
+            let spawned = try Self.spawnPTYWithPosixSpawn(
+                shellPath: shellPath,
+                argv: launchPlan.argv,
+                environment: envVars,
+                workingDirectory: workingDir,
+                windowSize: &win
+            )
+            master = spawned.master
+            pid = spawned.pid
         } else {
             // Allocate all C buffers before forkpty so the child executes strictly async-signal-safe calls
             // while acquiring a controlling terminal (/dev/tty) via setsid + TIOCSCTTY.
@@ -625,18 +582,19 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
             _ = fcntl(master, F_SETFD, fdFlags | FD_CLOEXEC)
         }
         
+        let masterFd = master
         stateLock.withLock {
-            self.ptyMasterFd = master
+            self.ptyMasterFd = masterFd
             self.childPid = pid
         }
         
         // Setup read source
-        let source = DispatchSource.makeReadSource(fileDescriptor: master, queue: queue)
+        let source = DispatchSource.makeReadSource(fileDescriptor: masterFd, queue: queue)
         source.setEventHandler { [weak self, weak source] in
             guard let self = self else { return }
             var buffer = [UInt8](repeating: 0, count: 16384)
             for _ in 0..<16 {
-                let bytesRead = read(master, &buffer, buffer.count)
+                let bytesRead = read(masterFd, &buffer, buffer.count)
                 if bytesRead > 0 {
                     let data = Data(buffer[0..<bytesRead])
                     let (outHandler, dirHandler, paths) = self.stateLock.withLock { () -> ((@Sendable (Data) -> Void)?, (@Sendable (String) -> Void)?, [String]) in
@@ -655,12 +613,16 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
                     if NativeSSHSession.shouldKeepReadingAfterReadResult(bytesRead: bytesRead, errnoValue: err) {
                         break
                     }
-                    // Retain `source` strongly across clearing `self.readSource`, since `[weak source]`
-                    // would otherwise drop to nil before `.cancel()` runs and never invoke `cancelHandler`.
+                    // Atomically clear both `readSource` and `ptyMasterFd` under `stateLock` so
+                    // concurrent disconnect/terminate/deinit never double-closes `masterFd`; the
+                    // source's cancel handler is the sole closer once resumed.
                     let activeSource = source ?? self.stateLock.withLock { self.readSource }
                     self.stateLock.withLock {
                         if let src = activeSource, self.readSource === src {
                             self.readSource = nil
+                            if self.ptyMasterFd == masterFd {
+                                self.ptyMasterFd = -1
+                            }
                         }
                     }
                     activeSource?.cancel()
@@ -672,14 +634,14 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
         source.setCancelHandler { [weak self] in
             if let self {
                 self.stateLock.withLock {
-                    if self.ptyMasterFd == master {
+                    if self.ptyMasterFd == masterFd {
                         self.ptyMasterFd = -1
                     }
-                    close(master)
                 }
+                close(masterFd)
                 self.connectionState = .disconnected
             } else {
-                close(master)
+                close(masterFd)
             }
         }
         
@@ -707,6 +669,9 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
                     let pendingRead = self.stateLock.withLock { () -> DispatchSourceRead? in
                         guard self.readSource === source else { return nil }
                         self.readSource = nil
+                        if self.ptyMasterFd == masterFd {
+                            self.ptyMasterFd = -1
+                        }
                         return source
                     }
                     pendingRead?.cancel()
@@ -722,6 +687,101 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
         
         self.connectionState = .connected
         startLocalMetricsCollector()
+    }
+
+    /// Spawns a child shell attached to a Darwin PTY via `posix_spawnp` (App Store safe).
+    /// Opens `ptsname(master)` inside the child's new session via `posix_spawn_file_actions_addopen`
+    /// without `O_NOCTTY` so the child acquires a real controlling terminal (`/dev/tty`).
+    static func spawnPTYWithPosixSpawn(
+        shellPath: String,
+        argv: [String],
+        environment: [String: String],
+        workingDirectory: String,
+        windowSize: inout winsize
+    ) throws -> (master: Int32, pid: pid_t) {
+        var master: Int32 = -1
+        var slave: Int32 = -1
+        guard openpty(&master, &slave, nil, nil, &windowSize) == 0 else {
+            throw NSError(
+                domain: "ApexLocalTerminal",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "无法分配 Darwin PTY"]
+            )
+        }
+        defer {
+            if slave >= 0 {
+                close(slave)
+            }
+        }
+
+        var slaveNameBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        let slavePath: String?
+        if ptsname_r(master, &slaveNameBuffer, slaveNameBuffer.count) == 0 {
+            let utf8Bytes = slaveNameBuffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }
+            slavePath = String(decoding: utf8Bytes, as: UTF8.self)
+        } else if let rawName = ptsname(master) {
+            slavePath = String(cString: rawName)
+        } else {
+            slavePath = nil
+        }
+
+        var fileActions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&fileActions)
+        defer { posix_spawn_file_actions_destroy(&fileActions) }
+
+        if let slavePath, !slavePath.isEmpty {
+            // POSIX_SPAWN_SETSID runs before file actions on Darwin; opening the slave tty
+            // without O_NOCTTY inside the new session assigns it as the controlling terminal (/dev/tty).
+            posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, slavePath, O_RDWR, 0)
+            posix_spawn_file_actions_adddup2(&fileActions, STDIN_FILENO, STDOUT_FILENO)
+            posix_spawn_file_actions_adddup2(&fileActions, STDIN_FILENO, STDERR_FILENO)
+            if slave > STDERR_FILENO {
+                posix_spawn_file_actions_addclose(&fileActions, slave)
+            }
+        } else {
+            posix_spawn_file_actions_adddup2(&fileActions, slave, STDIN_FILENO)
+            posix_spawn_file_actions_adddup2(&fileActions, slave, STDOUT_FILENO)
+            posix_spawn_file_actions_adddup2(&fileActions, slave, STDERR_FILENO)
+            if slave > STDERR_FILENO {
+                posix_spawn_file_actions_addclose(&fileActions, slave)
+            }
+        }
+        posix_spawn_file_actions_addclose(&fileActions, master)
+        posix_spawn_file_actions_addchdir_np(&fileActions, workingDirectory)
+
+        var spawnAttributes: posix_spawnattr_t?
+        posix_spawnattr_init(&spawnAttributes)
+        defer { posix_spawnattr_destroy(&spawnAttributes) }
+
+        var signalMask = sigset_t()
+        sigemptyset(&signalMask)
+        posix_spawnattr_setsigmask(&spawnAttributes, &signalMask)
+        var defaultSignals = sigset_t()
+        sigemptyset(&defaultSignals)
+        sigaddset(&defaultSignals, SIGWINCH)
+        posix_spawnattr_setsigdefault(&spawnAttributes, &defaultSignals)
+        posix_spawnattr_setflags(&spawnAttributes, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF))
+
+        var cArgs: [UnsafeMutablePointer<CChar>?] = argv.map { strdup($0) }
+        cArgs.append(nil)
+        var cEnv: [UnsafeMutablePointer<CChar>?] = environment.map { strdup("\($0.key)=\($0.value)") }
+        cEnv.append(nil)
+
+        var pid: pid_t = 0
+        let spawnResult = posix_spawnp(&pid, shellPath, &fileActions, &spawnAttributes, cArgs, cEnv)
+
+        for p in cArgs { if let ptr = p { free(ptr) } }
+        for p in cEnv { if let ptr = p { free(ptr) } }
+
+        guard spawnResult == 0 else {
+            close(master)
+            throw NSError(
+                domain: "ApexLocalTerminal",
+                code: Int(spawnResult),
+                userInfo: [NSLocalizedDescriptionKey: "启动本地 Shell 失败 (code: \(spawnResult))"]
+            )
+        }
+        return (master, pid)
     }
 
     private static func reapAndKillIfNeeded(pid: pid_t) {
@@ -860,8 +920,41 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
         }
         guard descriptor >= 0 else { return }
         if !useAsync {
-            defer { close(descriptor) }
-            NativeSSHSession.writePTYInput(data, to: descriptor)
+            // Fast non-blocking write on caller thread (never usleep on main thread).
+            // If kernel PTY buffer is full (partial write or EAGAIN), hand off remainder to inputQueue.
+            var offset = 0
+            var needsAsyncRemainder = false
+            data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                while offset < raw.count {
+                    let written = write(descriptor, base.advanced(by: offset), raw.count - offset)
+                    if written > 0 {
+                        offset += written
+                    } else if written < 0 && errno == EINTR {
+                        continue
+                    } else if written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        needsAsyncRemainder = true
+                        return
+                    } else {
+                        return
+                    }
+                }
+            }
+            if needsAsyncRemainder && offset < data.count {
+                let remainder = data.subdata(in: offset..<data.count)
+                stateLock.withLock { self.pendingAsyncWrites += 1 }
+                inputQueue.async {
+                    defer {
+                        close(descriptor)
+                        self.stateLock.withLock {
+                            self.pendingAsyncWrites = max(0, self.pendingAsyncWrites - 1)
+                        }
+                    }
+                    NativeSSHSession.writePTYInput(remainder, to: descriptor)
+                }
+            } else {
+                close(descriptor)
+            }
         } else {
             inputQueue.async {
                 defer {
@@ -1070,78 +1163,136 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
         }
     }
     
-    /// Executes a one-shot command locally with real exit code, stderr capture, output cap, and cancellation support.
+    private static func descendantPIDs(of parent: pid_t) -> [pid_t] {
+        var children = [pid_t](repeating: 0, count: 64)
+        let count = proc_listchildpids(parent, &children, Int32(children.count * MemoryLayout<pid_t>.stride))
+        guard count > 0 else { return [] }
+        let direct = children.prefix(Int(count)).filter { $0 > 0 }
+        return direct.flatMap { [$0] + descendantPIDs(of: $0) }
+    }
+
+    private static func terminateProcessSubtree(_ process: Process) {
+        guard process.isRunning else { return }
+        let pid = process.processIdentifier
+        guard pid > 0 else { return }
+        let descendants = descendantPIDs(of: pid)
+        for child in descendants.reversed() {
+            _ = kill(child, SIGTERM)
+        }
+        _ = kill(pid, SIGTERM)
+        for _ in 0..<10 where process.isRunning {
+            usleep(5_000)
+        }
+        if process.isRunning {
+            for child in descendantPIDs(of: pid).reversed() {
+                _ = kill(child, SIGKILL)
+            }
+            _ = kill(pid, SIGKILL)
+        }
+    }
+
+    /// Executes a one-shot command locally with real exit code, stderr capture, output cap (without SIGPIPE),
+    /// and subtree-safe cancellation support.
     public func executeCommandWithResult(_ command: String) async throws -> SSHCommandResult {
-        try await withTaskCancellationHandler {
-            let processBox = OSAllocatedUnfairLock<Process?>(initialState: nil)
-            return try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { continuation in
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        if Task.isCancelled {
-                            continuation.resume(throwing: CancellationError())
-                            return
-                        }
-                        let startedAt = Date()
-                        let process = Process()
-                        process.executableURL = URL(fileURLWithPath: "/bin/sh")
-                        process.arguments = ["-c", command]
-                        let outPipe = Pipe()
-                        let errPipe = Pipe()
-                        process.standardInput = FileHandle.nullDevice
-                        process.standardOutput = outPipe
-                        process.standardError = errPipe
+        let processBox = OSAllocatedUnfairLock<Process?>(initialState: nil)
+        let cancelledFlag = OSAllocatedUnfairLock(initialState: false)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    if Task.isCancelled || cancelledFlag.withLock({ $0 }) {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    let startedAt = Date()
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: "/bin/sh")
+                    process.arguments = ["-c", command]
+                    let outPipe = Pipe()
+                    let errPipe = Pipe()
+                    process.standardInput = FileHandle.nullDevice
+                    process.standardOutput = outPipe
+                    process.standardError = errPipe
+                    let alreadyCancelled = cancelledFlag.withLock { cancelled -> Bool in
+                        if cancelled { return true }
                         processBox.withLock { $0 = process }
-                        do {
-                            try process.run()
-                            try? outPipe.fileHandleForWriting.close()
-                            try? errPipe.fileHandleForWriting.close()
-                            let maxBytes = 512 * 1024
-                            let outBox = OSAllocatedUnfairLock(initialState: Data())
-                            let errBox = OSAllocatedUnfairLock(initialState: Data())
-                            let group = DispatchGroup()
-                            group.enter()
-                            DispatchQueue.global(qos: .userInitiated).async {
-                                defer { group.leave() }
-                                var collected = Data()
-                                while collected.count < maxBytes {
-                                    let chunk = (try? outPipe.fileHandleForReading.read(upToCount: min(16_384, maxBytes - collected.count))) ?? Data()
-                                    if chunk.isEmpty { break }
-                                    collected.append(chunk)
-                                }
-                                try? outPipe.fileHandleForReading.close()
-                                let finalOut = collected
-                                outBox.withLock { $0 = finalOut }
-                            }
-                            group.enter()
-                            DispatchQueue.global(qos: .userInitiated).async {
-                                defer { group.leave() }
-                                var collected = Data()
-                                while collected.count < maxBytes {
-                                    let chunk = (try? errPipe.fileHandleForReading.read(upToCount: min(16_384, maxBytes - collected.count))) ?? Data()
-                                    if chunk.isEmpty { break }
-                                    collected.append(chunk)
-                                }
-                                try? errPipe.fileHandleForReading.close()
-                                let finalErr = collected
-                                errBox.withLock { $0 = finalErr }
-                            }
-                            process.waitUntilExit()
-                            group.wait()
-                            let stdout = String(decoding: outBox.withLock { $0 }, as: UTF8.self)
-                            let stderr = String(decoding: errBox.withLock { $0 }, as: UTF8.self)
-                            let durationMs = max(0.0, Date().timeIntervalSince(startedAt) * 1000.0)
-                            continuation.resume(returning: SSHCommandResult(stdout: stdout, stderr: stderr, exitCode: process.terminationStatus, durationMs: durationMs))
-                        } catch {
-                            continuation.resume(throwing: error)
+                        return false
+                    }
+                    if alreadyCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    do {
+                        try process.run()
+                        try? outPipe.fileHandleForWriting.close()
+                        try? errPipe.fileHandleForWriting.close()
+                        if cancelledFlag.withLock({ $0 }) {
+                            Self.terminateProcessSubtree(process)
                         }
+                        let maxBytes = 512 * 1024
+                        let outBox = OSAllocatedUnfairLock(initialState: Data())
+                        let errBox = OSAllocatedUnfairLock(initialState: Data())
+                        let group = DispatchGroup()
+                        group.enter()
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            defer { group.leave() }
+                            var collected = Data()
+                            // Continue draining to EOF even after hitting maxBytes so large output
+                            // never closes the pipe early and kills the child with SIGPIPE.
+                            while let chunk = try? outPipe.fileHandleForReading.read(upToCount: 16_384), !chunk.isEmpty {
+                                if collected.count < maxBytes {
+                                    let remaining = maxBytes - collected.count
+                                    if chunk.count <= remaining {
+                                        collected.append(chunk)
+                                    } else {
+                                        collected.append(chunk.prefix(remaining))
+                                    }
+                                }
+                            }
+                            try? outPipe.fileHandleForReading.close()
+                            let finalOut = collected
+                            outBox.withLock { $0 = finalOut }
+                        }
+                        group.enter()
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            defer { group.leave() }
+                            var collected = Data()
+                            while let chunk = try? errPipe.fileHandleForReading.read(upToCount: 16_384), !chunk.isEmpty {
+                                if collected.count < maxBytes {
+                                    let remaining = maxBytes - collected.count
+                                    if chunk.count <= remaining {
+                                        collected.append(chunk)
+                                    } else {
+                                        collected.append(chunk.prefix(remaining))
+                                    }
+                                }
+                            }
+                            try? errPipe.fileHandleForReading.close()
+                            let finalErr = collected
+                            errBox.withLock { $0 = finalErr }
+                        }
+                        process.waitUntilExit()
+                        group.wait()
+                        let stdout = String(decoding: outBox.withLock { $0 }, as: UTF8.self)
+                        let stderr = String(decoding: errBox.withLock { $0 }, as: UTF8.self)
+                        let durationMs = max(0.0, Date().timeIntervalSince(startedAt) * 1000.0)
+                        continuation.resume(returning: SSHCommandResult(stdout: stdout, stderr: stderr, exitCode: process.terminationStatus, durationMs: durationMs))
+                    } catch {
+                        try? outPipe.fileHandleForWriting.close()
+                        try? errPipe.fileHandleForWriting.close()
+                        try? outPipe.fileHandleForReading.close()
+                        try? errPipe.fileHandleForReading.close()
+                        continuation.resume(throwing: error)
                     }
                 }
-            } onCancel: {
-                if let proc = processBox.withLock({ $0 }), proc.isRunning {
-                    proc.terminate()
+            }
+        } onCancel: {
+            cancelledFlag.withLock { $0 = true }
+            if let proc = processBox.withLock({ $0 }) {
+                DispatchQueue.global(qos: .utility).async {
+                    Self.terminateProcessSubtree(proc)
                 }
             }
-        } onCancel: {}
+        }
     }
 
     /// Executes a one-shot command locally

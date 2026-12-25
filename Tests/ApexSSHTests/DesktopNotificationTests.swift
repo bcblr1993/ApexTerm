@@ -47,7 +47,7 @@ final class DesktopNotificationTests: XCTestCase {
     private func makeIsolatedDefaults() -> (UserDefaults, String) {
         let suite = "com.apexterm.tests.desktop-notify.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
+        defaults.removePersistentDomainAndPlist(forName: suite)
         return (defaults, suite)
     }
 
@@ -55,7 +55,7 @@ final class DesktopNotificationTests: XCTestCase {
     @MainActor
     func testTC_V29_12_CommandDurationThresholdAndContent() {
         let (defaults, suite) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomainAndPlist(forName: suite) }
 
         let sink = MockNotificationDeliverer()
         let tabID = UUID()
@@ -148,7 +148,7 @@ final class DesktopNotificationTests: XCTestCase {
     @MainActor
     func testTC_V29_13_FocusSuppressionAndBackgroundTriggering() {
         let (defaults, suite) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomainAndPlist(forName: suite) }
 
         let sink = MockNotificationDeliverer()
         let targetTab = UUID()
@@ -233,7 +233,7 @@ final class DesktopNotificationTests: XCTestCase {
     @MainActor
     func testTC_V29_15_SanitizationSizeBoundAndRateLimiting() {
         let (defaults, suite) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomainAndPlist(forName: suite) }
 
         // RingBuffer-level sanitization & 1024-byte cap
         let buffer = TerminalRingBuffer(maxLines: 50)
@@ -294,7 +294,7 @@ final class DesktopNotificationTests: XCTestCase {
     @MainActor
     func testTC_V29_16_RouteNotificationClickPostsMatchingTabUUID() {
         let (defaults, suite) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { defaults.removePersistentDomainAndPlist(forName: suite) }
 
         let sink = MockNotificationDeliverer()
         let manager = DesktopNotificationManager(defaults: defaults, deliverer: sink)

@@ -214,7 +214,7 @@ final class AppStoreSSHBridgeTests: XCTestCase {
         let suite = "apex-store-exec-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer {
-            defaults.removePersistentDomain(forName: suite)
+            defaults.removePersistentDomainAndPlist(forName: suite)
             try? FileManager.default.removeItem(at: directory)
         }
         let store = FileAccessStore(defaults: defaults)
@@ -247,7 +247,7 @@ final class AppStoreSSHBridgeTests: XCTestCase {
         let suite = "apex-store-testconn-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer {
-            defaults.removePersistentDomain(forName: suite)
+            defaults.removePersistentDomainAndPlist(forName: suite)
             try? FileManager.default.removeItem(at: directory)
         }
         let originalKey = directory.appendingPathComponent("old.key")

@@ -198,6 +198,7 @@ public final class ExternalEditSessionManager: ObservableObject {
         var dirSource: DispatchSourceFileSystemObject?
         var pollTask: Task<Void, Never>?
         var debounceTask: Task<Void, Never>?
+        var syncTask: Task<Void, Never>?
         var uploadTask: Task<Void, Error>?
         var lastFingerprint: FileFingerprint?
         var isUploading = false
@@ -231,6 +232,8 @@ public final class ExternalEditSessionManager: ObservableObject {
         func cancelAllTasks() {
             debounceTask?.cancel()
             debounceTask = nil
+            syncTask?.cancel()
+            syncTask = nil
             pollTask?.cancel()
             pollTask = nil
             uploadTask?.cancel()
@@ -243,6 +246,7 @@ public final class ExternalEditSessionManager: ObservableObject {
 
         deinit {
             debounceTask?.cancel()
+            syncTask?.cancel()
             pollTask?.cancel()
             uploadTask?.cancel()
             fileSource?.cancel()
@@ -567,6 +571,8 @@ public final class ExternalEditSessionManager: ObservableObject {
         guard let runtime = runtimes[id] else { return }
         runtime.debounceTask?.cancel()
         runtime.debounceTask = nil
+        runtime.syncTask?.cancel()
+        runtime.syncTask = nil
         runtime.uploadTask?.cancel()
         runtime.uploadTask = nil
         runtime.isUploading = false
@@ -591,14 +597,15 @@ public final class ExternalEditSessionManager: ObservableObject {
                 try FileManager.default.moveItem(at: reloadTempURL, to: runtime.localURL)
             }
             let newHash = try await Self.streamingSHA256(at: runtime.localURL)
-            let newMetadata = try? await runtime.metadataProbe?(runtime.remotePath)
+            let probedMetadata = (try? await runtime.metadataProbe?(runtime.remotePath)) ?? nil
             guard let liveRuntime = runtimes[id] else { return }
+            let resolvedMetadata = probedMetadata ?? liveRuntime.baselineMetadata
             liveRuntime.lastFingerprint = Self.readFingerprint(at: liveRuntime.localURL)
-            liveRuntime.baselineMetadata = newMetadata
+            liveRuntime.baselineMetadata = resolvedMetadata
             armFileSource(for: liveRuntime)
             updateSession(id: id) { session in
                 session.lastHash = newHash
-                session.baselineMetadata = newMetadata
+                session.baselineMetadata = resolvedMetadata
                 session.status = .watching
             }
         } catch {
@@ -764,13 +771,24 @@ public final class ExternalEditSessionManager: ObservableObject {
     }
 
     private func scheduleDebouncedSyncCheck(for runtime: SessionRuntime) {
+        if runtime.isUploading {
+            runtime.needsReuploadAfterCurrent = true
+            return
+        }
         runtime.debounceTask?.cancel()
         let sessionID = runtime.id
         let delay = debounceDuration
         runtime.debounceTask = Task { [weak self] in
             try? await Task.sleep(for: delay)
-            guard !Task.isCancelled, let self else { return }
-            await self.performUpload(sessionID: sessionID, force: false)
+            guard !Task.isCancelled, let self, let live = self.runtimes[sessionID] else { return }
+            live.debounceTask = nil
+            if live.isUploading {
+                live.needsReuploadAfterCurrent = true
+                return
+            }
+            live.syncTask = Task { @MainActor [weak self] in
+                await self?.performUpload(sessionID: sessionID, force: false)
+            }
         }
     }
 
@@ -857,15 +875,25 @@ public final class ExternalEditSessionManager: ObservableObject {
 
         do {
             try await uploadTask.value
-            guard let postRuntime = runtimes[sessionID], !Task.isCancelled else { return }
+            guard let postRuntime = runtimes[sessionID] else { return }
             postRuntime.uploadTask = nil
-            postRuntime.isUploading = false
-
-            var refreshedMetadata = postRuntime.baselineMetadata
-            if let probe = postRuntime.metadataProbe {
-                refreshedMetadata = try? await probe(postRuntime.remotePath)
+            if Task.isCancelled {
+                postRuntime.isUploading = false
+                return
             }
-            guard let postProbeRuntime = runtimes[sessionID], !Task.isCancelled else { return }
+
+            // Keep `isUploading = true` across post-upload metadata probing and `updateSession`
+            // so rapid back-to-back saves serialize cleanly instead of racing against stale baselineMetadata.
+            var refreshedMetadata = postRuntime.baselineMetadata
+            if let probe = postRuntime.metadataProbe,
+               let probed = (try? await probe(postRuntime.remotePath)) ?? nil {
+                refreshedMetadata = probed
+            }
+            guard let postProbeRuntime = runtimes[sessionID] else { return }
+            if Task.isCancelled {
+                postProbeRuntime.isUploading = false
+                return
+            }
             postProbeRuntime.baselineMetadata = refreshedMetadata
 
             updateSession(id: sessionID) { session in
@@ -874,6 +902,7 @@ public final class ExternalEditSessionManager: ObservableObject {
                 session.status = .synced
                 session.baselineMetadata = refreshedMetadata
             }
+            postProbeRuntime.isUploading = false
 
             // Re-check if the user triggered a forced upload or the editor wrote newer bytes while upload was in-flight.
             let latestHash = try? await Self.streamingSHA256(at: postProbeRuntime.localURL)

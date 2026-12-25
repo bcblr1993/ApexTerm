@@ -121,6 +121,7 @@ public final class SSHControlMasterPool: @unchecked Sendable {
 
     private let lock = NSLock()
     private var entries: [ConnectionKey: PoolEntry] = [:]
+    private var creationGates: [ConnectionKey: ControlSocketGate] = [:]
     private let directSocketDirectory: URL
     private let teardownHandler: SocketTeardownHandler
 
@@ -304,6 +305,7 @@ public final class SSHControlMasterPool: @unchecked Sendable {
             guard entry.leaseIDs.remove(leaseID) != nil else { return nil }
             if entry.leaseIDs.isEmpty {
                 entries.removeValue(forKey: key)
+                creationGates.removeValue(forKey: key)
                 return entry
             }
             entries[key] = entry
@@ -329,6 +331,7 @@ public final class SSHControlMasterPool: @unchecked Sendable {
             defer { lock.unlock() }
             let all = Array(entries.values)
             entries.removeAll()
+            creationGates.removeAll()
             return all
         }()
 
@@ -342,6 +345,37 @@ public final class SSHControlMasterPool: @unchecked Sendable {
                 entry.bridgeExecutableURL,
                 entry.sandboxPaths
             )
+        }
+    }
+
+    /// Returns the shared per-`ConnectionKey` creation gate that serializes initial ControlMaster
+    /// socket establishment across all sessions sharing the same pooled connection key.
+    func creationGate(for key: ConnectionKey) -> ControlSocketGate {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = creationGates[key] {
+            return existing
+        }
+        let gate = ControlSocketGate()
+        creationGates[key] = gate
+        return gate
+    }
+
+    /// Runs `operation` while holding the per-`ConnectionKey` creation gate to avoid concurrent
+    /// ControlMaster spawn races across tabs, probes, and SFTP operations sharing a pooled socket.
+    public func withCreationGate<T>(
+        for key: ConnectionKey,
+        operation: () async throws -> T
+    ) async rethrows -> T {
+        let gate = creationGate(for: key)
+        await gate.acquire()
+        do {
+            let value = try await operation()
+            await gate.release()
+            return value
+        } catch {
+            await gate.release()
+            throw error
         }
     }
 

@@ -122,6 +122,41 @@ public enum SFTPRemoteOperations: Sendable {
         return "chmod -R -- \(posixSingleQuoted(mode)) \(shellQuotedRemotePath(path))"
     }
 
+    /// Builds a shell-safe `cp -a --` command to duplicate a remote file or directory.
+    public static func duplicateCommand(sourcePath: String, destinationPath: String) -> String? {
+        let src = sourcePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dst = destinationPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !src.isEmpty,
+              !dst.isEmpty,
+              src != dst,
+              src != "/",
+              dst != "/",
+              !src.contains("\r"), !src.contains("\n"),
+              !dst.contains("\r"), !dst.contains("\n"),
+              !containsPathTraversal(src),
+              !containsPathTraversal(dst) else {
+            return nil
+        }
+        return "cp -a -- \(shellQuotedRemotePath(src)) \(shellQuotedRemotePath(dst))"
+    }
+
+    /// Builds a shell-safe `ln -s --` command to create a symbolic link at `linkPath` pointing to `targetPath`.
+    public static func createSymlinkCommand(targetPath: String, linkPath: String) -> String? {
+        let target = targetPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let link = linkPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty,
+              !link.isEmpty,
+              target != link,
+              link != "/",
+              link != "~",
+              !target.contains("\0"), !target.contains("\r"), !target.contains("\n"),
+              !link.contains("\r"), !link.contains("\n"),
+              !containsPathTraversal(link) else {
+            return nil
+        }
+        return "ln -s -- \(shellQuotedRemotePath(target)) \(shellQuotedRemotePath(link))"
+    }
+
     public static func formatCommandFailure(_ result: SSHCommandResult, fallback: String? = nil) -> String? {
         guard result.exitCode != 0 else { return nil }
         let detail = [result.stderr, result.stdout]

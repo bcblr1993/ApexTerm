@@ -167,6 +167,58 @@ if ! grep -Fq "CodeReviewRegressionTests' passed" "${REPORT_DIR}/code_review_reg
     exit 1
 fi
 
+echo "🧪 [Release Regression RG-14] Verifying Terminal Type & Terminfo Compatibility (TC-TERM-01 ~ TC-TERM-08)..."
+swift test --jobs 2 --filter "TerminalTypeTests" \
+    2>&1 | tee "${REPORT_DIR}/terminal_type_regression.log"
+if ! grep -Fq "TerminalTypeTests' passed" "${REPORT_DIR}/terminal_type_regression.log"; then
+    echo "❌ Required Terminal Type & Terminfo regression (RG-14: TC-TERM-01~08) did not pass."
+    exit 1
+fi
+
+echo "🧪 [Release Regression RG-15] Verifying Modern Protocols, Containers, Advanced SSH & SFTP Ops (TC-V24-01 ~ TC-V24-20)..."
+swift test --jobs 2 --filter "ModernTerminalProtocolTests|AgentlessContainerOpsTests|SSHAdvancedOptionsTests|SFTPOpsAndHighlightTests" \
+    2>&1 | tee "${REPORT_DIR}/v24_modern_ops_regression.log"
+if ! grep -Fq "ModernTerminalProtocolTests' passed" "${REPORT_DIR}/v24_modern_ops_regression.log" || \
+   ! grep -Fq "AgentlessContainerOpsTests' passed" "${REPORT_DIR}/v24_modern_ops_regression.log" || \
+   ! grep -Fq "SSHAdvancedOptionsTests' passed" "${REPORT_DIR}/v24_modern_ops_regression.log" || \
+   ! grep -Fq "SFTPOpsAndHighlightTests' passed" "${REPORT_DIR}/v24_modern_ops_regression.log"; then
+    echo "❌ Required Modern Protocols, Containers, Advanced SSH & SFTP Ops regression (RG-15: TC-V24-01~20) did not pass."
+    exit 1
+fi
+
+echo "🧪 [Release Regression RG-16] Verifying v1.32.0 Full-Lifecycle Smoothness & Security Gate (TC-V32-01 ~ TC-V32-20)..."
+swift test --jobs 2 --filter "V32MonitorAndReconnectTests|V32OpsWorkflowTests|V32TerminalReflowAndShellTests|V32TriggerAndURLSecurityTests" \
+    2>&1 | tee "${REPORT_DIR}/v32_lifecycle_regression.log"
+if ! grep -Fq "V32MonitorAndReconnectTests' passed" "${REPORT_DIR}/v32_lifecycle_regression.log" || \
+   ! grep -Fq "V32OpsWorkflowTests' passed" "${REPORT_DIR}/v32_lifecycle_regression.log" || \
+   ! grep -Fq "V32TerminalReflowAndShellTests' passed" "${REPORT_DIR}/v32_lifecycle_regression.log" || \
+   ! grep -Fq "V32TriggerAndURLSecurityTests' passed" "${REPORT_DIR}/v32_lifecycle_regression.log"; then
+    echo "❌ Required v1.32.0 Full-Lifecycle Smoothness & Security regression (RG-16) did not pass."
+    exit 1
+fi
+
+echo "🧪 [Release Regression RG-17] Verifying ZMODEM, Kitty Keyboard, TUI Width & Kubernetes Ops Gate..."
+swift test --jobs 2 --filter "V33ZmodemTests|V33KittyAndTUITests|V33KubernetesOpsTests|V33IntegrationTests" \
+    2>&1 | tee "${REPORT_DIR}/v33_zmodem_kitty_k8s_regression.log"
+if ! grep -Fq "V33ZmodemTests' passed" "${REPORT_DIR}/v33_zmodem_kitty_k8s_regression.log" || \
+   ! grep -Fq "V33KittyAndTUITests' passed" "${REPORT_DIR}/v33_zmodem_kitty_k8s_regression.log" || \
+   ! grep -Fq "V33KubernetesOpsTests' passed" "${REPORT_DIR}/v33_zmodem_kitty_k8s_regression.log" || \
+   ! grep -Fq "V33IntegrationTests' passed" "${REPORT_DIR}/v33_zmodem_kitty_k8s_regression.log"; then
+    echo "❌ Required ZMODEM, Kitty Keyboard & Kubernetes regression (RG-17) did not pass."
+    exit 1
+fi
+
+echo "🧪 [Release Regression RG-18] Verifying v1.36.0 & Mainstream VT/Client Conformance Gate..."
+swift test --jobs 2 --filter "V36|MainstreamVTConformanceTests|MainstreamClientParityGapTests" \
+    2>&1 | tee "${REPORT_DIR}/v36_mainstream_conformance_regression.log"
+if ! grep -Fq "V36SSHAndZmodemReliabilityTests' passed" "${REPORT_DIR}/v36_mainstream_conformance_regression.log" || \
+   ! grep -Fq "V36IntegrationAndUITests' passed" "${REPORT_DIR}/v36_mainstream_conformance_regression.log" || \
+   ! grep -Fq "MainstreamVTConformanceTests' passed" "${REPORT_DIR}/v36_mainstream_conformance_regression.log" || \
+   ! grep -Fq "MainstreamClientParityGapTests' passed" "${REPORT_DIR}/v36_mainstream_conformance_regression.log"; then
+    echo "❌ Required v1.36.0 & Mainstream VT/Client Conformance regression (RG-18) did not pass."
+    exit 1
+fi
+
 echo "======================================================="
 echo "🎉 [Tart VM Gate] Quality Gate Cleared! Ready for Release Build."
 echo "======================================================="

@@ -331,6 +331,84 @@
 
 ---
 
+### 模块 18：主流终端 VT100/VT220/xterm/Ghostty/iTerm2 合规矩阵 (Mainstream VT Conformance Matrix)
+
+> **引擎能力边界说明**：当前 `TerminalRingBuffer` 已完整实现 DEC 私有模式 `1, 25, 47, 1000, 1002, 1003, 1006, 1047, 1049, 2004, 2026`、DECSTBM、SGR 冒号子参数、OSC `0/2/7/8/9/52/133/777/1337` 及控制串隔离；`?1004` Focus Reporting、`?6` DECOM、`?7` DECAWM 禁用与可编程制表位 (`ESC H`/`CSI g`) 尚未在引擎中启用，用例严格对齐已实现能力。
+
+| 用例 ID | 场景描述 | 优先级 | 测试步骤 / 验证方法 | 预期结果 | 自动化覆盖 / 状态 |
+| :--- | :--- | :---: | :--- | :--- | :--- |
+| **TC-VT-01** | 光标移动完整矩阵与边界钳制 (`CUP`/`HVP`/`CUU`/`CUD`/`CUF`/`CUB`/`CNL`/`CPL`/`CHA`/`VPA`) | P0 | 在普通与备用屏中执行 `0;0H`、`;f`、`99999;99999f` 及 `A/B/C/D/E/F/G/d` | 零值按标准回退为 1，越界安全钳制到 `[0, rows-1]` × `[0, cols-1]` | `MainstreamVTConformanceTests.testTC_VT_01_CursorMovementBoundsAndDefaults` |
+| **TC-VT-02** | `DECSC`/`DECRC` (`ESC 7/8`) 与 `CSI s/u` 及窗口缩放钳制 | P0 | 保存光标、移动后还原，并在还原前缩小终端尺寸 | 光标准确恢复并在缩小尺寸后安全钳制不越界 | `MainstreamVTConformanceTests.testTC_VT_02_DECSC_DECRC_And_CSISaveRestore` |
+| **TC-VT-03** | 备用屏幕 `?1049h/l`、`?1047h/l` 与 `?47h/l` 样式及历史语义对齐 | P0 | 分别在彩色样式下进入/退出 `?1049`、`?1047`、`?47` | `?1049h` 进入时重置样式，`?1047h`/`?47h` 保留样式，三者退出均无损恢复普通屏历史与样式 | `MainstreamVTConformanceTests.testTC_VT_03_AlternateScreen1049_1047_47_StyleAndHistorySemantics` |
+| **TC-VT-04** | 固定 8 列制表位 (`\t`) 展开与右边界钳制 | P0 | 在普通模式与备用屏中连续输出 `\t` 至右边界 | 普通模式展开为空格至 8 的倍数，备用屏推进光标并钳制于右边界 | `MainstreamVTConformanceTests.testTC_VT_04_TabStops8ColumnExpansionAndRightMarginClamp` |
+| **TC-VT-05** | 屏幕与行擦除 (`0J/1J/2J/3J`, `0K/1K/2K`) 与 BCE 背景色擦除 | P0 | 在普通与备用屏下带/不带背景色执行全套 `ED`/`EL` | 各模式精准擦除对应区域，开启背景色时按 BCE 填充背景空格 | `MainstreamVTConformanceTests.testTC_VT_05_EraseDisplayAndEraseLineModesWithBCE` |
+| **TC-VT-06** | `DECSTBM` 滚动区与 `IND`/`NEL`/`RI`/`IL`/`DL`/`SU`/`SD` | P0 | 设置 `2;5r` 滚动区，分别在区内与区外执行 `ESC D/E/M` 与 `L/M/S/T` | 页眉页脚完全不动，滚动区内上下滚屏与插删行精准无偏移 | `MainstreamVTConformanceTests.testTC_VT_06_DECSTBM_ScrollRegion_IL_DL_SU_SD_IND_NEL_RI` |
+| **TC-VT-07** | 行内字符编辑 (`ICH @`/`DCH P`/`ECH X`) 与宽字符 CJK 安全 | P0 | 在 ASCII 与中文双宽字符上执行插/删/擦除字符 | 半覆盖宽字符自动规范化清除，不残留损坏续接格 | `MainstreamVTConformanceTests.testTC_VT_07_CharacterEdit_ICH_DCH_ECH_WideGlyphSafety` |
+| **TC-VT-08** | 鼠标协议全矩阵 (`1000`/`1002`/`1003` + SGR `1006` + 传统 X10) | P0 | 验证 `1000` 抑制拖拽、`1002` 按键拖拽、`1003` 悬停 `35`、中键 `1/33`、Opt/Ctrl 修饰位、Shift/Cmd 旁路及 X10 3 字节 `<=223` 钳制 | 所有鼠标编码、修饰位与本地选择旁路严格对齐 xterm/Ghostty 规范 | `MainstreamVTConformanceTests.testTC_VT_08_MouseTracking1000_1002_1003_SGR1006_And_LegacyX10` |
+| **TC-VT-09** | SGR 全属性切换、冒号子参数与私有前缀拒绝 | P0 | 组合 `1/2/3/4/7/9` 与 `22/23/24/27/29/39/49`、`90-107`、`4:0`、`38:2:CS:R:G:B`、越界 RGB 及 `>4;2m` | 单独复位精准，RGB 钳制 `[0, 255]`，`>4;2m` 不污染 SGR 样式 | `MainstreamVTConformanceTests.testTC_VT_09_SGRCompleteAttributeToggleAndColonSubparameters` |
+| **TC-VT-10** | OSC `0/2/7/8/9/52/133/777` BEL/ST 单字节分片解析 | P0 | 逐字节喂入含 UTF-8/CJK 的全部 OSC 序列（含 `52;?` 拒绝与 `9;4` 忽略） | 任意分包边界零丢字，`52;?` 拒绝读取，`9;4` 进度条不误弹通知 | `MainstreamVTConformanceTests.testTC_VT_10_OSC0_2_7_8_9_52_133_777_BELAndSTFragmentedByteByByte` |
+| **TC-VT-11** | DCS/PM/APC/SOS 控制串隔离、3 字节字符集与超长未闭合恢复 | P0 | 逐字节输入 `ESC P/^/_/X`、`ESC ( B` 及 >160KB 未闭合 OSC/DCS | 控制载荷绝不泄漏为可见文本，超长畸形流熔断后恢复正常输出 | `MainstreamVTConformanceTests.testTC_VT_11_ControlStringIsolation_DCS_PM_APC_SOS_CharsetAndOversizedRecovery` |
+| **TC-VT-12** | `exportTranscript(includeANSI:)` 软换行重拼与纯文本/ANSI 双模导出 | P0 | 对含彩色软换行、硬换行及备用屏内容的缓冲区分别执行纯文本与 ANSI 导出 | 软换行无损拼接为逻辑行，纯文本去转义、ANSI 保留 SGR，备用屏裁剪空尾行 | `MainstreamVTConformanceTests.testTC_VT_12_ExportTranscriptPlainAndANSIWithSoftWrapRejoin` |
+
+---
+
+### 模块 19：现代终端协议、Kitty 键盘、Reflow 与 Shell 集成矩阵 (Modern Protocols, Kitty Keyboard & Reflow Matrix)
+
+| 用例 ID | 场景描述 | 优先级 | 测试步骤 / 验证方法 | 预期结果 | 自动化覆盖 / 状态 |
+| :--- | :--- | :---: | :--- | :--- | :--- |
+| **TC-V24-01~06** | OSC 52 剪贴板安全策略、DEC 2026 同步输出看门狗与 OSC 133 提示符导航 | P0 | 测试 OSC 52 100KB 上限与 `deny/ask/allow`、`?2026h` 120ms 看门狗与 OSC 133 退出码提取 | 拒绝剪贴板读取，无撕裂帧且永不假死，提示符书签与退出码准确 | `ModernTerminalProtocolTests` |
+| **TC-TERM-01~08** | `TERM` 注入、历史兼容回退与无 `infocmp` 远端 terminfo 探测 | P0 | 测试 `xterm-256color`/`xterm`/`vt100` 注入、motd 噪音容错与降级重连目标 | 远端缺失 terminfo 时精准提示降级，本地终端不受影响 | `TerminalTypeTests` |
+| **TC-V32-01~05** | 软硬换行无损复制、双向缩放 Reflow 与内存级 Shell 集成注入 | P0 | 缩放列宽验证逻辑行重排与提示符书签重映射；验证备用屏与用户先输入防误注入护栏 | 复制无伪换行，缩放不丢内容，Shell 集成零污染远程文件 | `V32TerminalReflowAndShellTests` |
+| **TC-V33-KITTY** | Kitty 键盘协议 5 标志栈隔离、`modifyOtherKeys` 与 Unicode/TUI 宽字符对齐 | P0 | 验证主/备屏 Kitty 标志栈独立、`RIS` 复位、增强编码、Emoji ZWJ/VS/组合附标宽度 | 现代 TUI（Neovim/Helix/tmux）快捷键与框线 100% 对齐 | `V33KittyAndTUITests`, `V33IntegrationTests` |
+
+---
+
+### 模块 20：高级 SSH 架构、多跳链、证书、IdentityAgent、自定义 `-o` 与安全纵深矩阵 (Advanced SSH & Security Matrix)
+
+| 用例 ID | 场景描述 | 优先级 | 测试步骤 / 验证方法 | 预期结果 | 自动化覆盖 / 状态 |
+| :--- | :--- | :---: | :--- | :--- | :--- |
+| **TC-CERT-01~08** | OpenSSH 证书认证 (`-i` + `-o CertificateFile`) 与 `*-cert.pub` 自动发现 | P0 | 验证证书会话、隧道、iCloud 脱敏及 `~/.ssh/config` 仅 `CertificateFile` 推导私钥 | 全链路支持短期 SSH 证书登录且零凭据外泄 | `SSHCertificateAuthenticationTests` |
+| **TC-V24-12~16** | 多跳 `-J` 环路检测、`-A`/`-C`/`ProxyCommand` 与 App Store 沙盒校验 | P0 | 测试直接/传递跳板环路、交互 SSH vs `scp` 参数差异及沙盒外部工具告警 | 杜绝死循环与 `scp` 非法参数，沙盒风险前置提示 | `SSHAdvancedOptionsTests` |
+| **TC-V36-SSH** | OpenSSH `regress/` 组合矩阵 (`-J` IPv4/IPv6 + `IdentityAgent` + 自定义 `-o` + `-X` + `--`)、`~/.ssh/config` 往返、`ssh://` 注入防御与 `known_hosts` 多算法共存/MITM 冲突 | P0 | 验证 `LocalCommand`/`ProxyCommand` 注入拦截、IPv6 括号规则、多算法共存无误报与同算法不同指纹 MITM 报警 | 参数构建与安全防护全面对齐 OpenSSH/Termius 标杆 | `MainstreamClientParityGapTests.testPillar2_*`, `V36SSHAndZmodemReliabilityTests`, `V36IntegrationAndUITests` |
+| **TC-V36-SEC** | 纵深安全防御：审计日志单字节/彩色分片脱敏、`ApexLog` 脱敏、iCloud v2 凭据保留合并与 `.aetherpack` AES-256-GCM 篡改校验 | P0 | 验证 Bearer/Basic/PEM/`password=`/URL 凭据跨分片脱敏、iCloud 同步保留本地 Keychain 引用、篡改包头解密失败 | 任何日志、云同步与分享包路径均零明文凭据泄漏 | `MainstreamClientParityGapTests.testPillar5_SecurityDefenseInDepthAuditRedactionICloudV2AndAetherPack` |
+
+---
+
+### 模块 21：SFTP 运维、外部编辑、日志追踪、ZMODEM、容器、K8s、批量聚类与多窗口矩阵 (SFTP, Ops, Containers, K8s & Productivity Matrix)
+
+| 用例 ID | 场景描述 | 优先级 | 测试步骤 / 验证方法 | 预期结果 | 自动化覆盖 / 状态 |
+| :--- | :--- | :---: | :--- | :--- | :--- |
+| **TC-V24-07~11** | 无代理 Docker/Podman/Systemd 运维与 `sshd` 禁停护栏 | P0 | 验证制表符解析、容器 ID/Unit 注入拦截与 `sshd`/`systemd-journald` 停止拦截 | 兼容多引擎且核心系统服务防误停 | `AgentlessContainerOpsTests` |
+| **TC-V24-17~20** | SFTP 压缩解压、远端 `find`/`grep -F` 与大文件语法高亮降级 | P0 | 验证连字符前缀 `./-name` 防参数注入、复合后缀 `.tar.gz/.tar.bz2/.tar.xz`、冒号路径解析与 >512KB 降级 | 全特殊字符安全转义，大文件打开 <5ms 不卡顿 | `SFTPOpsAndHighlightTests`, `MainstreamClientParityGapTests.testPillar3_*` |
+| **TC-V33-ZMODEM** | ZMODEM `sz`/`rz` 协议 CRC-16/32、ZDLE、ZRPOS 续传、路径穿越与防覆盖 | P0 | 环回校验收发、路径穿越拦截、体积上限、5×CAN 取消与畸形包容错 | 无 SFTP 环境直通终端安全传输文件 | `V33ZmodemTests`, `V36SSHAndZmodemReliabilityTests` |
+| **TC-V33-K8S** | 无代理 Kubernetes Pods 发现、多容器日志、`kubectl exec` 与 `kube-system` 护栏 | P0 | 验证 `custom-columns` 解析、RFC-1123 白名单、无 `kubectl` 优雅降级与系统命名空间保护 | 零注入风险，防止误删集群核心 Pod | `V33KubernetesOpsTests` |
+| **TC-V36-OPS** | ExternalEdit 冲突状态机、持久监控单流分帧容错、全入口 `[PROD]` 护栏、批量输出聚类 Diff、多窗口会话隔离、标签关闭保护与 5 前缀调色板 (`>`/`@`/`/`/`#`/`!`) | P0 | 覆盖保留本地/重载远端冲突解决、64 核指标与分帧截断、生产环境全链路保护及工作区快照往返 | 运维高危操作多重护栏齐全，多窗口与工作区状态无串扰 | `MainstreamClientParityGapTests.testPillar3_ExternalEdit*`, `testPillar4_*`, `testPillar5_*`, `V32MonitorAndReconnectTests`, `V32OpsWorkflowTests` |
+
+---
+
+### 模块 22：真实远程主机全链路 E2E 验收矩阵 (Live Remote Server Comprehensive E2E Matrix)
+
+> **零硬编码安全规范**：本模块位于 `Tests/ApexSSHTests/LiveServerComprehensiveE2ETests.swift`，**严禁**在任何代码、文档或脚本中硬编码真实 IP、主机名、用户名或密码。所有连接目标均通过环境变量按需注入，未设置 `APEX_LIVE_SSH_HOST` 或 `APEX_LIVE_SSH_USER` 时自动 `XCTSkip`；测试期间自动创建 `/tmp/aetherterm_live_e2e_<UUID>` 远端与本地隔离目录，并在 `defer` 中彻底清理。
+>
+> **环境变量约定**：`APEX_LIVE_SSH_HOST`（必填）、`APEX_LIVE_SSH_USER`（必填）、`APEX_LIVE_SSH_PORT`（可选，默认 `22`）、认证按优先级读取 `APEX_LIVE_SSH_CERT_PATH` + `APEX_LIVE_SSH_KEY_PATH` -> `APEX_LIVE_SSH_KEY_PATH`（可选 `APEX_LIVE_SSH_KEY_PASSPHRASE`）-> `APEX_LIVE_SSH_PASS` / `APEX_LIVE_SSH_PASSWORD` -> SSH Agent。
+
+| 用例 ID | 场景描述 | 优先级 | 测试步骤 / 验证方法 | 预期结果 | 自动化覆盖 / 状态 |
+| :--- | :--- | :---: | :--- | :--- | :--- |
+| **TC-LIVE-01** | `testConnection` 鉴权校验、实时 RTT 与 ControlMaster 套接字清理 | P0 | 有效凭据测试连通与延迟、错误密码校验失败处理、连接探测更新 `lastLatencyMs` 并验证断开后清理 socket | 鉴权与错误返回准确，断开后零残留 ControlMaster 套接字 | `LiveServerComprehensiveE2ETests.testTC_LIVE_01_TestConnectionAuthAndPassiveLatencyRTT` |
+| **TC-LIVE-02** | 交互式 PTY、UTF-8/CJK/Emoji、TrueColor、窗口缩放、退出码/stderr 分离与 Transcript 导出 | P0 | 验证 `stty size` 从 `80x24` 调整为 `100x30`，`executeCommandWithResult` 校验退出码 `0`/`42` 与独立 `stderr`，验证纯文本/ANSI 导出 | 真实 PTY 渲染、缩放、退出码分离与导出 100% 准确 | `LiveServerComprehensiveE2ETests.testTC_LIVE_02_InteractivePTY_UTF8_ANSI_Resize_ExitCodes_Transcript` |
+| **TC-LIVE-03** | 备用屏幕、括号粘贴、`cd /tmp` 目录联动与 `TerminfoProbe` | P0 | 远端输出 `?1049h/l`、发送 `\e[200~...\e[201~`、执行 `cd /tmp` 同步路径、探测存在与缺失 terminfo | 退出备用屏状态干净，路径回调准确，terminfo 探测准确判定 `.present`/`.missing` | `LiveServerComprehensiveE2ETests.testTC_LIVE_03_AltScreen_BracketedPaste_DirectorySync_TerminfoProbe` |
+| **TC-LIVE-04** | SFTP 全 CRUD、特殊字符、0 字节 + 256KB 随机二进制、SHA-256 校验与递归删除 | P0 | 创建含空格/单引号/中文/`$literal` 目录，上传下载 0B/256KB 随机/UTF-8 文件并比对逐字节与远端 SHA-256，执行重命名、`chmod 600` 与递归删除 | 全量数据逐字节及 SHA-256 一致，权限与目录清理无残留 | `LiveServerComprehensiveE2ETests.testTC_LIVE_04_SFTP_CRUD_SpecialChars_Binary256KB_Empty_Nested_SHA256` |
+| **TC-LIVE-05** | SFTP 副本 (`cp -a --`)、软链接 (`ln -s --`)、`.tar.gz` 打包解压与远端搜索 | P0 | 执行 `duplicateCommand`、`createSymlinkCommand`、打包解压与含冒号内容的 `find`/`grep -F` | 所有远端操作退出码 0，搜索精准定位文件名与行号 | `LiveServerComprehensiveE2ETests.testTC_LIVE_05_SFTP_Duplicate_Symlink_ArchiveExtract_RemoteSearch` |
+| **TC-LIVE-06** | `TransferManager` 取消/重试与 `.aetherpart` 临时文件零残留 | P0 | 发起下载并取消/重试至完成，扫描本地目标目录 | 最终文件完整落盘，目录内无任何 `.aetherpart` 残留 | `LiveServerComprehensiveE2ETests.testTC_LIVE_06_TransferManager_CancelRetry_AetherpartCleanup` |
+| **TC-LIVE-07** | `ExternalEditSessionManager` 实机热同步与远端冲突解决闭环 | P0 | 打开远端文件 -> 本地原子保存自动上传 -> 远端外部修改 -> 本地再次编辑触发 `.conflict` -> 强制覆盖解决 -> `stopAllSessions()` 清理 | 自动同步与冲突检出准确，停止后本地临时目录彻底删除 | `LiveServerComprehensiveE2ETests.testTC_LIVE_07_ExternalEdit_HotSync_And_ConflictRoundtrip` |
+| **TC-LIVE-08** | 无代理监控：静态信息、双采样增量指标与持久分帧单流解析 | P0 | 运行 `staticProbeCommand`、两次 `autoProbeCommand` 与有界 `persistentStreamProbeCommand` + `AgentlessFrameDecoder` | CPU 核心/内存/磁盘/运行时间 > 0，CPU 位于 `0...100%`，单流分帧完整且无孤儿进程 | `LiveServerComprehensiveE2ETests.testTC_LIVE_08_AgentlessMonitoring_Static_Delta_And_PersistentStream` |
+| **TC-LIVE-09** | 进程监视器、监听端口与 Systemd/Journalctl 实机探测 | P0 | 校验 `ProcessListParser` 含受保护进程、`ListeningPortParser` 包含 SSH 端口、兼容非 systemd 主机优雅探测 | 进程与监听端口解析完整，systemd 探测平滑无异常 | `LiveServerComprehensiveE2ETests.testTC_LIVE_09_ProcessInspector_ListeningPorts_Systemd_Journalctl` |
+| **TC-LIVE-10** | `RemoteLogTailStreamer` 实机 `tail -F` 实时追加、过滤与清理 | P0 | 启动远端日志实时流，通过 `executeCommand` 追加新行，校验实时到达与关键词过滤，停止流 | 新追加行实时送达，过滤精确，取消后进程干净退出 | `LiveServerComprehensiveE2ETests.testTC_LIVE_10_RemoteLogTailStreamer_LiveAppend_Filter_And_Cleanup` |
+| **TC-LIVE-11** | `SSHTunnelManager` 实机本地转发 (`-L`) 与动态 SOCKS5 (`-D`) | P0 | 启动 `-L` 转发并用原始 TCP 读取 `SSH-2.0-` 横幅；启动 `-D` 并完成 `[0x05,0x01,0x00]` -> `[0x05,0x00]` 握手；执行 `stopAll()` | 双隧道真实数据面贯通，停止后状态全部回归 `.stopped` | `LiveServerComprehensiveE2ETests.testTC_LIVE_11_SSHTunnels_LocalForwardAndDynamicSOCKS5` |
+| **TC-LIVE-12** | 批量执行 (`Snippet` 插值 + 聚类 + CSV/Markdown 导出) 与 Docker/K8s/ZMODEM 能力探测 | P0 | 运行带 `{{token}}`/`{{date}}` 的批量命令并验证聚类与导出，无损探测远端容器、`kubectl` 与 `sz`/`rz` | 批量执行、聚类与报告导出全通，可选工具缺失时不误报失败 | `LiveServerComprehensiveE2ETests.testTC_LIVE_12_BatchOps_QuickCommands_And_OptionalDockerK8sZmodem` |
+
+---
+
 ## 三、 历史高频 Bug 与排查指南 (electerm / FinalShell 经验总结)
 
 1. **Bug 1: 终端持续输出海量日志导致 UI 完全死锁**

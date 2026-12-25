@@ -16,20 +16,169 @@ struct SGRStyle: Equatable {
 
     private static let standard = ["#1E1E1E", "#FF453A", "#30D158", "#FFD60A", "#0A84FF", "#BF5AF2", "#64D2FF", "#FFFFFF", "#8E8E93", "#FF6961", "#77DD77", "#FDFD96", "#84B6F4", "#FDCAE1", "#B2FBA5", "#FFFFFF"]
 
+    @inline(__always)
+    private static func hexNibble(_ v: Int) -> UInt8 {
+        v < 10 ? UInt8(0x30 + v) : UInt8(0x37 + v)
+    }
+
+    /// Formats clamped 0...255 RGB channels into `"#RRGGBB"` without Foundation `String(format:)` bridging.
+    @inline(__always)
+    static func hexColorString(r: Int, g: Int, b: Int) -> String {
+        let rc = r < 0 ? 0 : (r > 255 ? 255 : r)
+        let gc = g < 0 ? 0 : (g > 255 ? 255 : g)
+        let bc = b < 0 ? 0 : (b > 255 ? 255 : b)
+        var bytes: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            0x23,
+            hexNibble(rc >> 4), hexNibble(rc & 0x0F),
+            hexNibble(gc >> 4), hexNibble(gc & 0x0F),
+            hexNibble(bc >> 4), hexNibble(bc & 0x0F)
+        )
+        return withUnsafeBytes(of: &bytes) { String(decoding: $0, as: UTF8.self) }
+    }
+
+    @inline(__always)
+    var isDefault: Bool {
+        !hasVisualAttributes && linkURI == nil
+    }
+
+    @inline(__always)
+    private mutating func resetPreservingLink() {
+        let activeLink = linkURI
+        self = SGRStyle(foreground: nil, index: nil, bold: false)
+        self.linkURI = activeLink
+    }
+
     mutating func apply(param: String) {
         if param.isEmpty {
-            apply([0])
+            resetPreservingLink()
             return
         }
-        // Reject private/non-SGR parameter prefixes (e.g. '>', '<', '=', '?') so sequences like
-        // modifyOtherKeys (`\e[>4;1m`) or Kitty keyboard (`\e[<u`) never alter SGR attributes.
-        guard param.unicodeScalars.allSatisfy({ ($0.value >= 0x30 && $0.value <= 0x39) || $0.value == 0x3B || $0.value == 0x3A }) else {
+        let handled: Bool = param.utf8.withContiguousStorageIfAvailable { buf in
+            self.apply(utf8Bytes: buf)
+            return true
+        } ?? false
+        if !handled {
+            let bytes = Array(param.utf8)
+            bytes.withUnsafeBufferPointer { buf in
+                self.apply(utf8Bytes: buf)
+            }
+        }
+    }
+
+    /// Zero-allocation SGR parameter parser operating directly over UTF-8 parameter bytes.
+    mutating func apply(utf8Bytes bytes: UnsafeBufferPointer<UInt8>) {
+        let count = bytes.count
+        if count == 0 {
+            resetPreservingLink()
             return
         }
-        if !param.contains(":") {
-            apply(param.split(separator: ";", omittingEmptySubsequences: false).compactMap { $0.isEmpty ? 0 : Int($0) })
+        // Reject private/non-SGR parameter prefixes (e.g. '>', '<', '=', '?') and detect colon subparams.
+        var hasColon = false
+        var idx = 0
+        while idx < count {
+            let b = bytes[idx]
+            if b >= 0x30 && b <= 0x39 {
+                idx += 1
+            } else if b == 0x3B {
+                idx += 1
+            } else if b == 0x3A {
+                hasColon = true
+                idx += 1
+            } else {
+                return
+            }
+        }
+
+        if hasColon {
+            applyColonSeparated(utf8Bytes: bytes)
             return
         }
+
+        // Fast zero-allocation semicolon-separated integer scan
+        @inline(__always)
+        func readNextInt(pos: inout Int) -> Int? {
+            if pos > count { return nil }
+            var value = 0
+            while pos < count {
+                let b = bytes[pos]
+                if b == 0x3B {
+                    pos += 1
+                    return value
+                }
+                value = min(value &* 10 &+ Int(b &- 0x30), 65_535)
+                pos += 1
+            }
+            pos = count + 1
+            return value
+        }
+
+        var pos = 0
+        while let code = readNextInt(pos: &pos) {
+            switch code {
+            case 0:
+                resetPreservingLink()
+            case 1: bold = true
+            case 2: dim = true
+            case 3: italic = true
+            case 4: underline = true
+            case 7: inverse = true
+            case 9: strikethrough = true
+            case 22: bold = false; dim = false
+            case 23: italic = false
+            case 24: underline = false
+            case 27: inverse = false
+            case 29: strikethrough = false
+            case 49: background = nil; backgroundIndex = nil
+            case 40...47:
+                let slot = code - 40
+                backgroundIndex = slot; background = Self.standard[slot]
+            case 100...107:
+                let slot = code - 92
+                backgroundIndex = slot; background = Self.standard[slot]
+            case 39: foreground = nil; index = nil
+            case 30...37:
+                let slot = code - 30
+                index = slot; foreground = Self.standard[slot]
+            case 90...97:
+                let slot = code - 82
+                index = slot; foreground = Self.standard[slot]
+            case 38, 48, 58:
+                let savedPos = pos
+                guard let mode = readNextInt(pos: &pos) else { break }
+                if mode == 2 {
+                    guard let r = readNextInt(pos: &pos),
+                          let g = readNextInt(pos: &pos),
+                          let b = readNextInt(pos: &pos) else {
+                        pos = count + 1
+                        break
+                    }
+                    if code != 58 {
+                        let color = Self.hexColorString(r: r, g: g, b: b)
+                        if code == 38 { foreground = color; index = nil }
+                        else { background = color; backgroundIndex = nil }
+                    }
+                } else if mode == 5 {
+                    guard let slot = readNextInt(pos: &pos) else {
+                        pos = count + 1
+                        break
+                    }
+                    if code != 58 {
+                        let color = VTParser.colorFrom256Palette(slot)
+                        let paletteIndex = (slot >= 0 && slot < 16) ? slot : nil
+                        if code == 38 { foreground = color; index = paletteIndex }
+                        else { background = color; backgroundIndex = paletteIndex }
+                    }
+                } else {
+                    pos = savedPos
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    private mutating func applyColonSeparated(utf8Bytes bytes: UnsafeBufferPointer<UInt8>) {
+        let param = String(decoding: bytes, as: UTF8.self)
         var codes: [Int] = []
         for segment in param.split(separator: ";", omittingEmptySubsequences: false) {
             if !segment.contains(":") {
@@ -75,10 +224,7 @@ struct SGRStyle: Equatable {
             let code = codes[offset]
             switch code {
             case 0:
-                // SGR 0 resets visual attributes while preserving an active OSC 8 hyperlink.
-                let activeLink = linkURI
-                self = SGRStyle(foreground: nil, index: nil, bold: false)
-                self.linkURI = activeLink
+                resetPreservingLink()
             case 1: bold = true
             case 2: dim = true
             case 3: italic = true
@@ -102,8 +248,7 @@ struct SGRStyle: Equatable {
                 if offset + 1 < codes.count, codes[offset + 1] == 2 {
                     if offset + 4 < codes.count {
                         if code != 58 {
-                            let rgb = codes[(offset + 2)...(offset + 4)].map { max(0, min(255, $0)) }
-                            let color = String(format: "#%02X%02X%02X", rgb[0], rgb[1], rgb[2])
+                            let color = Self.hexColorString(r: codes[offset + 2], g: codes[offset + 3], b: codes[offset + 4])
                             if code == 38 { foreground = color; index = nil }
                             else { background = color; backgroundIndex = nil }
                         }

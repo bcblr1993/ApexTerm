@@ -49,6 +49,7 @@ public final class VTParser: Sendable {
         return (true, cleaned)
     }
     
+    @inline(__always)
     private func span(_ text: String, style: SGRStyle) -> FormattedSpan {
         var result = FormattedSpan(text: text, foregroundColorHex: style.foreground, isBold: style.bold, ansiColorIndex: style.index)
         result.backgroundColorHex = style.background
@@ -62,158 +63,220 @@ public final class VTParser: Sendable {
         return result
     }
 
-    /// Parse raw terminal output into readable text and formatted spans
+    /// Parse raw terminal output into readable text and formatted spans via UTF-8 byte scanning and slice flushing.
     public func parseANSI(_ raw: String) -> [FormattedSpan] {
-        var spans: [FormattedSpan] = []
-        var currentText = ""
+        guard !raw.isEmpty else { return [] }
+        if let result = raw.utf8.withContiguousStorageIfAvailable({ buf in
+            self.parseANSIUTF8(buf, originalString: raw)
+        }) {
+            return result
+        }
+        var copy = raw
+        copy.makeContiguousUTF8()
+        return copy.utf8.withContiguousStorageIfAvailable { buf in
+            self.parseANSIUTF8(buf, originalString: copy)
+        } ?? []
+    }
+
+    private func parseANSIUTF8(_ buf: UnsafeBufferPointer<UInt8>, originalString: String) -> [FormattedSpan] {
+        let count = buf.count
         var style = SGRStyle(foreground: nil, index: nil, bold: false)
-        
-        var i = raw.startIndex
-        while i < raw.endIndex {
-            if raw[i] == "\u{001B}" { // ESC
-                // Flush accumulated text
-                if !currentText.isEmpty {
-                    spans.append(span(currentText, style: style))
-                    currentText = ""
-                }
-                
-                let nextIndex = raw.index(after: i)
-                guard nextIndex < raw.endIndex else {
-                    i = raw.endIndex
-                    break
-                }
-                let nextChar = raw[nextIndex]
-                if nextChar == "[" { // CSI
-                    var j = raw.index(after: nextIndex)
-                    var csiParam = ""
-                    var hasIntermediates = false
-                    var foundFinal = false
-                    while j < raw.endIndex {
-                        let c = raw[j]
-                        let ascii = c.asciiValue ?? 0
-                        if ascii >= 0x30 && ascii <= 0x3F { // ECMA-48 parameter bytes (0-9:;<=>?)
-                            if hasIntermediates { break }
-                            csiParam.append(c)
-                            j = raw.index(after: j)
-                        } else if ascii >= 0x21 && ascii <= 0x2F { // ECMA-48 intermediate bytes (!"#$%&'()*+,-./)
-                            hasIntermediates = true
-                            j = raw.index(after: j)
-                        } else if ascii == 0x20 { // Space intermediate (e.g. DECSCUSR `\e[6 q`)
-                            let afterSpace = raw.index(after: j)
-                            if afterSpace < raw.endIndex, "q@APQR~".contains(raw[afterSpace]) {
+
+        // Fast scan for the first ESC (0x1B) byte; plain lines return in O(N) with zero copies.
+        var i = 0
+        while i < count && buf[i] != 0x1B {
+            i += 1
+        }
+        if i == count {
+            return [span(originalString, style: style)]
+        }
+
+        var spans: [FormattedSpan] = []
+        spans.reserveCapacity(max(4, count / 16))
+        var textStart = 0
+
+        while i < count {
+            if buf[i] != 0x1B {
+                i += 1
+                continue
+            }
+
+            // Flush accumulated plain UTF-8 slice before handling ESC
+            if i > textStart {
+                let slice = String(decoding: UnsafeBufferPointer(rebasing: buf[textStart..<i]), as: UTF8.self)
+                spans.append(span(slice, style: style))
+            }
+
+            let nextIndex = i + 1
+            guard nextIndex < count else {
+                i = count
+                textStart = count
+                break
+            }
+            let nextByte = buf[nextIndex]
+            if nextByte == 0x5B { // '[' -> CSI
+                var j = nextIndex + 1
+                let paramStart = j
+                var paramEnd = j
+                var hasIntermediates = false
+                var foundFinal = false
+                while j < count {
+                    let c = buf[j]
+                    if c >= 0x30 && c <= 0x3F { // ECMA-48 parameter bytes (0-9:;<=>?)
+                        if hasIntermediates { break }
+                        j += 1
+                        paramEnd = j
+                    } else if c >= 0x21 && c <= 0x2F { // ECMA-48 intermediate bytes (!"#$%&'()*+,-./)
+                        hasIntermediates = true
+                        j += 1
+                    } else if c == 0x20 { // Space intermediate (e.g. DECSCUSR `\e[6 q`)
+                        let afterSpace = j + 1
+                        if afterSpace < count {
+                            let sb = buf[afterSpace]
+                            if sb == 0x71 || sb == 0x40 || sb == 0x41 || sb == 0x50 || sb == 0x51 || sb == 0x52 || sb == 0x7E {
                                 hasIntermediates = true
                                 j = afterSpace
                             } else {
                                 break
                             }
-                        } else if ascii >= 0x40 && ascii <= 0x7E { // ECMA-48 final byte (@A-Z[\]^_`a-z{|}~)
-                            foundFinal = true
-                            break
                         } else {
                             break
                         }
-                    }
-                    if foundFinal && j < raw.endIndex {
-                        let finalChar = raw[j]
-                        if finalChar == "m" && !hasIntermediates && !csiParam.hasPrefix("?") && !csiParam.hasPrefix(">") && !csiParam.hasPrefix("<") && !csiParam.hasPrefix("=") { // SGR color/style
-                            style.apply(param: csiParam)
-                        }
-                        i = raw.index(after: j)
-                        continue
+                    } else if c >= 0x40 && c <= 0x7E { // ECMA-48 final byte (@A-Z[\]^_`a-z{|}~)
+                        foundFinal = true
+                        break
                     } else {
-                        i = nextIndex
-                        continue
-                    }
-                } else if nextChar == "]" { // OSC
-                    // Parse OSC 8 hyperlinks and skip other OSC sequences (e.g. OSC 7 / OSC 0 title)
-                    let payloadStart = raw.index(after: nextIndex)
-                    var j = payloadStart
-                    while j < raw.endIndex && raw[j] != "\u{0007}" && raw[j] != "\u{001B}" {
-                        j = raw.index(after: j)
-                    }
-                    guard j < raw.endIndex else {
-                        i = raw.endIndex
                         break
                     }
-                    let payloadEnd = j
-                    if raw[j] == "\u{001B}" {
-                        let next = raw.index(after: j)
-                        guard next < raw.endIndex else {
-                            i = raw.endIndex
-                            break
+                }
+                if foundFinal && j < count {
+                    if buf[j] == 0x6D && !hasIntermediates { // 'm' -> SGR
+                        let firstParam: UInt8 = paramStart < paramEnd ? buf[paramStart] : 0
+                        if firstParam != 0x3F && firstParam != 0x3E && firstParam != 0x3C && firstParam != 0x3D {
+                            style.apply(utf8Bytes: UnsafeBufferPointer(rebasing: buf[paramStart..<paramEnd]))
                         }
-                        if raw[next] == "\\" {
-                            let oscPayload = String(raw[payloadStart..<payloadEnd])
+                    }
+                    i = j + 1
+                    textStart = i
+                    continue
+                } else {
+                    i = nextIndex
+                    textStart = i
+                    continue
+                }
+            } else if nextByte == 0x5D { // ']' -> OSC
+                let payloadStart = nextIndex + 1
+                var j = payloadStart
+                while j < count && buf[j] != 0x07 && buf[j] != 0x1B {
+                    j += 1
+                }
+                guard j < count else {
+                    i = count
+                    textStart = count
+                    break
+                }
+                let payloadEnd = j
+                if buf[j] == 0x1B {
+                    let afterEsc = j + 1
+                    guard afterEsc < count else {
+                        i = count
+                        textStart = count
+                        break
+                    }
+                    if buf[afterEsc] == 0x5C { // ST: ESC \
+                        if payloadEnd - payloadStart >= 2 && buf[payloadStart] == 0x38 && buf[payloadStart + 1] == 0x3B {
+                            let oscPayload = String(decoding: UnsafeBufferPointer(rebasing: buf[payloadStart..<payloadEnd]), as: UTF8.self)
                             let parsedLink = Self.parseOSC8LinkURI(oscPayload)
                             if parsedLink.isOSC8 {
                                 style.linkURI = parsedLink.uri
                             }
-                            i = raw.index(after: next)
-                            continue
-                        } else {
-                            // ESC started a new sequence rather than terminating OSC with ST
-                            i = j
-                            continue
                         }
+                        i = afterEsc + 1
+                        textStart = i
+                        continue
                     } else {
-                        let oscPayload = String(raw[payloadStart..<payloadEnd])
+                        // ESC started a new sequence rather than terminating OSC with ST
+                        i = j
+                        textStart = i
+                        continue
+                    }
+                } else {
+                    if payloadEnd - payloadStart >= 2 && buf[payloadStart] == 0x38 && buf[payloadStart + 1] == 0x3B {
+                        let oscPayload = String(decoding: UnsafeBufferPointer(rebasing: buf[payloadStart..<payloadEnd]), as: UTF8.self)
                         let parsedLink = Self.parseOSC8LinkURI(oscPayload)
                         if parsedLink.isOSC8 {
                             style.linkURI = parsedLink.uri
                         }
-                        i = raw.index(after: j)
-                        continue
                     }
-                } else if "P^_X".contains(nextChar) { // DCS/PM/APC/SOS
-                    let payloadStart = raw.index(after: nextIndex)
-                    if let terminator = raw.range(of: "\u{1B}\\", range: payloadStart..<raw.endIndex) {
-                        i = terminator.upperBound
-                        continue
-                    }
-                    i = raw.endIndex
-                    break
-                } else if "()*+-./%# ".contains(nextChar) { // 3-byte ESC sequence
-                    let designator = raw.index(after: nextIndex)
-                    i = designator < raw.endIndex ? raw.index(after: designator) : raw.endIndex
-                    continue
-                } else {
-                    i = raw.index(after: nextIndex)
+                    i = j + 1
+                    textStart = i
                     continue
                 }
+            } else if nextByte == 0x50 || nextByte == 0x5E || nextByte == 0x5F || nextByte == 0x58 { // DCS/PM/APC/SOS ('P','^','_','X')
+                var k = nextIndex + 1
+                var foundST = false
+                while k + 1 < count {
+                    if buf[k] == 0x1B && buf[k + 1] == 0x5C {
+                        i = k + 2
+                        textStart = i
+                        foundST = true
+                        break
+                    }
+                    k += 1
+                }
+                if foundST {
+                    continue
+                }
+                i = count
+                textStart = count
+                break
+            } else if nextByte == 0x28 || nextByte == 0x29 || nextByte == 0x2A || nextByte == 0x2B ||
+                      nextByte == 0x2D || nextByte == 0x2E || nextByte == 0x2F || nextByte == 0x25 ||
+                      nextByte == 0x23 || nextByte == 0x20 { // 3-byte ESC sequence: "()*+-./%# "
+                let designator = nextIndex + 1
+                i = designator < count ? designator + 1 : count
+                textStart = i
+                continue
             } else {
-                currentText.append(raw[i])
-                if i < raw.endIndex {
-                    i = raw.index(after: i)
-                }
+                i = nextIndex + 1
+                textStart = i
+                continue
             }
         }
-        
-        if !currentText.isEmpty {
-            spans.append(span(currentText, style: style))
+
+        if textStart < count {
+            let slice = String(decoding: UnsafeBufferPointer(rebasing: buf[textStart..<count]), as: UTF8.self)
+            spans.append(span(slice, style: style))
         }
         return spans
     }
-    
-    public static func colorFrom256Palette(_ index: Int) -> String {
-        let idx = max(0, min(255, index))
-        if idx < 16 {
-            let standard16 = [
-                "#000000", "#CD0000", "#00CD00", "#CDCD00",
-                "#0000EE", "#CD00CD", "#00CDCD", "#E5E5E5",
-                "#7F7F7F", "#FF0000", "#00FF00", "#FFFF00",
-                "#5C5CFF", "#FF00FF", "#00FFFF", "#FFFFFF"
-            ]
-            return standard16[idx]
-        } else if idx < 232 {
-            let offset = idx - 16
-            let levels = [0, 95, 135, 175, 215, 255]
+
+    private static let palette256Table: [String] = {
+        var table = [String]()
+        table.reserveCapacity(256)
+        let standard16 = [
+            "#000000", "#CD0000", "#00CD00", "#CDCD00",
+            "#0000EE", "#CD00CD", "#00CDCD", "#E5E5E5",
+            "#7F7F7F", "#FF0000", "#00FF00", "#FFFF00",
+            "#5C5CFF", "#FF00FF", "#00FFFF", "#FFFFFF"
+        ]
+        table.append(contentsOf: standard16)
+        let levels = [0, 95, 135, 175, 215, 255]
+        for offset in 0..<216 {
             let r = levels[offset / 36]
             let g = levels[(offset % 36) / 6]
             let b = levels[offset % 6]
-            return String(format: "#%02X%02X%02X", r, g, b)
-        } else {
-            let gray = (idx - 232) * 10 + 8
-            return String(format: "#%02X%02X%02X", gray, gray, gray)
+            table.append(SGRStyle.hexColorString(r: r, g: g, b: b))
         }
+        for offset in 0..<24 {
+            let gray = offset * 10 + 8
+            table.append(SGRStyle.hexColorString(r: gray, g: gray, b: gray))
+        }
+        return table
+    }()
+
+    public static func colorFrom256Palette(_ index: Int) -> String {
+        let idx = index < 0 ? 0 : (index > 255 ? 255 : index)
+        return palette256Table[idx]
     }
 }

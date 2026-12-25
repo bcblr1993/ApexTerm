@@ -1,5 +1,38 @@
 import Foundation
+import os
 import ApexCore
+
+/// Lightweight non-recursive unfair lock avoiding Objective-C `NSLock` dispatch overhead on hot paths.
+private final class FastUnfairLock: @unchecked Sendable {
+    private let ptr: UnsafeMutablePointer<os_unfair_lock_s>
+
+    init() {
+        ptr = .allocate(capacity: 1)
+        ptr.initialize(to: os_unfair_lock_s())
+    }
+
+    deinit {
+        ptr.deinitialize(count: 1)
+        ptr.deallocate()
+    }
+
+    @inline(__always)
+    func lock() {
+        os_unfair_lock_lock(ptr)
+    }
+
+    @inline(__always)
+    func unlock() {
+        os_unfair_lock_unlock(ptr)
+    }
+
+    @inline(__always)
+    func withLock<T>(_ body: () throws -> T) rethrows -> T {
+        os_unfair_lock_lock(ptr)
+        defer { os_unfair_lock_unlock(ptr) }
+        return try body()
+    }
+}
 
 /// Individual styled terminal cell
 public struct TerminalCell: Equatable, Sendable {
@@ -123,8 +156,8 @@ public final class TerminalRingBuffer: @unchecked Sendable {
     private var softWrappedFlags: [Bool]
     private var head: Int = 0
     private var count: Int = 0
-    private let lock = NSLock()
-    private let streamLock = NSLock()
+    private let lock = FastUnfairLock()
+    private let streamLock = FastUnfairLock()
     private var streamDecoder = UTF8StreamDecoder()
     
     private var activeLine: String = ""
@@ -284,16 +317,88 @@ public final class TerminalRingBuffer: @unchecked Sendable {
     }
     
     private var _onUpdate: (@Sendable () -> Void)?
+    private var _onUpdateOwner: UUID?
     private var _onOSC52WriteRequest: (@Sendable (OSC52WriteRequest) -> Void)?
     private var _onDesktopNotification: (@Sendable (_ title: String?, _ body: String) -> Void)?
     private var _onTriggerSendResponse: (@Sendable (String) -> Void)?
+    private var _onTriggerSendResponseOwner: UUID?
     private var _onTerminalQueryResponse: (@Sendable (String) -> Void)?
+    private var _onTerminalQueryResponseOwner: UUID?
     private var _isTriggerAutoResponseEnabled: (@Sendable () -> Bool)?
+    private var _isTriggerAutoResponseEnabledOwner: UUID?
 
     public var onUpdate: (@Sendable () -> Void)? {
         get { lock.withLock { _onUpdate } }
-        set { lock.withLock { _onUpdate = newValue } }
+        set {
+            lock.lock()
+            _onUpdate = newValue
+            _onUpdateOwner = nil
+            lock.unlock()
+        }
     }
+
+    /// Registers an update callback owned by `owner`, so switching buffers or tearing down an older view
+    /// never clobbers a newly mounted view's subscription.
+    public func setUpdateHandler(owner: UUID, _ handler: (@Sendable () -> Void)?) {
+        lock.lock()
+        _onUpdate = handler
+        _onUpdateOwner = (handler != nil) ? owner : nil
+        lock.unlock()
+    }
+
+    /// Clears the update callback if it is owned by `owner` (or, when `clearLegacyUnowned` is true,
+    /// if it was set via the legacy unowned `onUpdate` property).
+    public func clearUpdateHandler(owner: UUID, clearLegacyUnowned: Bool = false) {
+        lock.lock()
+        if _onUpdateOwner == owner || (clearLegacyUnowned && _onUpdateOwner == nil) {
+            _onUpdate = nil
+            _onUpdateOwner = nil
+        }
+        lock.unlock()
+    }
+
+    /// Attaches view-managed response hooks without overwriting externally installed custom hooks,
+    /// while allowing a newly mounted view to cleanly take over from an older view.
+    internal func attachViewResponseHooks(
+        owner: UUID,
+        isTriggerAutoResponseEnabled: @escaping @Sendable () -> Bool,
+        onTriggerSendResponse: @escaping @Sendable (String) -> Void,
+        onTerminalQueryResponse: @escaping @Sendable (String) -> Void
+    ) {
+        lock.lock()
+        if _isTriggerAutoResponseEnabled == nil || _isTriggerAutoResponseEnabledOwner != nil {
+            _isTriggerAutoResponseEnabled = isTriggerAutoResponseEnabled
+            _isTriggerAutoResponseEnabledOwner = owner
+        }
+        if _onTriggerSendResponse == nil || _onTriggerSendResponseOwner != nil {
+            _onTriggerSendResponse = onTriggerSendResponse
+            _onTriggerSendResponseOwner = owner
+        }
+        if _onTerminalQueryResponse == nil || _onTerminalQueryResponseOwner != nil {
+            _onTerminalQueryResponse = onTerminalQueryResponse
+            _onTerminalQueryResponseOwner = owner
+        }
+        lock.unlock()
+    }
+
+    /// Detaches only the view-managed response hooks owned by `owner`.
+    internal func detachViewResponseHooks(owner: UUID) {
+        lock.lock()
+        if _isTriggerAutoResponseEnabledOwner == owner {
+            _isTriggerAutoResponseEnabled = nil
+            _isTriggerAutoResponseEnabledOwner = nil
+        }
+        if _onTriggerSendResponseOwner == owner {
+            _onTriggerSendResponse = nil
+            _onTriggerSendResponseOwner = nil
+        }
+        if _onTerminalQueryResponseOwner == owner {
+            _onTerminalQueryResponse = nil
+            _onTerminalQueryResponseOwner = nil
+        }
+        lock.unlock()
+    }
+
     public var onOSC52WriteRequest: (@Sendable (OSC52WriteRequest) -> Void)? {
         get { lock.withLock { _onOSC52WriteRequest } }
         set { lock.withLock { _onOSC52WriteRequest = newValue } }
@@ -304,15 +409,30 @@ public final class TerminalRingBuffer: @unchecked Sendable {
     }
     public var onTriggerSendResponse: (@Sendable (String) -> Void)? {
         get { lock.withLock { _onTriggerSendResponse } }
-        set { lock.withLock { _onTriggerSendResponse = newValue } }
+        set {
+            lock.lock()
+            _onTriggerSendResponse = newValue
+            _onTriggerSendResponseOwner = nil
+            lock.unlock()
+        }
     }
     public var onTerminalQueryResponse: (@Sendable (String) -> Void)? {
         get { lock.withLock { _onTerminalQueryResponse } }
-        set { lock.withLock { _onTerminalQueryResponse = newValue } }
+        set {
+            lock.lock()
+            _onTerminalQueryResponse = newValue
+            _onTerminalQueryResponseOwner = nil
+            lock.unlock()
+        }
     }
     public var isTriggerAutoResponseEnabled: (@Sendable () -> Bool)? {
         get { lock.withLock { _isTriggerAutoResponseEnabled } }
-        set { lock.withLock { _isTriggerAutoResponseEnabled = newValue } }
+        set {
+            lock.lock()
+            _isTriggerAutoResponseEnabled = newValue
+            _isTriggerAutoResponseEnabledOwner = nil
+            lock.unlock()
+        }
     }
 
     public static let maxUnclosedCSIChars: Int = 4096
@@ -664,136 +784,370 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         return result
     }
     
+    private struct StreamCallbackDelivery {
+        let updateHandler: (@Sendable () -> Void)?
+        let osc52Handler: (@Sendable (OSC52WriteRequest) -> Void)?
+        let osc52Requests: [OSC52WriteRequest]
+        let desktopNotificationHandler: (@Sendable (_ title: String?, _ body: String) -> Void)?
+        let desktopNotifications: [OSCDesktopNotification]
+        let triggerResponseHandler: (@Sendable (String) -> Void)?
+        let linesForTriggers: [String]
+        let autoResponseGate: (@Sendable () -> Bool)?
+        let hasResponseHandler: Bool
+        let queryResponseHandler: (@Sendable (String) -> Void)?
+        let queryResponses: [String]
+        let shellCompletions: [@Sendable () -> Void]
+    }
+
+    private func deliverStreamCallbacks(_ delivery: StreamCallbackDelivery) {
+        for completion in delivery.shellCompletions {
+            completion()
+        }
+
+        if let queryResponseHandler = delivery.queryResponseHandler, !delivery.queryResponses.isEmpty {
+            for response in delivery.queryResponses {
+                queryResponseHandler(response)
+            }
+        }
+
+        var notificationsToDeliver = delivery.desktopNotifications
+        var triggerResponses: [String] = []
+        if !delivery.linesForTriggers.isEmpty {
+            let allowAutoResponse = delivery.autoResponseGate?() ?? delivery.hasResponseHandler
+            for rawLine in delivery.linesForTriggers {
+                let plainLine = rawLine.contains("\u{1B}") ? vtParser.parseANSI(rawLine).map(\.text).joined() : rawLine
+                guard !plainLine.isEmpty else { continue }
+                let events = triggerEvaluator.evaluateActions(in: plainLine, allowAutoResponse: allowAutoResponse)
+                for event in events {
+                    switch event.trigger.action {
+                    case .notify(let title):
+                        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        notificationsToDeliver.append(
+                            OSCDesktopNotification(title: cleanTitle.isEmpty ? nil : cleanTitle, body: plainLine)
+                        )
+                    case .sendResponse(let responseText):
+                        if !responseText.isEmpty {
+                            triggerResponses.append(responseText)
+                        }
+                    case .highlight:
+                        break
+                    }
+                }
+            }
+        }
+
+        if let osc52Handler = delivery.osc52Handler, !delivery.osc52Requests.isEmpty {
+            for request in delivery.osc52Requests {
+                osc52Handler(request)
+            }
+        }
+        if let desktopNotificationHandler = delivery.desktopNotificationHandler, !notificationsToDeliver.isEmpty {
+            for notification in notificationsToDeliver {
+                desktopNotificationHandler(notification.title, notification.body)
+            }
+        }
+        if let triggerResponseHandler = delivery.triggerResponseHandler, !triggerResponses.isEmpty {
+            for response in triggerResponses {
+                triggerResponseHandler(response)
+            }
+        }
+        delivery.updateHandler?()
+    }
+
     /// Decode raw PTY bytes without corrupting characters split across reads.
+    /// Releases `streamLock` before invoking any external callbacks to avoid lock-order deadlocks with `finishStream()`.
     public func appendData(_ data: Data) {
-        streamLock.lock(); defer { streamLock.unlock() }
+        streamLock.lock()
         let text = streamDecoder.decode(data)
-        if !text.isEmpty { appendStream(text) }
+        guard !text.isEmpty else {
+            streamLock.unlock()
+            return
+        }
+        let (updateOnly, delivery) = appendStreamStateLocked(text)
+        streamLock.unlock()
+        if let delivery {
+            deliverStreamCallbacks(delivery)
+        } else {
+            updateOnly?()
+        }
     }
 
     public func finishStream() {
-        streamLock.lock(); defer { streamLock.unlock() }
+        streamLock.lock()
         let text = streamDecoder.finish()
-        if !text.isEmpty { appendStream(text) }
+        guard !text.isEmpty else {
+            streamLock.unlock()
+            return
+        }
+        let (updateOnly, delivery) = appendStreamStateLocked(text)
+        streamLock.unlock()
+        if let delivery {
+            deliverStreamCallbacks(delivery)
+        } else {
+            updateOnly?()
+        }
+    }
+
+    /// Fast zero-split ASCII path for normal-mode default-styled chunks. Returns `true` if handled.
+    private func tryAppendPlainASCIIFastLocked(_ text: String) -> Bool {
+        return text.utf8.withContiguousStorageIfAvailable { buf -> Bool in
+            let len = buf.count
+            if len == 0 { return true }
+            let cols = max(1, screenColumns)
+
+            // Ultra-fast single-byte keystroke path (zero allocations, zero split)
+            if len == 1 {
+                let b = buf[0]
+                if b == 10 {
+                    _normalContentRevision += 1
+                    commitActiveLine(softWrapped: false)
+                    return true
+                }
+                if b >= 32 && b < 127 {
+                    _normalContentRevision += 1
+                    if activeLineCols >= cols {
+                        commitActiveLine(softWrapped: true)
+                    }
+                    activeLine.append(text)
+                    activeLineCols += 1
+                    return true
+                }
+                return false
+            }
+
+            // Validate every byte is printable ASCII or LF before mutating state
+            var checkIdx = 0
+            while checkIdx < len {
+                let b = buf[checkIdx]
+                if b != 10 && (b < 32 || b >= 127) {
+                    return false
+                }
+                checkIdx += 1
+            }
+
+            _normalContentRevision += 1
+            var segStart = 0
+            var i = 0
+            while i <= len {
+                let isNewline = (i < len && buf[i] == 10)
+                if isNewline || i == len {
+                    let segLen = i - segStart
+                    if segLen > 0 {
+                        if activeLineCols + segLen <= cols {
+                            activeLine.append(String(decoding: UnsafeBufferPointer(rebasing: buf[segStart..<i]), as: UTF8.self))
+                            activeLineCols += segLen
+                        } else {
+                            var cursor = segStart
+                            while cursor < i {
+                                if activeLineCols >= cols {
+                                    commitActiveLine(softWrapped: true)
+                                }
+                                let available = max(1, cols - activeLineCols)
+                                let end = min(i, cursor + available)
+                                activeLine.append(String(decoding: UnsafeBufferPointer(rebasing: buf[cursor..<end]), as: UTF8.self))
+                                activeLineCols += (end - cursor)
+                                cursor = end
+                            }
+                        }
+                    }
+                    if isNewline {
+                        commitActiveLine(softWrapped: false)
+                    }
+                    segStart = i + 1
+                }
+                i += 1
+            }
+            return true
+        } ?? false
     }
 
     /// Append streaming raw output from terminal PTY
     public func appendStream(_ text: String) {
+        let (updateOnly, delivery) = appendStreamStateLocked(text)
+        if let delivery {
+            deliverStreamCallbacks(delivery)
+        } else {
+            updateOnly?()
+        }
+    }
+
+    private func appendStreamStateLocked(_ text: String) -> ((@Sendable () -> Void)?, StreamCallbackDelivery?) {
+        lock.lock()
+
+        // Ultra-fast single-byte printable ASCII keystroke path (works both on plain active lines
+        // and on ANSI-styled prompts where `isEditingActiveLine == true`).
+        if screen == nil, pendingSequence.isEmpty, text.utf8.count == 1,
+           let byte = text.utf8.first, byte >= 0x20 && byte < 0x7F,
+           (!isEditingActiveLine || cursorCol <= 0 || cursorCol > activeCells.count
+            || (activeCells[cursorCol - 1].char.unicodeScalars.first?.value ?? 0) < 0x0600) {
+            let cols = max(1, screenColumns)
+            if !isEditingActiveLine && currentStyle.isDefault {
+                if activeLineCols >= cols {
+                    commitActiveLine(softWrapped: true)
+                }
+                activeLine.append(text)
+                activeLineCols += 1
+                _normalContentRevision += 1
+            } else {
+                if !isEditingActiveLine {
+                    ensureEditingMode()
+                }
+                if cursorCol >= cols {
+                    wrapActiveEditingLine()
+                }
+                let cell = styledCell(Character(UnicodeScalar(byte)))
+                if cursorCol == activeCells.count {
+                    activeCells.append(cell)
+                } else {
+                    while activeCells.count <= cursorCol {
+                        activeCells.append(TerminalCell(char: " "))
+                    }
+                    clearGlyph(in: &activeCells, at: cursorCol)
+                    activeCells[cursorCol] = cell
+                }
+                cursorCol += 1
+                _normalContentRevision += 1
+            }
+            let updateHandler = _onUpdate
+            if !hasActionTriggers {
+                lock.unlock()
+                return (updateHandler, nil)
+            }
+            var linesForTriggers: [String] = []
+            if !pendingTriggerRawLines.isEmpty {
+                linesForTriggers = pendingTriggerRawLines
+                pendingTriggerRawLines.removeAll(keepingCapacity: true)
+            }
+            let activeText = activeRenderedLines().last ?? ""
+            if !activeText.isEmpty && activeText != lastEvaluatedActiveTriggerLine {
+                linesForTriggers.append(activeText)
+                lastEvaluatedActiveTriggerLine = activeText
+            }
+            if linesForTriggers.isEmpty {
+                lock.unlock()
+                return (updateHandler, nil)
+            }
+            let delivery = StreamCallbackDelivery(
+                updateHandler: updateHandler,
+                osc52Handler: nil,
+                osc52Requests: [],
+                desktopNotificationHandler: _onDesktopNotification,
+                desktopNotifications: [],
+                triggerResponseHandler: _onTriggerSendResponse,
+                linesForTriggers: linesForTriggers,
+                autoResponseGate: _isTriggerAutoResponseEnabled,
+                hasResponseHandler: _onTriggerSendResponse != nil,
+                queryResponseHandler: nil,
+                queryResponses: [],
+                shellCompletions: []
+            )
+            lock.unlock()
+            return (nil, delivery)
+        }
+
+        // Ordinary ASCII log chunks and single-byte keystrokes can be committed without
+        // allocating callback arrays or running the full VT state machine.
+        if screen == nil, pendingSequence.isEmpty, !isEditingActiveLine, currentStyle.isDefault,
+           tryAppendPlainASCIIFastLocked(text) {
+            let updateHandler = _onUpdate
+            if !hasActionTriggers {
+                lock.unlock()
+                return (updateHandler, nil)
+            }
+            var linesForTriggers: [String] = []
+            if !pendingTriggerRawLines.isEmpty {
+                linesForTriggers = pendingTriggerRawLines
+                pendingTriggerRawLines.removeAll(keepingCapacity: true)
+            }
+            let activeText = activeLine
+            if !activeText.isEmpty && activeText != lastEvaluatedActiveTriggerLine {
+                linesForTriggers.append(activeText)
+                lastEvaluatedActiveTriggerLine = activeText
+            }
+            if linesForTriggers.isEmpty {
+                lock.unlock()
+                return (updateHandler, nil)
+            }
+            let delivery = StreamCallbackDelivery(
+                updateHandler: updateHandler,
+                osc52Handler: nil,
+                osc52Requests: [],
+                desktopNotificationHandler: _onDesktopNotification,
+                desktopNotifications: [],
+                triggerResponseHandler: _onTriggerSendResponse,
+                linesForTriggers: linesForTriggers,
+                autoResponseGate: _isTriggerAutoResponseEnabled,
+                hasResponseHandler: _onTriggerSendResponse != nil,
+                queryResponseHandler: nil,
+                queryResponses: [],
+                shellCompletions: []
+            )
+            lock.unlock()
+            return (nil, delivery)
+        }
+
         var osc52Requests: [OSC52WriteRequest] = []
         var desktopNotifications: [OSCDesktopNotification] = []
         var linesForTriggers: [String] = []
         var queryResponses: [String] = []
         var deferredShellCompletions: [@Sendable () -> Void] = []
-        lock.lock()
-        let autoResponseGate = _isTriggerAutoResponseEnabled
-        let hasResponseHandler = (_onTriggerSendResponse != nil)
-        defer {
-            if hasActionTriggers && screen == nil {
-                if !pendingTriggerRawLines.isEmpty {
-                    linesForTriggers.append(contentsOf: pendingTriggerRawLines)
-                    pendingTriggerRawLines.removeAll(keepingCapacity: true)
-                }
-                let activeText = activeRenderedLines().last ?? ""
-                if !activeText.isEmpty && activeText != lastEvaluatedActiveTriggerLine {
-                    linesForTriggers.append(activeText)
-                    lastEvaluatedActiveTriggerLine = activeText
-                }
+
+        processStreamStateMachineLocked(
+            text,
+            osc52Requests: &osc52Requests,
+            desktopNotifications: &desktopNotifications,
+            queryResponses: &queryResponses,
+            deferredShellCompletions: &deferredShellCompletions
+        )
+
+        if hasActionTriggers && screen == nil {
+            if !pendingTriggerRawLines.isEmpty {
+                linesForTriggers.append(contentsOf: pendingTriggerRawLines)
+                pendingTriggerRawLines.removeAll(keepingCapacity: true)
             }
-            let updateHandler = _onUpdate
-            let osc52Handler = _onOSC52WriteRequest
-            let requestsToDeliver = osc52Requests
-            let desktopNotificationHandler = _onDesktopNotification
-            var notificationsToDeliver = desktopNotifications
-            let triggerResponseHandler = _onTriggerSendResponse
-            let queryResponseHandler = _onTerminalQueryResponse
-            let queryResponsesToDeliver = queryResponses
-            let completionsToDeliver = deferredShellCompletions
+            let activeText = activeRenderedLines().last ?? ""
+            if !activeText.isEmpty && activeText != lastEvaluatedActiveTriggerLine {
+                linesForTriggers.append(activeText)
+                lastEvaluatedActiveTriggerLine = activeText
+            }
+        }
+        let updateHandler = _onUpdate
+        let hasDeferredWork = !osc52Requests.isEmpty
+            || !desktopNotifications.isEmpty
+            || !linesForTriggers.isEmpty
+            || !queryResponses.isEmpty
+            || !deferredShellCompletions.isEmpty
+
+        if !hasDeferredWork {
             lock.unlock()
-
-            for completion in completionsToDeliver {
-                completion()
-            }
-
-            let allowAutoResponse = autoResponseGate?() ?? hasResponseHandler
-
-            if let queryResponseHandler, !queryResponsesToDeliver.isEmpty {
-                for response in queryResponsesToDeliver {
-                    queryResponseHandler(response)
-                }
-            }
-
-            var triggerResponses: [String] = []
-            if !linesForTriggers.isEmpty {
-                for rawLine in linesForTriggers {
-                    let plainLine = rawLine.contains("\u{1B}") ? vtParser.parseANSI(rawLine).map(\.text).joined() : rawLine
-                    guard !plainLine.isEmpty else { continue }
-                    let events = triggerEvaluator.evaluateActions(in: plainLine, allowAutoResponse: allowAutoResponse)
-                    for event in events {
-                        switch event.trigger.action {
-                        case .notify(let title):
-                            let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-                            notificationsToDeliver.append(
-                                OSCDesktopNotification(title: cleanTitle.isEmpty ? nil : cleanTitle, body: plainLine)
-                            )
-                        case .sendResponse(let responseText):
-                            if !responseText.isEmpty {
-                                triggerResponses.append(responseText)
-                            }
-                        case .highlight:
-                            break
-                        }
-                    }
-                }
-            }
-
-            if let osc52Handler, !requestsToDeliver.isEmpty {
-                for request in requestsToDeliver {
-                    osc52Handler(request)
-                }
-            }
-            if let desktopNotificationHandler, !notificationsToDeliver.isEmpty {
-                for notification in notificationsToDeliver {
-                    desktopNotificationHandler(notification.title, notification.body)
-                }
-            }
-            if let triggerResponseHandler, !triggerResponses.isEmpty {
-                for response in triggerResponses {
-                    triggerResponseHandler(response)
-                }
-            }
-            updateHandler?()
-        }
-        
-        // Ordinary ASCII log chunks can be committed in whole lines. Control sequences,
-        // Unicode and cursor editing continue through the terminal state machine below.
-        if screen == nil, pendingSequence.isEmpty, !isEditingActiveLine,
-           currentStyle == SGRStyle(foreground: nil, index: nil, bold: false),
-           text.utf8.allSatisfy({ $0 == 10 || ($0 >= 32 && $0 < 127) }) {
-            if !text.isEmpty { _normalContentRevision += 1 }
-            let cols = max(1, screenColumns)
-            let segments = text.utf8.split(separator: 10, omittingEmptySubsequences: false)
-            for (offset, segment) in segments.enumerated() {
-                if activeLineCols + segment.count <= cols {
-                    activeLine.append(String(decoding: segment, as: UTF8.self))
-                    activeLineCols += segment.count
-                } else {
-                    var cursor = segment.startIndex
-                    while cursor < segment.endIndex {
-                        if activeLineCols >= cols {
-                            commitActiveLine(softWrapped: true)
-                        }
-                        let available = max(1, cols - activeLineCols)
-                        let end = segment.index(cursor, offsetBy: available, limitedBy: segment.endIndex) ?? segment.endIndex
-                        activeLine.append(String(decoding: segment[cursor..<end], as: UTF8.self))
-                        activeLineCols += segment.distance(from: cursor, to: end)
-                        cursor = end
-                    }
-                }
-                if offset < segments.count - 1 { commitActiveLine(softWrapped: false) }
-            }
-            return
+            return (updateHandler, nil)
         }
 
+        let delivery = StreamCallbackDelivery(
+            updateHandler: updateHandler,
+            osc52Handler: _onOSC52WriteRequest,
+            osc52Requests: osc52Requests,
+            desktopNotificationHandler: _onDesktopNotification,
+            desktopNotifications: desktopNotifications,
+            triggerResponseHandler: _onTriggerSendResponse,
+            linesForTriggers: linesForTriggers,
+            autoResponseGate: _isTriggerAutoResponseEnabled,
+            hasResponseHandler: _onTriggerSendResponse != nil,
+            queryResponseHandler: _onTerminalQueryResponse,
+            queryResponses: queryResponses,
+            shellCompletions: deferredShellCompletions
+        )
+        lock.unlock()
+        return (nil, delivery)
+    }
+
+    private func processStreamStateMachineLocked(
+        _ text: String,
+        osc52Requests: inout [OSC52WriteRequest],
+        desktopNotifications: inout [OSCDesktopNotification],
+        queryResponses: inout [String],
+        deferredShellCompletions: inout [@Sendable () -> Void]
+    ) {
         var fullText = text
         if !pendingSequence.isEmpty {
             fullText = pendingSequence + fullText
@@ -1199,6 +1553,11 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         guard previous >= 0, previous < cells.count else { return nil }
         if cells[previous].isContinuation { previous -= 1 }
         guard previous >= 0 else { return nil }
+        // Printable ASCII never merges with a preceding ASCII / pre-0x0600 character per UAX #29.
+        if let ascii = character.asciiValue, ascii >= 0x20 && ascii < 0x7F,
+           let prevFirst = cells[previous].char.unicodeScalars.first, prevFirst.value < 0x0600 {
+            return nil
+        }
         let joined = String(cells[previous].char) + String(character)
         guard joined.count == 1, let merged = joined.first else { return nil }
         let oldWidth = column - previous
@@ -1255,6 +1614,27 @@ public final class TerminalRingBuffer: @unchecked Sendable {
 
     private func putCell(_ cell: TerminalCell) {
         let cols = max(1, screenColumns)
+        if let ascii = cell.char.asciiValue, ascii >= 0x20 && ascii < 0x7F {
+            let prevIdx = cursorCol - 1
+            let safeFastASCII = prevIdx < 0 || prevIdx >= activeCells.count
+                || ((activeCells[prevIdx].char.unicodeScalars.first?.value ?? 0) < 0x0600)
+            if safeFastASCII {
+                if cursorCol >= cols {
+                    wrapActiveEditingLine()
+                }
+                if cursorCol == activeCells.count {
+                    activeCells.append(cell)
+                } else {
+                    while activeCells.count <= cursorCol {
+                        activeCells.append(TerminalCell(char: " "))
+                    }
+                    clearGlyph(in: &activeCells, at: cursorCol)
+                    activeCells[cursorCol] = cell
+                }
+                cursorCol += 1
+                return
+            }
+        }
         var cell = cell
         let merged = appendedGrapheme(cell.char, in: activeCells, column: cursorCol)
         let width = merged.map { $0.newWidth - $0.oldWidth } ?? TerminalCharacterWidth.columns(cell.char)
@@ -1839,26 +2219,29 @@ public final class TerminalRingBuffer: @unchecked Sendable {
 
     /// Append a single line into circular buffer
     public func appendLine(_ line: String) {
-        let allowAutoResponse = isTriggerAutoResponseEnabled?() ?? (onTriggerSendResponse != nil)
         lock.lock()
         commitFastLine(line)
-        let linesToCheck: [String]
-        if hasActionTriggers {
-            linesToCheck = pendingTriggerRawLines
-            pendingTriggerRawLines.removeAll(keepingCapacity: true)
-        } else {
-            linesToCheck = []
-        }
         let updateHandler = _onUpdate
+        if !hasActionTriggers {
+            lock.unlock()
+            updateHandler?()
+            return
+        }
+        let linesToCheck = pendingTriggerRawLines
+        pendingTriggerRawLines.removeAll(keepingCapacity: true)
+        let autoResponseGate = _isTriggerAutoResponseEnabled
+        let hasResponseHandler = (_onTriggerSendResponse != nil)
         lock.unlock()
 
-        deliverTriggers(for: linesToCheck, allowAutoResponse: allowAutoResponse)
+        if !linesToCheck.isEmpty {
+            let allowAutoResponse = autoResponseGate?() ?? hasResponseHandler
+            deliverTriggers(for: linesToCheck, allowAutoResponse: allowAutoResponse)
+        }
         updateHandler?()
     }
     
     /// Append multiple lines
     public func appendLines(_ lines: [String]) {
-        let allowAutoResponse = isTriggerAutoResponseEnabled?() ?? (onTriggerSendResponse != nil)
         lock.lock()
         for line in lines {
             let index = (head + count) % historyLimit
@@ -1880,17 +2263,22 @@ public final class TerminalRingBuffer: @unchecked Sendable {
             _normalContentRevision += 1
             lastEvaluatedActiveTriggerLine = ""
         }
-        let linesToCheck: [String]
-        if hasActionTriggers {
-            linesToCheck = pendingTriggerRawLines
-            pendingTriggerRawLines.removeAll(keepingCapacity: true)
-        } else {
-            linesToCheck = []
-        }
         let updateHandler = _onUpdate
+        if !hasActionTriggers {
+            lock.unlock()
+            updateHandler?()
+            return
+        }
+        let linesToCheck = pendingTriggerRawLines
+        pendingTriggerRawLines.removeAll(keepingCapacity: true)
+        let autoResponseGate = _isTriggerAutoResponseEnabled
+        let hasResponseHandler = (_onTriggerSendResponse != nil)
         lock.unlock()
 
-        deliverTriggers(for: linesToCheck, allowAutoResponse: allowAutoResponse)
+        if !linesToCheck.isEmpty {
+            let allowAutoResponse = autoResponseGate?() ?? hasResponseHandler
+            deliverTriggers(for: linesToCheck, allowAutoResponse: allowAutoResponse)
+        }
         updateHandler?()
     }
     
@@ -1941,10 +2329,17 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         return buffer.reduce(0) { $0 + ($1.isEmpty ? 0 : 1) }
     }
 
+    private func clearOccupiedSlotsLocked() {
+        for i in 0..<count {
+            let idx = (head + i) % historyLimit
+            buffer[idx] = ""
+            softWrappedFlags[idx] = false
+        }
+    }
+
     private func resetTerminalState() {
+        clearOccupiedSlotsLocked()
         head = 0; count = 0; _totalCommittedCount = 0; _minRewoundCommittedCount = nil
-        buffer = [String](repeating: "", count: historyLimit)
-        softWrappedFlags = [Bool](repeating: false, count: historyLimit)
         activeLine = ""; activeLineCols = 0; activeLineSoftWrapped = false
         activeCells.removeAll(keepingCapacity: false)
         belowActiveRows.removeAll(keepingCapacity: false)
@@ -1975,14 +2370,13 @@ public final class TerminalRingBuffer: @unchecked Sendable {
     /// Clear all lines and immediately release backing scrollback string memory
     public func clear() {
         lock.lock()
+        clearOccupiedSlotsLocked()
         head = 0
         count = 0
         _totalCommittedCount = 0
         _normalContentRevision += 1
         _normalClearEpoch += 1
         _minRewoundCommittedCount = nil
-        buffer = [String](repeating: "", count: historyLimit)
-        softWrappedFlags = [Bool](repeating: false, count: historyLimit)
         activeLine = ""
         activeLineCols = 0
         activeLineSoftWrapped = false
@@ -2221,8 +2615,13 @@ public final class TerminalRingBuffer: @unchecked Sendable {
 
         let retainedCount = min(newLines.count, historyLimit)
         let dropCount = newLines.count - retainedCount
-        buffer = [String](repeating: "", count: historyLimit)
-        softWrappedFlags = [Bool](repeating: false, count: historyLimit)
+        // Clear only previously occupied slots (O(oldCount)) and overwrite in-place
+        // instead of allocating full `historyLimit`-sized arrays on every resize.
+        for i in 0..<oldCount {
+            let idx = (head + i) % historyLimit
+            buffer[idx] = ""
+            softWrappedFlags[idx] = false
+        }
         for i in 0..<retainedCount {
             buffer[i] = newLines[dropCount + i]
             softWrappedFlags[i] = newFlags[dropCount + i]
@@ -2289,7 +2688,124 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         return (chunks, chunkStarts)
     }
 
+    /// Fast visible display-width check for a single non-soft-wrapped ANSI/Unicode line.
+    /// Returns the display column width when `<= maxWidth`, or `nil` if the line exceeds `maxWidth`
+    /// or contains unexpected control characters requiring full cell parsing.
+    private func fastSingleLineVisibleWidth(_ line: String, maxWidth: Int) -> Int? {
+        func scan(_ buf: UnsafeBufferPointer<UInt8>) -> Int? {
+            let len = buf.count
+            var i = 0
+            var width = 0
+            while i < len {
+                let b = buf[i]
+                if b >= 0x20 && b < 0x7F {
+                    width += 1
+                    if width > maxWidth { return nil }
+                    i += 1
+                } else if b == 0x1B {
+                    let next = i + 1
+                    guard next < len else { return nil }
+                    let nb = buf[next]
+                    if nb == 0x5B { // CSI
+                        var j = next + 1
+                        var hasIntermediates = false
+                        var foundFinal = false
+                        while j < len {
+                            let c = buf[j]
+                            if c >= 0x30 && c <= 0x3F {
+                                if hasIntermediates { return nil }
+                                j += 1
+                            } else if c >= 0x20 && c <= 0x2F {
+                                hasIntermediates = true
+                                j += 1
+                            } else if c >= 0x40 && c <= 0x7E {
+                                foundFinal = true
+                                break
+                            } else {
+                                return nil
+                            }
+                        }
+                        guard foundFinal else { return nil }
+                        i = j + 1
+                    } else if nb == 0x5D { // OSC
+                        var j = next + 1
+                        while j < len && buf[j] != 0x07 && buf[j] != 0x1B {
+                            j += 1
+                        }
+                        guard j < len else { return nil }
+                        if buf[j] == 0x07 {
+                            i = j + 1
+                        } else if j + 1 < len && buf[j + 1] == 0x5C {
+                            i = j + 2
+                        } else {
+                            return nil
+                        }
+                    } else if nb == 0x50 || nb == 0x5E || nb == 0x5F || nb == 0x58 { // DCS/PM/APC/SOS
+                        var k = next + 1
+                        var foundST = false
+                        while k + 1 < len {
+                            if buf[k] == 0x1B && buf[k + 1] == 0x5C {
+                                i = k + 2
+                                foundST = true
+                                break
+                            }
+                            k += 1
+                        }
+                        guard foundST else { return nil }
+                    } else if nb == 0x28 || nb == 0x29 || nb == 0x2A || nb == 0x2B ||
+                              nb == 0x2D || nb == 0x2E || nb == 0x2F || nb == 0x25 ||
+                              nb == 0x23 || nb == 0x20 {
+                        let designator = next + 1
+                        guard designator < len else { return nil }
+                        i = designator + 1
+                    } else {
+                        i = next + 1
+                    }
+                } else if b >= 0x80 {
+                    // Non-ASCII UTF-8 span: collect contiguous non-ASCII bytes and measure grapheme columns.
+                    // Note: include any immediately preceding ASCII base? No, combining marks after ASCII
+                    // could attach to the previous ASCII char; bail to general cell path if previous char was ASCII
+                    // and this starts a zero-width combining sequence, otherwise decode slice cleanly.
+                    let runStart = i
+                    while i < len && buf[i] >= 0x80 {
+                        i += 1
+                    }
+                    let slice = String(decoding: UnsafeBufferPointer(rebasing: buf[runStart..<i]), as: UTF8.self)
+                    let cols = TerminalCharacterWidth.columns(of: slice)
+                    width += cols
+                    if width > maxWidth { return nil }
+                } else {
+                    // Raw control character (< 0x20 other than ESC, or 0x7F)
+                    return nil
+                }
+            }
+            return width
+        }
+
+        if let result = line.utf8.withContiguousStorageIfAvailable({ scan($0) }) {
+            return result
+        }
+        var copy = line
+        copy.makeContiguousUTF8()
+        return copy.utf8.withContiguousStorageIfAvailable { scan($0) } ?? nil
+    }
+
     private func reflowPhysicalLinesLocked(startOffset: Int, endOffset: Int, newCols: Int) -> (lines: [(text: String, softWrapped: Bool)], oldSubOffsets: [Int]) {
+        if startOffset == endOffset {
+            let single = buffer[(head + startOffset) % historyLimit]
+            if single.isEmpty {
+                return ([("", false)], [0])
+            }
+            if isPlainASCII(single) {
+                if single.utf8.count <= newCols {
+                    return ([(single, false)], [0])
+                }
+            } else if let visibleCols = fastSingleLineVisibleWidth(single, maxWidth: newCols),
+                      visibleCols <= newCols {
+                return ([(single, false)], [0])
+            }
+        }
+
         var allASCII = true
         for offset in startOffset...endOffset {
             let line = buffer[(head + offset) % historyLimit]
@@ -2300,12 +2816,6 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         }
 
         if allASCII {
-            if startOffset == endOffset {
-                let single = buffer[(head + startOffset) % historyLimit]
-                if single.utf8.count <= newCols {
-                    return ([(single, false)], [0])
-                }
-            }
             var combined = ""
             var startBytes: [Int] = []
             startBytes.reserveCapacity(endOffset - startOffset + 1)
@@ -2554,5 +3064,61 @@ public final class TerminalRingBuffer: @unchecked Sendable {
     public func extractLastOSC133CommandOutput() -> String? {
         guard let last = shellIntegration.lastCompletedRecord else { return nil }
         return extractOSC133CommandOutput(for: last)
+    }
+
+    /// Exports the current scrollback and active screen contents as a clean transcript string.
+    /// - Parameter includeANSI: When `false` (default), strips ANSI/VT escape sequences; when `true`, preserves raw ANSI sequences.
+    /// - Returns: Joined transcript text with soft-wrapped physical lines seamlessly re-joined into logical lines.
+    public func exportTranscript(includeANSI: Bool = false) -> String {
+        lock.lock()
+        var rawLines: [String] = []
+        var softFlags: [Bool] = []
+        if let grid = screen {
+            rawLines = grid.map { renderCellsToString($0) }
+            while let last = rawLines.last, last.isEmpty {
+                rawLines.removeLast()
+            }
+            softFlags = [Bool](repeating: false, count: rawLines.count)
+        } else {
+            let trailing = activeRenderedLines()
+            rawLines.reserveCapacity(count + trailing.count)
+            softFlags.reserveCapacity(count + trailing.count)
+            for i in 0..<count {
+                let idx = (head + i) % historyLimit
+                rawLines.append(buffer[idx])
+                softFlags.append(softWrappedFlags[idx])
+            }
+            for (idx, line) in trailing.enumerated() {
+                rawLines.append(line)
+                if idx == 0 && trailing.count > 1 {
+                    softFlags.append(activeLineSoftWrapped)
+                } else if idx > 0 && idx - 1 < belowActiveSoftWrapped.count {
+                    softFlags.append(belowActiveSoftWrapped[idx - 1])
+                } else {
+                    softFlags.append(false)
+                }
+            }
+        }
+        lock.unlock()
+
+        guard !rawLines.isEmpty else { return "" }
+        var output = ""
+        let approxBytes = rawLines.reduce(0) { $0 + $1.utf8.count + 1 }
+        output.reserveCapacity(approxBytes)
+
+        for idx in 0..<rawLines.count {
+            let raw = rawLines[idx]
+            if includeANSI || !raw.utf8.contains(0x1B) {
+                output.append(raw)
+            } else {
+                for span in vtParser.parseANSI(raw) {
+                    output.append(span.text)
+                }
+            }
+            if idx < rawLines.count - 1 && !softFlags[idx] {
+                output.append("\n")
+            }
+        }
+        return output
     }
 }

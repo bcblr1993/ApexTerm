@@ -4,6 +4,9 @@ import Foundation
 public enum TerminalCharacterWidth {
     /// Returns the number of terminal grid columns (0, 1, or 2) occupied by `character`.
     public static func columns(_ character: Character) -> Int {
+        if let ascii = character.asciiValue, ascii >= 0x20 && ascii < 0x7F {
+            return 1
+        }
         let scalars = character.unicodeScalars
         guard let base = scalars.first else { return 0 }
 

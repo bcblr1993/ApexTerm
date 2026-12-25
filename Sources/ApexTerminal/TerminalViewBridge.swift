@@ -16,6 +16,9 @@ public struct TerminalRepresentable: NSViewRepresentable {
     public var multilinePasteGuardEnabled: Bool = true
     public var prodPasteGuardEnabled: Bool = true
     public var isProductionEnvironment: Bool = false
+    public var ligaturesEnabled: Bool = false
+    public var lineHeightMultiple: CGFloat = 1.0
+    public var environmentWatermarkText: String? = nil
     public var onCloseCurrentSession: (() -> Void)? = nil
     public var onCloseAllSessions: (() -> Void)? = nil
     public let onInput: (Data) -> Void
@@ -32,6 +35,9 @@ public struct TerminalRepresentable: NSViewRepresentable {
         multilinePasteGuardEnabled: Bool = true,
         prodPasteGuardEnabled: Bool = true,
         isProductionEnvironment: Bool = false,
+        ligaturesEnabled: Bool = false,
+        lineHeightMultiple: CGFloat = 1.0,
+        environmentWatermarkText: String? = nil,
         onCloseCurrentSession: (() -> Void)? = nil,
         onCloseAllSessions: (() -> Void)? = nil,
         onInput: @escaping (Data) -> Void
@@ -47,6 +53,9 @@ public struct TerminalRepresentable: NSViewRepresentable {
         self.multilinePasteGuardEnabled = multilinePasteGuardEnabled
         self.prodPasteGuardEnabled = prodPasteGuardEnabled
         self.isProductionEnvironment = isProductionEnvironment
+        self.ligaturesEnabled = ligaturesEnabled
+        self.lineHeightMultiple = lineHeightMultiple
+        self.environmentWatermarkText = environmentWatermarkText
         self.onCloseCurrentSession = onCloseCurrentSession
         self.onCloseAllSessions = onCloseAllSessions
         self.onInput = onInput
@@ -63,6 +72,9 @@ public struct TerminalRepresentable: NSViewRepresentable {
         scrollView.terminalView.multilinePasteGuardEnabled = multilinePasteGuardEnabled
         scrollView.terminalView.prodPasteGuardEnabled = prodPasteGuardEnabled
         scrollView.terminalView.isProductionEnvironment = isProductionEnvironment
+        scrollView.terminalView.ligaturesEnabled = ligaturesEnabled
+        scrollView.terminalView.lineHeightMultiple = lineHeightMultiple
+        scrollView.terminalView.environmentWatermarkText = environmentWatermarkText
         scrollView.terminalView.onResize = onResize
         scrollView.terminalView.onFileDrop = onFileDrop
         scrollView.terminalView.onFocus = onFocus
@@ -71,10 +83,8 @@ public struct TerminalRepresentable: NSViewRepresentable {
         context.coordinator.scrollView = scrollView
         context.coordinator.wasFocused = isFocused
         
-        // 120Hz Coalesced real-time listener: batch stream updates to prevent UI overload
-        ringBuffer.onUpdate = { [weak scrollView] in
-            scrollView?.terminalView.scheduleRefresh()
-        }
+        // 120Hz Coalesced real-time listener scoped by view owner token
+        scrollView.terminalView.bindUpdateHandler(to: ringBuffer)
         
         // Immediate full rehydration of any existing buffer content (fixes blank pane after split)
         scrollView.terminalView.refresh()
@@ -111,15 +121,16 @@ public struct TerminalRepresentable: NSViewRepresentable {
         terminal.multilinePasteGuardEnabled = multilinePasteGuardEnabled
         terminal.prodPasteGuardEnabled = prodPasteGuardEnabled
         terminal.isProductionEnvironment = isProductionEnvironment
+        terminal.ligaturesEnabled = ligaturesEnabled
+        terminal.lineHeightMultiple = lineHeightMultiple
+        terminal.environmentWatermarkText = environmentWatermarkText
         terminal.onResize = onResize
         terminal.onFileDrop = onFileDrop
         terminal.onFocus = onFocus
         terminal.onCloseCurrentSession = onCloseCurrentSession
         terminal.onCloseAllSessions = onCloseAllSessions
         
-        ringBuffer.onUpdate = { [weak nsView] in
-            nsView?.terminalView.scheduleRefresh()
-        }
+        terminal.bindUpdateHandler(to: ringBuffer)
         
         // If textStorage is empty but ringBuffer already contains output, force immediate rehydration
         if (terminal.textStorage?.length ?? 0) == 0 && (ringBuffer.totalCommittedCount > 0 || !ringBuffer.currentActiveLine.isEmpty) {
@@ -520,9 +531,76 @@ public final class TerminalClipView: NSClipView {
     }
 }
 
+/// Subtle non-interactive translucent environment badge (e.g. `PROD`, `STAGING`) anchored in the viewport corner.
+public final class TerminalEnvironmentWatermarkView: NSView {
+    private let label = NSTextField(labelWithString: "")
+
+    override public init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        layer?.borderWidth = 1
+        layer?.zPosition = 900
+        isHidden = true
+
+        label.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
+        label.alignment = .center
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 1
+        label.drawsBackground = false
+        label.isBezeled = false
+        label.isEditable = false
+        label.isSelectable = false
+        addSubview(label)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented", file: #fileID)
+    }
+
+    override public func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override public func isAccessibilityElement() -> Bool {
+        false
+    }
+
+    public func configure(text: String?, theme: TerminalThemePreset) {
+        let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty else {
+            label.stringValue = ""
+            isHidden = true
+            return
+        }
+
+        label.stringValue = trimmed
+        let upper = trimmed.uppercased()
+        let tint: NSColor
+        if upper.contains("PROD") || trimmed.contains("生产") {
+            tint = NSColor(hex: "#FF453A") ?? .systemRed
+        } else if upper.contains("STAG") || upper.contains("PRE") || upper.contains("UAT") || trimmed.contains("预发") {
+            tint = NSColor(hex: "#F59E0B") ?? .systemOrange
+        } else {
+            tint = NSColor(hex: theme.foregroundColorHex) ?? .secondaryLabelColor
+        }
+
+        label.textColor = tint.withAlphaComponent(0.45)
+        layer?.backgroundColor = tint.withAlphaComponent(0.09).cgColor
+        layer?.borderColor = tint.withAlphaComponent(0.22).cgColor
+        isHidden = false
+        label.sizeToFit()
+        let width = min(180, max(44, ceil(label.frame.width) + 16))
+        let height: CGFloat = 22
+        frame.size = NSSize(width: width, height: height)
+        label.frame = NSRect(x: 8, y: floor((height - label.frame.height) / 2), width: width - 16, height: label.frame.height)
+    }
+}
+
 public final class NativeTerminalScrollView: NSScrollView {
     public let terminalView = NativeTerminalView()
     public let searchBarOverlay = TerminalFindBarView()
+    public let watermarkBadge = TerminalEnvironmentWatermarkView()
     private var commandTimelinePopover: NSPopover?
     var requestsInitialFocus = false
 
@@ -623,6 +701,10 @@ public final class NativeTerminalScrollView: NSScrollView {
         searchBarOverlay.wantsLayer = true
         searchBarOverlay.layer?.zPosition = 1000
         self.addSubview(searchBarOverlay)
+
+        // Non-interactive environment watermark badge (bottom-right corner)
+        self.addSubview(watermarkBadge)
+        updateWatermark(text: terminalView.environmentWatermarkText, theme: theme)
         
         NotificationCenter.default.addObserver(self, selector: #selector(handleTriggerFindNotification), name: NSNotification.Name("TriggerTerminalFind"), object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleToggleCommandTimelineNotification), name: NativeTerminalView.toggleCommandTimelineNotification, object: nil)
@@ -630,6 +712,19 @@ public final class NativeTerminalScrollView: NSScrollView {
         // Register for file drop
         self.unregisterDraggedTypes()
         self.registerForDraggedTypes([.fileURL])
+    }
+
+    public func updateWatermark(text: String?, theme: TerminalThemePreset) {
+        watermarkBadge.configure(text: text, theme: theme)
+        positionWatermarkBadge()
+    }
+
+    private func positionWatermarkBadge() {
+        guard !watermarkBadge.isHidden else { return }
+        let badgeSize = watermarkBadge.frame.size
+        let x = max(8, bounds.width - badgeSize.width - 14)
+        let y: CGFloat = 12
+        watermarkBadge.frame = NSRect(x: x, y: y, width: badgeSize.width, height: badgeSize.height)
     }
     
     override public func layout() {
@@ -639,6 +734,7 @@ public final class NativeTerminalScrollView: NSScrollView {
         let x = max(8, bounds.width - barW - 14)
         let y = max(8, bounds.height - barH - 8)
         searchBarOverlay.frame = NSRect(x: x, y: y, width: barW, height: barH)
+        positionWatermarkBadge()
     }
     
     public func showFindBar() {
@@ -826,12 +922,40 @@ public final class NativeTerminalView: NSTextView {
         let attributedString: NSAttributedString
         let lastCommittedIndex: Int64
         let committedLineLengths: [Int]
+        let committedLinePrefixSums: [Int]
         let lineHead: Int
         let activeLine: String
         let activeLineStartLocation: Int
         let wasPinnedToBottom: Bool
         let scrollOrigin: NSPoint
         let normalClearEpoch: Int64
+    }
+
+    private struct AppliedVisualSettings: Equatable {
+        let theme: TerminalThemePreset
+        let followsSystemAppearance: Bool
+        let fontName: String
+        let fontSize: CGFloat
+        let scrollbackMaxLines: Int
+        let isCursorBlinkEnabled: Bool
+        let cursorShape: TerminalCursorShape
+        let isCopyOnSelectEnabled: Bool
+        let ligaturesEnabled: Bool
+        let lineHeightMultiple: CGFloat
+        let environmentWatermarkText: String?
+    }
+
+    public static func clampedLineHeightMultiple(_ value: CGFloat) -> CGFloat {
+        guard value.isFinite else { return 1.0 }
+        return min(1.5, max(1.0, value))
+    }
+
+    private let updateHandlerOwnerID = UUID()
+
+    internal func bindUpdateHandler(to buffer: TerminalRingBuffer) {
+        buffer.setUpdateHandler(owner: updateHandlerOwnerID) { [weak self] in
+            self?.scheduleRefresh()
+        }
     }
 
     public var ringBuffer: TerminalRingBuffer? {
@@ -856,18 +980,8 @@ public final class NativeTerminalView: NSTextView {
                 clearFind()
                 textStorage?.setAttributedString(NSAttributedString())
                 if let oldBuffer = oldValue {
-                    if didAttachQueryResponseHook {
-                        oldBuffer.onTerminalQueryResponse = nil
-                        didAttachQueryResponseHook = false
-                    }
-                    if didAttachTriggerResponseHook {
-                        oldBuffer.onTriggerSendResponse = nil
-                        didAttachTriggerResponseHook = false
-                    }
-                    if didAttachAutoResponseFlagHook {
-                        oldBuffer.isTriggerAutoResponseEnabled = nil
-                        didAttachAutoResponseFlagHook = false
-                    }
+                    oldBuffer.clearUpdateHandler(owner: updateHandlerOwnerID, clearLegacyUnowned: false)
+                    oldBuffer.detachViewResponseHooks(owner: updateHandlerOwnerID)
                 }
                 if let buffer = ringBuffer {
                     attachTriggerHooks(to: buffer)
@@ -882,6 +996,32 @@ public final class NativeTerminalView: NSTextView {
     public var multilinePasteGuardEnabled: Bool = true
     public var prodPasteGuardEnabled: Bool = true
     public var isProductionEnvironment: Bool = false
+    public var ligaturesEnabled: Bool = false {
+        didSet {
+            if oldValue != ligaturesEnabled {
+                applyAppSettings()
+            }
+        }
+    }
+    public var lineHeightMultiple: CGFloat = 1.0 {
+        didSet {
+            let clamped = Self.clampedLineHeightMultiple(lineHeightMultiple)
+            if lineHeightMultiple != clamped {
+                lineHeightMultiple = clamped
+                return
+            }
+            if oldValue != clamped {
+                applyAppSettings()
+            }
+        }
+    }
+    public var environmentWatermarkText: String? = nil {
+        didSet {
+            if oldValue != environmentWatermarkText {
+                applyAppSettings()
+            }
+        }
+    }
     public var pasteConfirmationHandler: ((PasteSafetyAnalysis) -> PasteSafetyAction)? = nil
     public private(set) var bellTriggerCount: Int = 0
     private var visualBellLayer: CALayer?
@@ -904,9 +1044,7 @@ public final class NativeTerminalView: NSTextView {
     private var findResyncTask: Task<Void, Never>? = nil
     private var pendingDimensions: (cols: Int, rows: Int)?
     private var lastPromptNavigationLine: Int? = nil
-    private var didAttachQueryResponseHook: Bool = false
-    private var didAttachTriggerResponseHook: Bool = false
-    private var didAttachAutoResponseFlagHook: Bool = false
+    private var lastAppliedVisualSettings: AppliedVisualSettings? = nil
     private let autoResponseLock = NSLock()
     nonisolated(unsafe) private var _cachedTriggerAutoResponseEnabled: Bool = false
     
@@ -924,20 +1062,17 @@ public final class NativeTerminalView: NSTextView {
     private func attachTriggerHooks(to buffer: TerminalRingBuffer) {
         syncTriggerAutoResponseFlag()
         buffer.setTriggers(activeTriggers)
-        if buffer.isTriggerAutoResponseEnabled == nil {
-            didAttachAutoResponseFlagHook = true
-            buffer.isTriggerAutoResponseEnabled = {
+        buffer.attachViewResponseHooks(
+            owner: updateHandlerOwnerID,
+            isTriggerAutoResponseEnabled: {
                 if Thread.isMainThread {
                     return MainActor.assumeIsolated {
                         NativeTerminalView.isTriggerAutoResponseEnabled()
                     }
                 }
                 return AppSettings.isTriggerAutoResponseEnabledSync
-            }
-        }
-        if buffer.onTriggerSendResponse == nil {
-            didAttachTriggerResponseHook = true
-            buffer.onTriggerSendResponse = { [weak self] responseText in
+            },
+            onTriggerSendResponse: { [weak self] responseText in
                 if Thread.isMainThread {
                     MainActor.assumeIsolated {
                         self?.deliverTriggerSendResponse(responseText)
@@ -947,11 +1082,8 @@ public final class NativeTerminalView: NSTextView {
                         self?.deliverTriggerSendResponse(responseText)
                     }
                 }
-            }
-        }
-        if buffer.onTerminalQueryResponse == nil {
-            didAttachQueryResponseHook = true
-            buffer.onTerminalQueryResponse = { [weak self] response in
+            },
+            onTerminalQueryResponse: { [weak self] response in
                 guard let data = response.data(using: .utf8) else { return }
                 if Thread.isMainThread {
                     MainActor.assumeIsolated {
@@ -963,7 +1095,7 @@ public final class NativeTerminalView: NSTextView {
                     }
                 }
             }
-        }
+        )
     }
 
     private func deliverTriggerSendResponse(_ responseText: String) {
@@ -992,16 +1124,103 @@ public final class NativeTerminalView: NSTextView {
     }
     private var renderedActiveLine: String?
     private var renderedCommittedLineLengths: [Int] = []
+    /// Monotonic prefix sums of `renderedCommittedLineLengths` (`count == renderedCommittedLineLengths.count + 1`).
+    private var renderedCommittedLinePrefixSums: [Int] = [0]
     private var renderedLineHead = 0
     private var lastCommittedIndex: Int64 = 0 {
         didSet {
             if lastCommittedIndex == 0 {
                 renderedActiveLine = nil
-                renderedCommittedLineLengths.removeAll(keepingCapacity: true)
-                renderedLineHead = 0
+                resetRenderedCommittedLines(keepingCapacity: true)
             }
         }
     }
+
+    private func resetRenderedCommittedLines(keepingCapacity: Bool) {
+        renderedCommittedLineLengths.removeAll(keepingCapacity: keepingCapacity)
+        renderedCommittedLinePrefixSums.removeAll(keepingCapacity: keepingCapacity)
+        renderedCommittedLinePrefixSums.append(0)
+        renderedLineHead = 0
+    }
+
+    @inline(__always)
+    private func appendRenderedCommittedLineLength(_ length: Int) {
+        renderedCommittedLineLengths.append(length)
+        let prev = renderedCommittedLinePrefixSums.last ?? 0
+        renderedCommittedLinePrefixSums.append(prev + length)
+    }
+
+    @inline(__always)
+    private func popLastRenderedCommittedLineLength() -> Int {
+        let removed = renderedCommittedLineLengths.removeLast()
+        if renderedCommittedLinePrefixSums.count > 1 {
+            renderedCommittedLinePrefixSums.removeLast()
+        }
+        return removed
+    }
+
+    private func compactRenderedCommittedLinesIfNeeded() {
+        if renderedLineHead > 4096 && renderedLineHead * 2 > renderedCommittedLineLengths.count {
+            let base = renderedCommittedLinePrefixSums[renderedLineHead]
+            renderedCommittedLineLengths.removeFirst(renderedLineHead)
+            renderedCommittedLinePrefixSums.removeFirst(renderedLineHead)
+            for idx in renderedCommittedLinePrefixSums.indices {
+                renderedCommittedLinePrefixSums[idx] -= base
+            }
+            renderedLineHead = 0
+        }
+    }
+
+    /// O(1) UTF-16 character start offset of a rendered committed line (`0 <= relativeIndex <= visibleCount`).
+    @inline(__always)
+    private func charOffsetForRenderedLine(relativeIndex: Int) -> Int {
+        let clamped = min(max(0, relativeIndex), max(0, renderedCommittedLineLengths.count - renderedLineHead))
+        return renderedCommittedLinePrefixSums[renderedLineHead + clamped] - renderedCommittedLinePrefixSums[renderedLineHead]
+    }
+
+    /// O(log N) binary search returning the smallest relative line offset whose end offset satisfies `lineEnd >= charIndex`
+    /// (or `visibleCount` if none).
+    private func firstRenderedLineOffset(withEndAtOrAfter charIndex: Int) -> Int {
+        let visibleCount = max(0, renderedCommittedLineLengths.count - renderedLineHead)
+        guard visibleCount > 0 else { return 0 }
+        let base = renderedCommittedLinePrefixSums[renderedLineHead]
+        let target = base + charIndex
+        var lo = 0
+        var hi = visibleCount
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if renderedCommittedLinePrefixSums[renderedLineHead + mid + 1] < target {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo
+    }
+
+    /// O(log N) binary search returning the relative line offset containing `charIndex` (`lineStart <= charIndex < lineEnd`),
+    /// or `nil` if `charIndex` falls past the committed lines.
+    private func renderedLineOffset(containingCharIndex charIndex: Int) -> Int? {
+        let visibleCount = max(0, renderedCommittedLineLengths.count - renderedLineHead)
+        guard visibleCount > 0, charIndex >= 0 else { return nil }
+        let base = renderedCommittedLinePrefixSums[renderedLineHead]
+        let target = base + charIndex
+        if target >= renderedCommittedLinePrefixSums[renderedLineHead + visibleCount] {
+            return nil
+        }
+        var lo = 0
+        var hi = visibleCount - 1
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if renderedCommittedLinePrefixSums[renderedLineHead + mid + 1] <= target {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo
+    }
+
     private var activeLineStartLocation = 0
     private var customInputContext: NSTextInputContext?
     private var currentMarkedText: String = ""
@@ -1024,17 +1243,67 @@ public final class NativeTerminalView: NSTextView {
     private var cachedBoldFont: NSFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .bold)
     private var cachedItalicFont: NSFont = NSFontManager.shared.convert(NSFont.monospacedSystemFont(ofSize: 13, weight: .regular), toHaveTrait: .italicFontMask)
     private var cachedBoldItalicFont: NSFont = NSFontManager.shared.convert(NSFont.monospacedSystemFont(ofSize: 13, weight: .bold), toHaveTrait: .italicFontMask)
+    private var cachedCharWidth: CGFloat = 7.8
+    private var cachedLineHeight: CGFloat = 16
     private var cachedParagraphStyle: NSParagraphStyle = {
         let style = NSMutableParagraphStyle()
         style.minimumLineHeight = 16
         style.maximumLineHeight = 16
         return style
     }()
+    private var cachedThemePreset: TerminalThemePreset? = nil
+    private var cachedThemeDefaultFG: NSColor = NSColor(red: 0.92, green: 0.93, blue: 0.95, alpha: 1.0)
+    private var cachedThemeDefaultBG: NSColor = NSColor(red: 0.08, green: 0.09, blue: 0.11, alpha: 1.0)
+    private var cachedThemeANSIColors: [NSColor] = []
     private var scrollDeltaAccumulator: CGFloat = 0
     private var glyphAdvanceCache: [String: CGFloat] = [:]
     public static let maxColorCacheEntries: Int = 1024
     private static var colorCache: [String: NSColor] = [:]
     private static let colorCacheLock = NSLock()
+
+    private static func cachedNSColor(hex: String) -> NSColor? {
+        colorCacheLock.lock()
+        if let cached = colorCache[hex] {
+            colorCacheLock.unlock()
+            return cached
+        }
+        colorCacheLock.unlock()
+        guard let parsed = NSColor(hex: hex) else { return nil }
+        colorCacheLock.lock()
+        if colorCache.count >= maxColorCacheEntries {
+            colorCache.removeAll(keepingCapacity: true)
+        }
+        colorCache[hex] = parsed
+        colorCacheLock.unlock()
+        return parsed
+    }
+
+    private func ensureThemeColorCache(for theme: TerminalThemePreset) {
+        if cachedThemePreset == theme, cachedThemeANSIColors.count == 16 {
+            return
+        }
+        cachedThemePreset = theme
+        let palette = theme.palette
+        let fg = Self.cachedNSColor(hex: palette.foreground) ?? NSColor(red: 0.92, green: 0.93, blue: 0.95, alpha: 1.0)
+        let bg = Self.cachedNSColor(hex: theme.backgroundColorHex) ?? NSColor(red: 0.08, green: 0.09, blue: 0.11, alpha: 1.0)
+        cachedThemeDefaultFG = fg
+        cachedThemeDefaultBG = bg
+        var ansiColors: [NSColor] = []
+        ansiColors.reserveCapacity(16)
+        for idx in 0..<16 {
+            let hex = palette.terminalColor(at: idx)
+            ansiColors.append(Self.cachedNSColor(hex: hex) ?? fg)
+        }
+        cachedThemeANSIColors = ansiColors
+    }
+
+    private func resolvedANSIColor(index: Int, theme: TerminalThemePreset) -> NSColor? {
+        ensureThemeColorCache(for: theme)
+        if index >= 0 && index < cachedThemeANSIColors.count {
+            return cachedThemeANSIColors[index]
+        }
+        return Self.cachedNSColor(hex: theme.palette.terminalColor(at: index))
+    }
     
     public static var cachedColorCount: Int {
         colorCacheLock.lock()
@@ -1053,10 +1322,8 @@ public final class NativeTerminalView: NSTextView {
     
     /// Calculate current rows and columns based on visible scroll view bounds and font metrics
     public func calculateTerminalDimensions() -> (cols: Int, rows: Int) {
-        let font = cachedBaseFont
-        let layoutManager = self.layoutManager
-        let lineHeight = max(12, layoutManager?.defaultLineHeight(for: font) ?? 16)
-        let charWidth = max(6, ("M" as NSString).size(withAttributes: [.font: font]).width)
+        let lineHeight = max(12, cachedLineHeight)
+        let charWidth = max(6, cachedCharWidth)
         
         // PTY dimensions describe the visible viewport, never the scrollback document.
         let viewport = enclosingScrollView?.contentView.bounds.size ?? bounds.size
@@ -1153,13 +1420,7 @@ public final class NativeTerminalView: NSTextView {
             return true
         }
 
-        var charOffset = 0
-        let endIdx = min(renderedCommittedLineLengths.count, renderedLineHead + relIndex)
-        if endIdx > renderedLineHead {
-            for idx in renderedLineHead..<endIdx {
-                charOffset += renderedCommittedLineLengths[idx]
-            }
-        }
+        var charOffset = charOffsetForRenderedLine(relativeIndex: relIndex)
         charOffset = min(max(0, charOffset), max(0, storage.length - 1))
 
         if let layoutManager = self.layoutManager,
@@ -1209,13 +1470,8 @@ public final class NativeTerminalView: NSTextView {
         let glyphIdx = layoutManager.glyphIndex(for: point, in: textContainer)
         guard glyphIdx < layoutManager.numberOfGlyphs else { return Int(lastCommittedIndex) }
         let charIdx = layoutManager.characterIndexForGlyph(at: glyphIdx)
-        var running = 0
-        for offset in 0..<visibleCount {
-            let len = renderedCommittedLineLengths[renderedLineHead + offset]
-            if charIdx < running + len {
-                return oldestLine + offset
-            }
-            running += len
+        if let offset = renderedLineOffset(containingCharIndex: charIdx) {
+            return oldestLine + offset
         }
         return Int(lastCommittedIndex)
     }
@@ -1307,13 +1563,8 @@ public final class NativeTerminalView: NSTextView {
         guard charIndex < storage.length else { return nil }
         let visibleCount = max(0, renderedCommittedLineLengths.count - renderedLineHead)
         let oldestLine = Int(lastCommittedIndex) - visibleCount
-        var running = 0
-        for offset in 0..<visibleCount {
-            let len = renderedCommittedLineLengths[renderedLineHead + offset]
-            if charIndex < running + len {
-                return buffer.shellIntegration.record(atLine: oldestLine + offset)
-            }
-            running += len
+        if let offset = renderedLineOffset(containingCharIndex: charIndex) {
+            return buffer.shellIntegration.record(atLine: oldestLine + offset)
         }
         return buffer.shellIntegration.record(atLine: Int(lastCommittedIndex))
     }
@@ -1365,6 +1616,10 @@ public final class NativeTerminalView: NSTextView {
     
     override public func viewDidMoveToSuperview() {
         super.viewDidMoveToSuperview()
+        if let scroll = enclosingScrollView as? NativeTerminalScrollView {
+            let theme = Self.resolvedThemePreset(for: window?.effectiveAppearance ?? effectiveAppearance)
+            scroll.updateWatermark(text: environmentWatermarkText, theme: theme)
+        }
         if let clipView = enclosingScrollView?.contentView {
             clipView.postsBoundsChangedNotifications = true
             NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: nil)
@@ -1487,6 +1742,7 @@ public final class NativeTerminalView: NSTextView {
     public convenience init() {
         let storage = NSTextStorage()
         let layoutManager = NSLayoutManager()
+        layoutManager.allowsNonContiguousLayout = true
         let container = NSTextContainer(size: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
         storage.addLayoutManager(layoutManager)
         layoutManager.addTextContainer(container)
@@ -1494,6 +1750,7 @@ public final class NativeTerminalView: NSTextView {
     }
     
     private func setupTerminalView() {
+        self.layoutManager?.allowsNonContiguousLayout = true
         self.isEditable = false
         self.isSelectable = true
         self.drawsBackground = true
@@ -1561,91 +1818,162 @@ public final class NativeTerminalView: NSTextView {
 
     public func applyAppSettings() {
         let settings = AppSettings.shared
+        let theme = Self.resolvedThemePreset(for: window?.effectiveAppearance ?? effectiveAppearance)
+        let clampedLineHeight = Self.clampedLineHeightMultiple(lineHeightMultiple)
+        let baseSize = CGFloat(settings.fontSize)
+
+        let newSettings = AppliedVisualSettings(
+            theme: theme,
+            followsSystemAppearance: settings.followsSystemAppearance,
+            fontName: settings.fontName,
+            fontSize: baseSize,
+            scrollbackMaxLines: settings.scrollbackMaxLines,
+            isCursorBlinkEnabled: settings.isCursorBlinkEnabled,
+            cursorShape: settings.cursorShape,
+            isCopyOnSelectEnabled: settings.isCopyOnSelectEnabled,
+            ligaturesEnabled: ligaturesEnabled,
+            lineHeightMultiple: clampedLineHeight,
+            environmentWatermarkText: environmentWatermarkText
+        )
+
+        if lastAppliedVisualSettings == newSettings {
+            return
+        }
+
+        let prev = lastAppliedVisualSettings
+        let scrollbackChanged = (prev == nil) || (prev?.scrollbackMaxLines != newSettings.scrollbackMaxLines)
+        let fontSpecChanged = (prev == nil) || (prev?.fontName != newSettings.fontName) || (prev?.fontSize != newSettings.fontSize)
+        let ligaturesChanged = (prev != nil) && (prev?.ligaturesEnabled != newSettings.ligaturesEnabled)
+        let lineHeightChanged = (prev != nil) && (prev?.lineHeightMultiple != newSettings.lineHeightMultiple)
+        let typographyChanged = fontSpecChanged || ligaturesChanged || lineHeightChanged
+        let themeChanged = (prev == nil) || (prev?.theme != newSettings.theme) || (prev?.followsSystemAppearance != newSettings.followsSystemAppearance)
+        let cursorChanged = (prev == nil) || (prev?.isCursorBlinkEnabled != newSettings.isCursorBlinkEnabled) || (prev?.cursorShape != newSettings.cursorShape)
+        let watermarkChanged = (prev == nil) || (prev?.environmentWatermarkText != newSettings.environmentWatermarkText)
+
+        lastAppliedVisualSettings = newSettings
+
         let wasPinned = isPinnedToBottom
         let previousScrollOrigin = enclosingScrollView?.contentView.bounds.origin
-        ringBuffer?.setHistoryLimit(settings.scrollbackMaxLines)
+        if scrollbackChanged {
+            ringBuffer?.setHistoryLimit(settings.scrollbackMaxLines)
+        }
         
-        // 1. Font
-        let baseSize = CGFloat(settings.fontSize)
-        let resolvedFont = TerminalFontManager.resolveFont(familyName: settings.fontName, size: baseSize)
-            ?? NSFont.monospacedSystemFont(ofSize: baseSize, weight: .regular)
-        let fontChanged = cachedBaseFont.fontName != resolvedFont.fontName || cachedBaseFont.pointSize != resolvedFont.pointSize
-        if fontChanged || (textStorage?.length ?? 0) == 0 { self.font = resolvedFont }
-        self.cachedBaseFont = resolvedFont
-        let boldFont = NSFontManager.shared.convert(resolvedFont, toHaveTrait: .boldFontMask)
-        self.cachedBoldFont = boldFont
-        self.cachedItalicFont = NSFontManager.shared.convert(resolvedFont, toHaveTrait: .italicFontMask)
-        self.cachedBoldItalicFont = NSFontManager.shared.convert(boldFont, toHaveTrait: .italicFontMask)
-        let lineHeight = max(12, layoutManager?.defaultLineHeight(for: resolvedFont) ?? ceil(resolvedFont.ascender - resolvedFont.descender + resolvedFont.leading))
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.minimumLineHeight = lineHeight
-        paragraph.maximumLineHeight = lineHeight
-        self.cachedParagraphStyle = paragraph
-        glyphAdvanceCache.removeAll(keepingCapacity: true)
+        // 1. Font, Ligatures & Line Height
+        var resolvedFontChanged = false
+        if typographyChanged {
+            let resolvedFont = TerminalFontManager.resolveFont(familyName: settings.fontName, size: baseSize)
+                ?? NSFont.monospacedSystemFont(ofSize: baseSize, weight: .regular)
+            resolvedFontChanged = cachedBaseFont.fontName != resolvedFont.fontName || cachedBaseFont.pointSize != resolvedFont.pointSize
+            if resolvedFontChanged || (textStorage?.length ?? 0) == 0 { self.font = resolvedFont }
+            self.cachedBaseFont = resolvedFont
+            let boldFont = NSFontManager.shared.convert(resolvedFont, toHaveTrait: .boldFontMask)
+            self.cachedBoldFont = boldFont
+            self.cachedItalicFont = NSFontManager.shared.convert(resolvedFont, toHaveTrait: .italicFontMask)
+            self.cachedBoldItalicFont = NSFontManager.shared.convert(boldFont, toHaveTrait: .italicFontMask)
+            self.cachedCharWidth = max(6, ("M" as NSString).size(withAttributes: [.font: resolvedFont]).width)
+            let baseLineHeight = max(12, layoutManager?.defaultLineHeight(for: resolvedFont) ?? ceil(resolvedFont.ascender - resolvedFont.descender + resolvedFont.leading))
+            let effectiveLineHeight = clampedLineHeight == 1.0 ? baseLineHeight : ceil(baseLineHeight * clampedLineHeight)
+            self.cachedLineHeight = effectiveLineHeight
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.minimumLineHeight = effectiveLineHeight
+            paragraph.maximumLineHeight = effectiveLineHeight
+            self.cachedParagraphStyle = paragraph
+            if resolvedFontChanged || prev == nil {
+                glyphAdvanceCache.removeAll(keepingCapacity: true)
+            }
+        }
         
         // 2. Theme & Colors
-        let theme = Self.resolvedThemePreset(for: window?.effectiveAppearance ?? effectiveAppearance)
-        let bg = NSColor(hex: theme.backgroundColorHex) ?? NSColor(red: 0.08, green: 0.09, blue: 0.11, alpha: 1.0)
-        let fg = NSColor(hex: theme.foregroundColorHex) ?? NSColor(red: 0.92, green: 0.93, blue: 0.95, alpha: 1.0)
-        self.backgroundColor = bg
-        self.enclosingScrollView?.backgroundColor = bg
-        self.typingAttributes[.foregroundColor] = fg
-        self.appearance = settings.followsSystemAppearance ? nil : NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
-        self.insertionPointColor = NSColor(hex: theme.cursorColorHex) ?? fg
-        self.selectedTextAttributes = [.backgroundColor: NSColor(hex: theme.palette.selection) ?? bg, .foregroundColor: fg]
-        if let scroll = enclosingScrollView as? NativeTerminalScrollView { scroll.searchBarOverlay.applyTheme() }
-        // Recolor already-rendered scrollback without reconnecting or clearing the buffer.
-        if let storage = textStorage {
-            storage.beginEditing()
-            storage.enumerateAttribute(NSAttributedString.Key("ApexThemeColor"), in: NSRange(location: 0, length: storage.length)) { value, range, _ in
-                guard let index = value as? Int else { return }
-                let isDim = (storage.attribute(NSAttributedString.Key("ApexThemeDim"), at: range.location, effectiveRange: nil) as? Bool) == true
-                let alphaMultiplier: CGFloat = isDim ? 0.55 : 1.0
-                if index == -1 { storage.addAttribute(.foregroundColor, value: fg.withAlphaComponent(fg.alphaComponent * alphaMultiplier), range: range) }
-                else if index == -3 { storage.addAttribute(.foregroundColor, value: bg.withAlphaComponent(bg.alphaComponent * alphaMultiplier), range: range) }
-                else if index >= 0, let color = NSColor(hex: theme.palette.terminalColor(at: index)) {
-                    storage.addAttribute(.foregroundColor, value: color.withAlphaComponent(color.alphaComponent * alphaMultiplier), range: range)
+        if themeChanged {
+            ensureThemeColorCache(for: theme)
+            let bg = cachedThemeDefaultBG
+            let fg = cachedThemeDefaultFG
+            self.backgroundColor = bg
+            self.enclosingScrollView?.backgroundColor = bg
+            self.typingAttributes[.foregroundColor] = fg
+            self.appearance = settings.followsSystemAppearance ? nil : NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
+            self.insertionPointColor = Self.cachedNSColor(hex: theme.cursorColorHex) ?? fg
+            self.selectedTextAttributes = [.backgroundColor: Self.cachedNSColor(hex: theme.palette.selection) ?? bg, .foregroundColor: fg]
+            if let scroll = enclosingScrollView as? NativeTerminalScrollView { scroll.searchBarOverlay.applyTheme() }
+            // Recolor already-rendered scrollback without reconnecting or clearing the buffer.
+            if let storage = textStorage, storage.length > 0 {
+                storage.beginEditing()
+                storage.enumerateAttribute(NSAttributedString.Key("ApexThemeColor"), in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+                    guard let index = value as? Int else { return }
+                    let isDim = (storage.attribute(NSAttributedString.Key("ApexThemeDim"), at: range.location, effectiveRange: nil) as? Bool) == true
+                    let alphaMultiplier: CGFloat = isDim ? 0.55 : 1.0
+                    if index == -1 { storage.addAttribute(.foregroundColor, value: fg.withAlphaComponent(fg.alphaComponent * alphaMultiplier), range: range) }
+                    else if index == -3 { storage.addAttribute(.foregroundColor, value: bg.withAlphaComponent(bg.alphaComponent * alphaMultiplier), range: range) }
+                    else if index >= 0, let color = self.resolvedANSIColor(index: index, theme: theme) {
+                        storage.addAttribute(.foregroundColor, value: color.withAlphaComponent(color.alphaComponent * alphaMultiplier), range: range)
+                    }
                 }
+                storage.enumerateAttribute(NSAttributedString.Key("ApexThemeBackground"), in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+                    guard let index = value as? Int else { return }
+                    if index == -1 { storage.addAttribute(.backgroundColor, value: fg, range: range) }
+                    else if index >= 0, let color = self.resolvedANSIColor(index: index, theme: theme) { storage.addAttribute(.backgroundColor, value: color, range: range) }
+                }
+                storage.endEditing()
             }
-            storage.enumerateAttribute(NSAttributedString.Key("ApexThemeBackground"), in: NSRange(location: 0, length: storage.length)) { value, range, _ in
-                guard let index = value as? Int else { return }
-                if index == -1 { storage.addAttribute(.backgroundColor, value: fg, range: range) }
-                else if index >= 0, let color = NSColor(hex: theme.palette.terminalColor(at: index)) { storage.addAttribute(.backgroundColor, value: color, range: range) }
+        }
+
+        // 2.5 Watermark badge
+        if watermarkChanged || themeChanged {
+            if let scroll = enclosingScrollView as? NativeTerminalScrollView {
+                scroll.updateWatermark(text: environmentWatermarkText, theme: theme)
             }
-            storage.endEditing()
         }
         
         // 3. Cursor
-        if !settings.isCursorBlinkEnabled {
-            stopCursorBlink()
-            isCursorVisible = true
-        } else if isFocused {
-            startCursorBlink()
+        if cursorChanged {
+            if !settings.isCursorBlinkEnabled {
+                stopCursorBlink()
+                isCursorVisible = true
+            } else if isFocused {
+                startCursorBlink()
+            }
         }
         
-        renderedScreenRows = nil
-        normalModeSnapshot = nil
-        if ringBuffer?.isInAlternateScreen == true { refresh() }
-        else if fontChanged, ringBuffer != nil {
-            // Recompute wide-glyph advances and ANSI font traits for existing output.
-            textStorage?.setAttributedString(NSAttributedString())
-            lastCommittedIndex = 0
-            activeLineStartLocation = 0
-            isPinnedToBottom = wasPinned
-            refresh()
-            if !wasPinned, let origin = previousScrollOrigin, let clip = enclosingScrollView?.contentView {
-                clip.scroll(to: origin)
-                enclosingScrollView?.reflectScrolledClipView(clip)
-                isPinnedToBottom = false
+        if themeChanged || typographyChanged {
+            renderedScreenRows = nil
+            normalModeSnapshot = nil
+            if ringBuffer?.isInAlternateScreen == true {
+                refresh()
+            } else if (resolvedFontChanged || ligaturesChanged || lineHeightChanged) {
+                if ringBuffer != nil {
+                    // Recompute wide-glyph advances, line height, ligatures, and ANSI font traits for existing output.
+                    textStorage?.setAttributedString(NSAttributedString())
+                    lastCommittedIndex = 0
+                    activeLineStartLocation = 0
+                    isPinnedToBottom = wasPinned
+                    refresh()
+                    if !wasPinned, let origin = previousScrollOrigin, let clip = enclosingScrollView?.contentView {
+                        clip.scroll(to: origin)
+                        enclosingScrollView?.reflectScrolledClipView(clip)
+                        isPinnedToBottom = false
+                    }
+                } else if let storage = textStorage, storage.length > 0 {
+                    let fullRange = NSRange(location: 0, length: storage.length)
+                    storage.beginEditing()
+                    if lineHeightChanged || resolvedFontChanged {
+                        storage.addAttribute(.paragraphStyle, value: cachedParagraphStyle, range: fullRange)
+                    }
+                    if ligaturesChanged {
+                        storage.addAttribute(.ligature, value: ligaturesEnabled ? 1 : 0, range: fullRange)
+                    }
+                    storage.endEditing()
+                }
             }
         }
 
         // 4. Copy behavior
         self.isCopyOnSelectEnabled = settings.isCopyOnSelectEnabled
         
-        if !currentMatches.isEmpty { highlightAllMatches() }
-        self.notifyDimensionsChangedIfNeeded()
-        self.needsDisplay = true
+        if themeChanged && !currentMatches.isEmpty { highlightAllMatches() }
+        if typographyChanged { self.notifyDimensionsChangedIfNeeded() }
+        if themeChanged || typographyChanged || cursorChanged || watermarkChanged {
+            self.needsDisplay = true
+        }
     }
     
     required init?(coder: NSCoder) {
@@ -1720,20 +2048,9 @@ public final class NativeTerminalView: NSTextView {
             self.settingsObserver = nil
         }
         if let oldBuffer = ringBuffer {
-            if didAttachQueryResponseHook {
-                oldBuffer.onTerminalQueryResponse = nil
-                didAttachQueryResponseHook = false
-            }
-            if didAttachTriggerResponseHook {
-                oldBuffer.onTriggerSendResponse = nil
-                didAttachTriggerResponseHook = false
-            }
-            if didAttachAutoResponseFlagHook {
-                oldBuffer.isTriggerAutoResponseEnabled = nil
-                didAttachAutoResponseFlagHook = false
-            }
+            oldBuffer.detachViewResponseHooks(owner: updateHandlerOwnerID)
+            oldBuffer.clearUpdateHandler(owner: updateHandlerOwnerID, clearLegacyUnowned: true)
         }
-        ringBuffer?.onUpdate = nil
         ringBuffer = nil
         onInput = nil
         onTriggerSendResponse = nil
@@ -1744,7 +2061,7 @@ public final class NativeTerminalView: NSTextView {
         renderedScreenLines = nil
         isRenderingAlternateScreen = false
         normalModeSnapshot = nil
-        renderedCommittedLineLengths.removeAll(keepingCapacity: false)
+        resetRenderedCommittedLines(keepingCapacity: false)
         glyphAdvanceCache.removeAll(keepingCapacity: false)
         textStorage?.setAttributedString(NSAttributedString())
     }
@@ -1770,10 +2087,9 @@ public final class NativeTerminalView: NSTextView {
               let storage = self.textStorage else { return nil }
         
         let origin = self.textContainerOrigin
-        let font = cachedBaseFont
-        let lineHeight = layoutManager.defaultLineHeight(for: font)
+        let lineHeight = max(12, cachedLineHeight)
         let shape = AppSettings.shared.cursorShape
-        let charWidth = max(6, ("M" as NSString).size(withAttributes: [.font: font]).width)
+        let charWidth = max(6, cachedCharWidth)
         let cursorWidth: CGFloat = (shape == .bar) ? 2.5 : charWidth
         
         // 1. Alternate screen buffer mode (Vim, Less, Htop): precise 2D cell grid coordinates
@@ -1897,6 +2213,8 @@ public final class NativeTerminalView: NSTextView {
     }
 
     private func drawCommandGutterIndicators(in dirtyRect: NSRect) {
+        // Gutter dots live at x = 3...6; skip entirely on cursor blinks and body-only redraws.
+        guard dirtyRect.minX <= 10 else { return }
         guard let buffer = ringBuffer, !buffer.isInAlternateScreen,
               let layoutManager = self.layoutManager,
               let textContainer = self.textContainer,
@@ -1912,31 +2230,27 @@ public final class NativeTerminalView: NSTextView {
         guard visibleGlyphRange.length > 0 else { return }
         let visibleCharRange = layoutManager.characterRange(forGlyphRange: visibleGlyphRange, actualGlyphRange: nil)
 
-        // Build fast cumulative character offset for visible lines only inside the visible char range
-        var lineOffsets: [(line: Int, charOffset: Int)] = []
-        var running = 0
-        for offset in 0..<visibleCount {
-            let lineIdx = oldestLine + offset
-            let len = renderedCommittedLineLengths[renderedLineHead + offset]
-            if running + len >= visibleCharRange.location && running <= NSMaxRange(visibleCharRange) {
-                lineOffsets.append((lineIdx, running))
-            }
-            running += len
-            if running > NSMaxRange(visibleCharRange) { break }
-        }
-        guard let minVisibleLine = lineOffsets.first?.line, let maxVisibleLine = lineOffsets.last?.line else { return }
-        let offsetMap = Dictionary(uniqueKeysWithValues: lineOffsets.map { ($0.line, $0.charOffset) })
+        // O(log N) lookup of visible committed line range using cumulative prefix sums
+        let startOffset = firstRenderedLineOffset(withEndAtOrAfter: visibleCharRange.location)
+        guard startOffset < visibleCount else { return }
+        let maxVisibleChar = NSMaxRange(visibleCharRange)
+        let endOffset = min(visibleCount - 1, firstRenderedLineOffset(withEndAtOrAfter: maxVisibleChar))
+        let minVisibleLine = oldestLine + startOffset
+        let maxVisibleLine = oldestLine + endOffset
 
         for record in records where record.promptStartLine >= minVisibleLine && record.promptStartLine <= maxVisibleLine {
-            guard let charOffset = offsetMap[record.promptStartLine], charOffset < storage.length else { continue }
+            let relOffset = record.promptStartLine - oldestLine
+            guard relOffset >= 0 && relOffset < visibleCount else { continue }
+            let charOffset = charOffsetForRenderedLine(relativeIndex: relOffset)
+            guard charOffset < storage.length else { continue }
             let glyphIndex = layoutManager.glyphIndexForCharacter(at: charOffset)
             guard layoutManager.numberOfGlyphs > 0, glyphIndex < layoutManager.numberOfGlyphs else { continue }
             let fragRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
             let indicatorColor: NSColor
             if let exitCode = record.exitCode {
-                indicatorColor = (exitCode == 0) ? NSColor(hex: "#30D158") ?? .systemGreen : NSColor(hex: "#FF453A") ?? .systemRed
+                indicatorColor = (exitCode == 0) ? (Self.cachedNSColor(hex: "#30D158") ?? .systemGreen) : (Self.cachedNSColor(hex: "#FF453A") ?? .systemRed)
             } else {
-                indicatorColor = NSColor(hex: "#FFD60A") ?? .systemYellow
+                indicatorColor = Self.cachedNSColor(hex: "#FFD60A") ?? .systemYellow
             }
             let dotRect = NSRect(
                 x: 3,
@@ -1965,7 +2279,7 @@ public final class NativeTerminalView: NSTextView {
 
     private func compositionRect() -> NSRect {
         let font = cachedBaseFont
-        let height = layoutManager?.defaultLineHeight(for: font) ?? 18
+        let height = max(12, cachedLineHeight)
         var rect = getCursorRect() ?? NSRect(x: textContainerOrigin.x, y: textContainerOrigin.y, width: 12, height: height)
         if AppSettings.shared.cursorShape == .underline { rect.origin.y -= height - 2.5 }
         // CJK fallback fonts can have a taller line than the terminal's monospaced font.
@@ -2016,6 +2330,10 @@ public final class NativeTerminalView: NSTextView {
     
     public func resetCursorBlink() {
         isCursorVisible = true
+        guard window != nil else {
+            needsDisplay = true
+            return
+        }
         let newRect = getCursorRect()
         if let old = lastRenderedCursorRect {
             setNeedsDisplay(old.insetBy(dx: -4, dy: -4))
@@ -2457,9 +2775,8 @@ public final class NativeTerminalView: NSTextView {
         guard let buffer = ringBuffer, buffer.mouseTrackingMode != 0,
               !event.modifierFlags.contains(.shift), !event.modifierFlags.contains(.command) else { return nil }
         let point = convert(event.locationInWindow, from: nil)
-        let font = cachedBaseFont
-        let width = max(6, ("M" as NSString).size(withAttributes: [.font: font]).width)
-        let height = max(12, layoutManager?.defaultLineHeight(for: font) ?? 16)
+        let width = max(6, cachedCharWidth)
+        let height = max(12, cachedLineHeight)
         let dimensions = buffer.dimensions
         let viewportOriginY: CGFloat = buffer.isInAlternateScreen
             ? 0
@@ -2600,7 +2917,7 @@ public final class NativeTerminalView: NSTextView {
         }
         scrollDeltaAccumulator += deltaY
 
-        let lineHeight = max(12.0, layoutManager?.defaultLineHeight(for: cachedBaseFont) ?? 16.0)
+        let lineHeight = max(12.0, cachedLineHeight)
         let threshold: CGFloat = event.hasPreciseScrollingDeltas ? lineHeight : 1.0
         let rawSteps = Int(abs(scrollDeltaAccumulator) / threshold)
         guard rawSteps > 0 else { return }
@@ -3177,7 +3494,7 @@ public final class NativeTerminalView: NSTextView {
            !buffer.isInAlternateScreen,
            renderedCommittedLineLengths.count > renderedLineHead {
             let slice = renderedCommittedLineLengths[renderedLineHead..<renderedCommittedLineLengths.count]
-            let committedUTF16 = slice.reduce(0, +)
+            let committedUTF16 = charOffsetForRenderedLine(relativeIndex: slice.count)
             if committedUTF16 <= storage.length {
                 let oldestLine = Int(lastCommittedIndex) - slice.count
                 let extracted = buffer.extractLosslessSelection(
@@ -3403,8 +3720,7 @@ public final class NativeTerminalView: NSTextView {
         (enclosingScrollView as? NativeTerminalScrollView)?.searchBarOverlay.updateMatchLabel()
         ringBuffer?.clear()
         self.textStorage?.setAttributedString(NSAttributedString())
-        self.renderedCommittedLineLengths.removeAll(keepingCapacity: true)
-        self.renderedLineHead = 0
+        self.resetRenderedCommittedLines(keepingCapacity: true)
         self.renderedActiveLine = ""
         self.activeLineStartLocation = 0
         self.lastCommittedIndex = 0
@@ -3604,31 +3920,18 @@ public final class NativeTerminalView: NSTextView {
         let boldItalicFont = self.cachedBoldItalicFont
         let paragraphStyle = self.cachedParagraphStyle
         let theme = Self.resolvedThemePreset(for: window?.effectiveAppearance ?? effectiveAppearance)
-        let palette = theme.palette
-        let defaultColor = NSColor(hex: palette.foreground) ?? .labelColor
+        ensureThemeColorCache(for: theme)
+        let defaultColor = cachedThemeDefaultFG
+        let defaultBackground = cachedThemeDefaultBG
+        let ligatureValue = ligaturesEnabled ? 1 : 0
+        let columnWidth = max(6, cachedCharWidth)
         
         for span in spans {
             var textColor = defaultColor
-            if let hex = span.foregroundColorHex {
-                Self.colorCacheLock.lock()
-                if let cached = Self.colorCache[hex] {
-                    textColor = cached
-                    Self.colorCacheLock.unlock()
-                } else {
-                    Self.colorCacheLock.unlock()
-                    if let parsed = NSColor(hex: hex) {
-                        Self.colorCacheLock.lock()
-                        if Self.colorCache.count >= Self.maxColorCacheEntries {
-                            Self.colorCache.removeAll(keepingCapacity: true)
-                        }
-                        Self.colorCache[hex] = parsed
-                        Self.colorCacheLock.unlock()
-                        textColor = parsed
-                    }
-                }
-            }
             if let index = span.ansiColorIndex {
-                textColor = NSColor(hex: palette.terminalColor(at: index)) ?? defaultColor
+                textColor = resolvedANSIColor(index: index, theme: theme) ?? defaultColor
+            } else if let hex = span.foregroundColorHex, let cached = Self.cachedNSColor(hex: hex) {
+                textColor = cached
             }
             let renderFont: NSFont
             switch (span.isBold, span.isItalic) {
@@ -3637,11 +3940,15 @@ public final class NativeTerminalView: NSTextView {
             case (false, true): renderFont = italicFont
             case (true, true): renderFont = boldItalicFont
             }
-            var background = span.backgroundColorHex.flatMap(NSColor.init(hex:))
-            if let index = span.backgroundANSIColorIndex { background = NSColor(hex: palette.terminalColor(at: index)) }
+            var background: NSColor? = nil
+            if let index = span.backgroundANSIColorIndex {
+                background = resolvedANSIColor(index: index, theme: theme)
+            } else if let bgHex = span.backgroundColorHex {
+                background = Self.cachedNSColor(hex: bgHex)
+            }
             if span.isInverse {
                 let originalForeground = textColor
-                textColor = background ?? NSColor(hex: theme.backgroundColorHex) ?? self.backgroundColor
+                textColor = background ?? defaultBackground
                 background = originalForeground
             }
             if span.isDim {
@@ -3651,7 +3958,7 @@ public final class NativeTerminalView: NSTextView {
                 .font: renderFont,
                 .foregroundColor: textColor,
                 .paragraphStyle: paragraphStyle,
-                .ligature: 0,
+                .ligature: ligatureValue,
                 .kern: 0
             ]
             if let background { attrs[.backgroundColor] = background }
@@ -3674,7 +3981,6 @@ public final class NativeTerminalView: NSTextView {
             }
             let run = NSMutableAttributedString(string: span.text, attributes: attrs)
             if !span.text.utf8.allSatisfy({ $0 < 128 }) {
-                let columnWidth = max(6, ("M" as NSString).size(withAttributes: [.font: baseFont]).width)
                 var offset = 0
                 for character in span.text {
                     let grapheme = String(character)
@@ -3708,7 +4014,7 @@ public final class NativeTerminalView: NSTextView {
         let attrString = combined ?? NSMutableAttributedString()
         if keywordHighlighter.hasActiveTriggers {
             for match in keywordHighlighter.findMatches(in: attrString.string) {
-                guard let color = NSColor(hex: match.colorHex) else { continue }
+                guard let color = Self.cachedNSColor(hex: match.colorHex) else { continue }
                 attrString.addAttribute(.foregroundColor, value: color, range: match.range)
                 // Keep explicit trigger colors when the theme recolors ANSI runs.
                 attrString.addAttribute(NSAttributedString.Key("ApexThemeColor"), value: -2, range: match.range)
@@ -3804,6 +4110,7 @@ public final class NativeTerminalView: NSTextView {
                             attributedString: captured,
                             lastCommittedIndex: lastCommittedIndex,
                             committedLineLengths: renderedCommittedLineLengths,
+                            committedLinePrefixSums: renderedCommittedLinePrefixSums,
                             lineHead: renderedLineHead,
                             activeLine: renderedActiveLine ?? "",
                             activeLineStartLocation: activeLineStartLocation,
@@ -3886,6 +4193,7 @@ public final class NativeTerminalView: NSTextView {
                     CATransaction.commit()
                     lastCommittedIndex = snap.lastCommittedIndex
                     renderedCommittedLineLengths = snap.committedLineLengths
+                    renderedCommittedLinePrefixSums = snap.committedLinePrefixSums
                     renderedLineHead = snap.lineHead
                     renderedActiveLine = snap.activeLine
                     activeLineStartLocation = snap.activeLineStartLocation
@@ -3937,8 +4245,7 @@ public final class NativeTerminalView: NSTextView {
             if isCleared {
                 lastCommittedIndex = 0
                 self.textStorage?.setAttributedString(NSAttributedString())
-                renderedCommittedLineLengths.removeAll(keepingCapacity: true)
-                renderedLineHead = 0
+                resetRenderedCommittedLines(keepingCapacity: true)
                 activeLineStartLocation = 0
             }
 
@@ -3952,7 +4259,7 @@ public final class NativeTerminalView: NSTextView {
             if canIncrementalRewind, let storage = self.textStorage {
                 var poppedUTF16 = 0
                 for _ in 0..<rewoundLines {
-                    poppedUTF16 += renderedCommittedLineLengths.removeLast()
+                    poppedUTF16 += popLastRenderedCommittedLineLength()
                 }
                 if poppedUTF16 > 0 {
                     let deleteCount = min(poppedUTF16, storage.length)
@@ -3975,29 +4282,35 @@ public final class NativeTerminalView: NSTextView {
                     for codeUnit in attr.string.utf16 {
                         lineUTF16Len += 1
                         if codeUnit == 0x0A {
-                            renderedCommittedLineLengths.append(lineUTF16Len)
+                            appendRenderedCommittedLineLength(lineUTF16Len)
                             lineUTF16Len = 0
                         }
                     }
                 }
 
-                // Evict complete rendered lines along with the buffer and keep UTF-16 boundaries intact.
+                // Batch scrollback eviction with ~10% hysteresis to avoid per-frame top deletions
+                // and layout invalidations, while still preserving exact bounds on small limits.
                 if let storage = textStorage {
                     let lineLimit = renderSnap.maxLines
-                    let characterLimit = storage.length > 2_500_000 ? 1_500_000 : Int.max
-                    var removedCharacters = 0
-                    while renderedLineHead < renderedCommittedLineLengths.count &&
-                          (renderedCommittedLineLengths.count - renderedLineHead > lineLimit || storage.length - removedCharacters > characterLimit) {
-                        removedCharacters += renderedCommittedLineLengths[renderedLineHead]
-                        renderedLineHead += 1
-                    }
-                    if removedCharacters > 0 {
-                        storage.deleteCharacters(in: NSRange(location: 0, length: min(removedCharacters, storage.length)))
-                        invalidatedFindMatches = true
-                    }
-                    if renderedLineHead > 4096 && renderedLineHead * 2 > renderedCommittedLineLengths.count {
-                        renderedCommittedLineLengths.removeFirst(renderedLineHead)
-                        renderedLineHead = 0
+                    let lineHysteresis = lineLimit >= 100 ? max(100, lineLimit / 10) : (lineLimit / 10)
+                    let currentRenderedLines = renderedCommittedLineLengths.count - renderedLineHead
+                    let needsLineEviction = currentRenderedLines > (lineLimit + lineHysteresis)
+                    let needsCharEviction = storage.length > 2_500_000
+                    if needsLineEviction || needsCharEviction {
+                        let targetLineCount = needsLineEviction ? lineLimit : Int.max
+                        let targetCharCount = needsCharEviction ? 1_500_000 : Int.max
+                        var removedCharacters = 0
+                        while renderedLineHead < renderedCommittedLineLengths.count &&
+                              ((renderedCommittedLineLengths.count - renderedLineHead) > targetLineCount ||
+                               (storage.length - removedCharacters) > targetCharCount) {
+                            removedCharacters += renderedCommittedLineLengths[renderedLineHead]
+                            renderedLineHead += 1
+                        }
+                        if removedCharacters > 0 {
+                            storage.deleteCharacters(in: NSRange(location: 0, length: min(removedCharacters, storage.length)))
+                            invalidatedFindMatches = true
+                        }
+                        compactRenderedCommittedLinesIfNeeded()
                     }
                 }
                 activeLineStartLocation = self.textStorage?.length ?? 0
@@ -4156,9 +4469,41 @@ public struct TerminalCommandTimelineView: View {
 
 extension NSColor {
     convenience init?(hex: String) {
-        var clean = hex.trimmingCharacters(in: .whitespacesAndNewlines)
-        if clean.hasPrefix("#") { clean.removeFirst() }
-        guard clean.count == 6, let rgb = UInt64(clean, radix: 16) else { return nil }
+        @inline(__always)
+        func hexValue(_ byte: UInt8) -> UInt32? {
+            if byte >= 0x30 && byte <= 0x39 { return UInt32(byte - 0x30) }
+            if byte >= 0x41 && byte <= 0x46 { return UInt32(byte - 0x37) }
+            if byte >= 0x61 && byte <= 0x66 { return UInt32(byte - 0x57) }
+            return nil
+        }
+
+        let parsed: UInt32? = hex.utf8.withContiguousStorageIfAvailable { buf in
+            var start = 0
+            var end = buf.count
+            while start < end && (buf[start] == 0x20 || buf[start] == 0x09 || buf[start] == 0x0A || buf[start] == 0x0D) {
+                start += 1
+            }
+            while end > start && (buf[end - 1] == 0x20 || buf[end - 1] == 0x09 || buf[end - 1] == 0x0A || buf[end - 1] == 0x0D) {
+                end -= 1
+            }
+            if start < end && buf[start] == 0x23 {
+                start += 1
+            }
+            guard end - start == 6 else { return nil }
+            var rgb: UInt32 = 0
+            for idx in start..<end {
+                guard let nibble = hexValue(buf[idx]) else { return nil }
+                rgb = (rgb << 4) | nibble
+            }
+            return rgb
+        } ?? {
+            var clean = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+            if clean.hasPrefix("#") { clean.removeFirst() }
+            guard clean.count == 6, let rgb = UInt32(clean, radix: 16) else { return nil }
+            return rgb
+        }()
+
+        guard let rgb = parsed else { return nil }
         let r = CGFloat((rgb >> 16) & 0xFF) / 255.0
         let g = CGFloat((rgb >> 8) & 0xFF) / 255.0
         let b = CGFloat(rgb & 0xFF) / 255.0

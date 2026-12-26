@@ -10,6 +10,17 @@ struct BatchOperationsRequest: Identifiable {
     let folderName: String?
 }
 
+private struct OpenConnectionDoctorActionKey: EnvironmentKey {
+    static let defaultValue: (@MainActor (Session) -> Void)? = nil
+}
+
+private extension EnvironmentValues {
+    var openConnectionDoctorAction: (@MainActor (Session) -> Void)? {
+        get { self[OpenConnectionDoctorActionKey.self] }
+        set { self[OpenConnectionDoctorActionKey.self] = newValue }
+    }
+}
+
 /// Central workspace view with tabs, terminal, SFTP split, and FinalShell live dashboard
 public struct WorkspaceView: View {
     @ObservedObject private var themeSettings = AppSettings.shared
@@ -36,6 +47,7 @@ public struct WorkspaceView: View {
     @State private var isTriggerManagerPresented: Bool = false
     @State private var isNewSessionSheetPresented: Bool = false
     @State private var isSSHConfigImportPresented: Bool = false
+    @State private var connectionDoctorSession: Session? = nil
     @State private var isConfirmingBroadcastEnable: Bool = false
     @State var batchOperationsRequest: BatchOperationsRequest?
     @State private var dismissedQuickConnectBannerTabIDs: Set<UUID> = []
@@ -78,6 +90,7 @@ public struct WorkspaceView: View {
     public static let exportTranscriptNotification = Notification.Name("ApexTermExportTranscript")
     public static let toggleSFTPNotification = Notification.Name("TriggerToggleSFTP")
     public static let toggleBroadcastBarNotification = Notification.Name("TriggerToggleBroadcastBar")
+    public static let openConnectionDoctorNotification = Notification.Name("ApexTermOpenConnectionDoctor")
 
     /// Computes the subtle corner watermark label for a terminal pane based on user preference and session tier.
     nonisolated public static func environmentWatermarkText(
@@ -932,6 +945,14 @@ public struct WorkspaceView: View {
             guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow else { return }
             isTriggerManagerPresented = true
         }
+        .onReceive(NotificationCenter.default.publisher(for: Self.openConnectionDoctorNotification)) { notif in
+            guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow else { return }
+            if let target = notif.object as? Session, !target.isLocal {
+                connectionDoctorSession = store.sessions.first(where: { $0.id == target.id }) ?? target
+            } else if let tab = currentTab, !tab.session.isLocal {
+                connectionDoctorSession = resolvedSession(for: tab)
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: IncomingURLRouter.rejectedURLNotification)) { notif in
             guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow else { return }
             let reason = (notif.userInfo?["reason"] as? String) ?? (notif.object as? String) ?? "无效的 URL 请求"
@@ -957,6 +978,18 @@ public struct WorkspaceView: View {
     @ViewBuilder
     private func applyWorkspaceSheetsAndOverlays<Content: View>(_ content: Content) -> some View {
         content
+        .environment(\.openConnectionDoctorAction, { target in
+            guard !AppLockManager.shared.isLocked, !target.isLocal else { return }
+            connectionDoctorSession = store.sessions.first(where: { $0.id == target.id }) ?? target
+        })
+        .sheet(item: $connectionDoctorSession) { doctorTarget in
+            ConnectionDoctorSheet(
+                session: doctorTarget,
+                availableSessions: store.sessions
+            )
+            .id(doctorTarget.id)
+            .apexTheme()
+        }
         .sheet(item: $pendingSnippetForVariables) { snippet in
             VariableInputSheet(
                 snippet: snippet,
@@ -1315,6 +1348,7 @@ public struct WorkspaceView: View {
         isProcessInspectorPresented = false
         isNewSessionSheetPresented = false
         isSSHConfigImportPresented = false
+        connectionDoctorSession = nil
         pendingSnippetForVariables = nil
         pendingCloseRequest = nil
         isConfirmingBroadcastEnable = false
@@ -1931,6 +1965,7 @@ struct WorkspaceActiveTabSplitView: View {
 
 private struct PaneContainerView: View {
     @ObservedObject private var themeSettings = AppSettings.shared
+    @Environment(\.openConnectionDoctorAction) private var openConnectionDoctorAction
     @ObservedObject var store: SessionStore
     @ObservedObject var pane: TerminalPaneItem
     @ObservedObject var tab: TerminalTabItem
@@ -2240,6 +2275,25 @@ private struct PaneContainerView: View {
                                     .lineLimit(1)
                                     .truncationMode(.tail)
                                     .help(err)
+                                if !tab.session.isLocal {
+                                    ApexActionButton(
+                                        "连接诊断…",
+                                        icon: "stethoscope",
+                                        tint: ApexStyle.warning,
+                                        size: .small
+                                    ) {
+                                        let target = store.sessions.first(where: { $0.id == pane.session.id }) ?? pane.session
+                                        if let openConnectionDoctorAction {
+                                            openConnectionDoctorAction(target)
+                                        } else {
+                                            NotificationCenter.default.post(
+                                                name: WorkspaceView.openConnectionDoctorNotification,
+                                                object: target
+                                            )
+                                        }
+                                    }
+                                    .fixedSize()
+                                }
                                 ApexActionButton(
                                     "重新连接 (⌘R)",
                                     tint: ApexStyle.accent,

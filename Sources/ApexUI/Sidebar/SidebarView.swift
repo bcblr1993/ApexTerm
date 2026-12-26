@@ -87,6 +87,7 @@ public struct SidebarView: View {
     @State private var isDropTargeted = false
     @State private var editingSession: Session?
     @State private var cloningSession: Session?
+    @State private var diagnosingSession: Session?
     @State private var sessionToDelete: Session?
     @AppStorage("sidebar.collapsedFoldersJSON") private var collapsedFoldersJSON: String = "[]"
     @State private var collapsedFoldersCache: Set<String>
@@ -481,6 +482,11 @@ public struct SidebarView: View {
                                             Button(L10n.connectAction) {
                                                 onConnect(session)
                                             }
+                                            if !session.isLocal {
+                                                Button("连接诊断…") {
+                                                    diagnosingSession = session
+                                                }
+                                            }
                                             Button(session.isPinned ? "取消置顶" : "置顶会话") {
                                                 store.togglePin(sessionID: session.id)
                                             }
@@ -700,6 +706,14 @@ public struct SidebarView: View {
             }
             .apexTheme()
         }
+        .sheet(item: $diagnosingSession) { targetSession in
+            ConnectionDoctorSheet(
+                session: targetSession,
+                availableSessions: store.sessions
+            )
+            .id(targetSession.id)
+            .apexTheme()
+        }
         .confirmationDialog("删除会话？", isPresented: Binding(
             get: { sessionToDelete != nil },
             set: { if !$0 { sessionToDelete = nil } }
@@ -767,6 +781,7 @@ public struct SidebarView: View {
                 shareImportRequest = nil
                 editingSession = nil
                 cloningSession = nil
+                diagnosingSession = nil
                 sessionToDelete = nil
                 showingFolderManager = false
                 newSessionInFolderRequest = nil

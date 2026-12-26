@@ -6,6 +6,7 @@ import ApexSSH
 /// macOS native fluid & classy Process and Service Inspector
 public struct ProcessInspectorView: View {
     @ObservedObject private var themeSettings = AppSettings.shared
+    @ObservedObject private var tunnelManager = SSHTunnelManager.shared
     public let session: Session
     public let sshClient: SSHSessionProtocol?
     @Binding public var isPresented: Bool
@@ -591,17 +592,17 @@ public struct ProcessInspectorView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Text("协议")
-                    .frame(width: 56, alignment: .leading)
+                    .frame(width: 52, alignment: .leading)
                 Text("监听地址与端口")
-                    .frame(width: 170, alignment: .leading)
+                    .frame(width: 154, alignment: .leading)
                 Text("暴露范围")
-                    .frame(width: 96, alignment: .leading)
+                    .frame(width: 88, alignment: .leading)
                 Text("PID")
-                    .frame(width: 68, alignment: .leading)
+                    .frame(width: 58, alignment: .leading)
                 Text("所属进程")
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Text("快捷操作")
-                    .frame(width: 165, alignment: .trailing)
+                    .frame(width: 246, alignment: .trailing)
             }
             .font(.system(size: 10.5, weight: .semibold))
             .foregroundColor(ApexStyle.secondary)
@@ -627,15 +628,47 @@ public struct ProcessInspectorView: View {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(filteredListeningPorts) { item in
+                            let matchedTunnel = QuickPortForwardPlanner.findMatchingTunnel(
+                                sessionId: session.id,
+                                remoteBindAddress: item.bindAddress,
+                                remotePort: item.port,
+                                existingTunnels: tunnelManager.tunnels,
+                                activeStates: tunnelManager.activeStates
+                            )
+                            let tunnelState = matchedTunnel.map { tunnelManager.state(for: $0.id) } ?? .stopped
+                            let browserURL = matchedTunnel.flatMap { tun in
+                                QuickPortForwardPlanner.browserURL(
+                                    localHost: tun.bindHost,
+                                    localPort: tun.bindPort,
+                                    remotePort: item.port,
+                                    processName: item.processName
+                                )
+                            }
                             ListeningPortRowView(
                                 item: item,
+                                matchedTunnel: matchedTunnel,
+                                tunnelState: tunnelState,
+                                browserURL: browserURL,
                                 onCopyEndpoint: {
                                     NSPasteboard.general.clearContents()
                                     NSPasteboard.general.setString(item.endpointDisplay, forType: .string)
                                     statusFeedback = "已复制监听端点 \(item.endpointDisplay)"
                                 },
-                                onCreateTunnel: {
-                                    createLocalTunnel(for: item)
+                                onForwardToLocal: {
+                                    forwardPortToLocal(for: item)
+                                },
+                                onCopyLocalEndpoint: { badgeText in
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(badgeText, forType: .string)
+                                    statusFeedback = "已复制本地转发地址 \(badgeText)"
+                                },
+                                onOpenBrowser: { url in
+                                    NSWorkspace.shared.open(url)
+                                    statusFeedback = "已在浏览器打开 \(url.absoluteString)"
+                                },
+                                onStopTunnel: { tunnelId in
+                                    tunnelManager.stopTunnel(id: tunnelId)
+                                    statusFeedback = "已停止端口 \(item.port) 的本地转发隧道"
                                 }
                             )
                             Divider()
@@ -738,14 +771,58 @@ public struct ProcessInspectorView: View {
         ListeningPortParser.filter(listeningPorts, query: searchText)
     }
 
-    private func createLocalTunnel(for item: ListeningPortItem) {
-        let tunnel = item.toLocalForwardingTunnel(
-            sessionId: session.id,
-            existingTunnels: SSHTunnelManager.shared.tunnels
+    private func forwardPortToLocal(for item: ListeningPortItem) {
+        guard QuickPortForwardPlanner.supportsLocalForwarding(proto: item.proto) else {
+            statusFeedback = "仅支持对 TCP 监听端口建立 SSH 本地转发 (-L)"
+            return
+        }
+        let plan = QuickPortForwardPlanner.plan(
+            for: session,
+            item: item,
+            existingTunnels: tunnelManager.tunnels,
+            activeStates: tunnelManager.activeStates
         )
         do {
-            try SSHTunnelManager.shared.addTunnel(tunnel)
-            statusFeedback = "已创建本地转发隧道 127.0.0.1:\(tunnel.bindPort) → 127.0.0.1:\(tunnel.targetPort)"
+            if !plan.isExistingTunnel {
+                try tunnelManager.addTunnel(plan.tunnel)
+            }
+            let tunnel = plan.tunnel
+            if tunnelManager.state(for: tunnel.id).canStop {
+                statusFeedback = "本地转发已激活：\(plan.localEndpointDisplay) → \(plan.remoteTargetHost):\(plan.remoteTargetPort)"
+                return
+            }
+
+            let resolvedSession = SessionStore.shared.sessions.first(where: { $0.id == session.id }) ?? session
+            guard !resolvedSession.isLocal, !resolvedSession.host.isEmpty else {
+                statusFeedback = "已保存本地转发规则 \(plan.localEndpointDisplay) → \(plan.remoteTargetHost):\(plan.remoteTargetPort)"
+                return
+            }
+
+            statusFeedback = "正在启动本地转发 \(plan.localEndpointDisplay) → \(plan.remoteTargetHost):\(plan.remoteTargetPort)…"
+            Task { @MainActor in
+                let pw = await SSHTunnelManager.resolveSecret(for: resolvedSession)
+                let keyPath = resolvedSession.privateKeyPath
+                let sshpassPath = (sshClient as? NativeSSHSession)?.sshpassExecutablePath
+                    ?? (SSHClientFactory.makeClient(for: resolvedSession) as? NativeSSHSession)?.sshpassExecutablePath
+                let jumpChain = SSHArgumentBuilder.resolveJumpChain(
+                    for: resolvedSession,
+                    availableSessions: SessionStore.shared.sessions
+                ).hops
+
+                do {
+                    try tunnelManager.startTunnel(
+                        id: tunnel.id,
+                        session: resolvedSession,
+                        password: pw,
+                        privateKeyPath: keyPath,
+                        sshpassPath: sshpassPath,
+                        jumpChain: jumpChain
+                    )
+                    statusFeedback = "已转发到本地 \(plan.localEndpointDisplay) → \(plan.remoteTargetHost):\(plan.remoteTargetPort)"
+                } catch {
+                    statusFeedback = error.localizedDescription
+                }
+            }
         } catch {
             statusFeedback = error.localizedDescription
         }
@@ -1134,10 +1211,20 @@ private struct ProcessRowView: View {
 
 private struct ListeningPortRowView: View {
     let item: ListeningPortItem
+    let matchedTunnel: SSHTunnel?
+    let tunnelState: SSHTunnelState
+    let browserURL: URL?
     let onCopyEndpoint: () -> Void
-    let onCreateTunnel: () -> Void
+    let onForwardToLocal: () -> Void
+    let onCopyLocalEndpoint: (String) -> Void
+    let onOpenBrowser: (URL) -> Void
+    let onStopTunnel: (UUID) -> Void
 
     @State private var isHovered = false
+
+    private var isTCPPort: Bool {
+        QuickPortForwardPlanner.supportsLocalForwarding(proto: item.proto)
+    }
 
     var body: some View {
         HStack(spacing: 8) {
@@ -1147,14 +1234,14 @@ private struct ListeningPortRowView: View {
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
                 .background(ApexStyle.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
-                .frame(width: 56, alignment: .leading)
+                .frame(width: 52, alignment: .leading)
 
             Text(item.endpointDisplay)
                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                 .foregroundColor(ApexStyle.primary)
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .frame(width: 170, alignment: .leading)
+                .frame(width: 154, alignment: .leading)
                 .help(item.endpointDisplay)
 
             HStack(spacing: 4) {
@@ -1166,13 +1253,13 @@ private struct ListeningPortRowView: View {
                     .foregroundColor(item.isPubliclyExposed ? ApexStyle.warning : ApexStyle.success)
                     .lineLimit(1)
             }
-            .frame(width: 96, alignment: .leading)
+            .frame(width: 88, alignment: .leading)
 
             Text(item.pid.map { "\($0)" } ?? "—")
                 .font(.system(size: 11, design: .monospaced))
                 .monospacedDigit()
                 .foregroundColor(ApexStyle.secondary)
-                .frame(width: 68, alignment: .leading)
+                .frame(width: 58, alignment: .leading)
 
             Text(item.processName.isEmpty ? "未知或内核进程" : item.processName)
                 .font(.system(size: 11, weight: .medium, design: .monospaced))
@@ -1181,17 +1268,75 @@ private struct ListeningPortRowView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 6) {
-                ApexActionButton("复制", tint: ApexStyle.secondary, size: .small) {
+                ApexIconButton(
+                    icon: "doc.on.doc",
+                    label: "复制监听地址与端口",
+                    size: 22,
+                    iconSize: 10
+                ) {
                     onCopyEndpoint()
                 }
-                .help("复制监听地址与端口")
 
-                ApexActionButton("转本地隧道", icon: "arrow.triangle.swap", tint: ApexStyle.accent, size: .small) {
-                    onCreateTunnel()
+                if !isTCPPort {
+                    Text("仅限 TCP")
+                        .font(.system(size: 10))
+                        .foregroundColor(ApexStyle.secondary.opacity(0.75))
+                } else if let tunnel = matchedTunnel, tunnelState.canStop {
+                    let badgeText = QuickPortForwardPlanner.formatLocalEndpointBadge(for: tunnel)
+                    Button {
+                        onCopyLocalEndpoint(badgeText)
+                    } label: {
+                        HStack(spacing: 4) {
+                            if tunnelState == .starting {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            } else {
+                                Circle()
+                                    .fill(ApexStyle.success)
+                                    .frame(width: 6, height: 6)
+                            }
+                            Text(badgeText)
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundColor(ApexStyle.success)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(ApexStyle.success.opacity(0.12), in: Capsule())
+                        .overlay(Capsule().stroke(ApexStyle.success.opacity(0.35), lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+                    .help("本地端口转发已激活（点击复制 \(badgeText)，右键可停止转发）")
+                    .contextMenu {
+                        Button("复制本地地址 \(badgeText)") {
+                            onCopyLocalEndpoint(badgeText)
+                        }
+                        if let url = browserURL, tunnelState.isRunning {
+                            Button("浏览器打开 (\(url.absoluteString))") {
+                                onOpenBrowser(url)
+                            }
+                        }
+                        Divider()
+                        Button("停止本地转发", role: .destructive) {
+                            onStopTunnel(tunnel.id)
+                        }
+                    }
+
+                    if tunnelState.isRunning, let url = browserURL {
+                        ApexActionButton("浏览器打开", icon: "safari", tint: ApexStyle.accent, size: .small) {
+                            onOpenBrowser(url)
+                        }
+                        .help("在默认浏览器中打开 \(url.absoluteString)")
+                    }
+                } else {
+                    ApexActionButton("转发到本地", icon: "arrow.triangle.swap", tint: ApexStyle.accent, size: .small) {
+                        onForwardToLocal()
+                    }
+                    .help("一键创建并启动指向该端口的本地转发隧道 (-L)")
                 }
-                .help("一键创建指向该端口的本地转发隧道 (-L)")
             }
-            .frame(width: 165, alignment: .trailing)
+            .frame(width: 246, alignment: .trailing)
         }
         .padding(.horizontal, ApexStyle.s4)
         .padding(.vertical, 6)

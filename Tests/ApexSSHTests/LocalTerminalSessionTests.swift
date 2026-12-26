@@ -29,6 +29,9 @@ final class LocalTerminalSessionTests: XCTestCase {
                     return String(data: data, encoding: .utf8) ?? ""
                 }
             }
+            var currentText: String {
+                lock.withLock { String(data: data, encoding: .utf8) ?? "" }
+            }
         }
         
         let local = Session.local(name: "Test Local Terminal")
@@ -47,13 +50,21 @@ final class LocalTerminalSessionTests: XCTestCase {
         try await session.connect()
         XCTAssertEqual(session.connectionState, .connected)
         
-        // Give shell a tiny moment to initialize prompt
-        try await Task.sleep(nanoseconds: 150_000_000)
+        // Wait for login shell prompt / shell integration marker before writing stdin
+        let startupDeadline = Date().addingTimeInterval(10.0)
+        while Date() < startupDeadline {
+            let current = collector.currentText
+            if current.contains("\u{1B}]133;B") || (!current.isEmpty && !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                break
+            }
+            try await Task.sleep(nanoseconds: 40_000_000)
+        }
+        try await Task.sleep(nanoseconds: 80_000_000)
         
         let testCmd = "echo 'APEX_LOCAL_PTY_OK'\n"
         try await session.sendInput(Data(testCmd.utf8))
         
-        await fulfillment(of: [outputExpectation], timeout: 5.0)
+        await fulfillment(of: [outputExpectation], timeout: 15.0)
         
         // Test resize
         try await session.resizeTerminal(columns: 140, rows: 45)

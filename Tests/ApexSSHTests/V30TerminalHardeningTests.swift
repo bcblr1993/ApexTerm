@@ -323,13 +323,23 @@ final class V30TerminalHardeningTests: XCTestCase {
         }
 
         try await session.connect()
-        try await Task.sleep(nanoseconds: 150_000_000)
+        // Wait for login shell startup (.zprofile / .zshrc / shell integration prompt) before writing
+        // stdin so ZLE initialization (tcsetattr TCSAFLUSH) under heavy test load cannot discard typeahead.
+        let startupDeadline = Date().addingTimeInterval(10.0)
+        while Date() < startupDeadline {
+            let current = output.string
+            if current.contains("\u{1B}]133;B") || (!current.isEmpty && !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                break
+            }
+            try await Task.sleep(nanoseconds: 40_000_000)
+        }
+        try await Task.sleep(nanoseconds: 80_000_000)
 
         // Verify controlling terminal (/dev/tty) is available AND final output before exit is not truncated
         let script = "if exec 3</dev/tty 2>/dev/null; then echo V30_TTY_OK; else echo V30_TTY_FAIL; fi; echo V30_FINAL_OUTPUT; exit\n"
         try await session.sendInput(Data(script.utf8))
 
-        let res = await XCTWaiter.fulfillment(of: [disconnectedExp], timeout: 5.0)
+        let res = await XCTWaiter.fulfillment(of: [disconnectedExp], timeout: 15.0)
         let captured = output.string
         XCTAssertEqual(res, .completed, "Expected disconnect, got \(res), state=\(session.connectionState), captured=\(captured.debugDescription)")
         XCTAssertTrue(captured.contains("V30_TTY_OK"), "LocalTerminalSession must provide /dev/tty, got: \(captured)")

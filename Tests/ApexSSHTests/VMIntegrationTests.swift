@@ -372,8 +372,16 @@ final class VMIntegrationTests: XCTestCase {
             return Set(pids.prefix(max(0, Int(count))).filter { $0 > 0 })
         }
         let before = children()
-        let client = NativeSSHSession(session: vmSession)
-        try await client.connect()
+        var client = NativeSSHSession(session: vmSession)
+        do {
+            try await client.connect()
+        } catch {
+            // Retry once if Tart vmnet NAT / guest sshd MaxStartups drops a back-to-back handshake
+            await client.disconnect()
+            try await Task.sleep(nanoseconds: 400_000_000)
+            client = NativeSSHSession(session: vmSession)
+            try await client.connect()
+        }
         let ptyChildren = children().subtracting(before)
         XCTAssertFalse(ptyChildren.isEmpty, "The real PTY must spawn a child before validating cleanup")
         await client.disconnect()

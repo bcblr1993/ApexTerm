@@ -20,8 +20,7 @@ final class V36CoreSecurityAndFeaturesTests: XCTestCase {
 
     private func withIsolatedDefaults(_ body: (UserDefaults, String) throws -> Void) throws {
         let suite = "com.apexterm.tests.v36.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { TestUserDefaultsCleanup.cleanup(suiteName: suite, defaults: defaults) }
+        let defaults = InMemoryTestUserDefaults()
         try body(defaults, suite)
     }
 

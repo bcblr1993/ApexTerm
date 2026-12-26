@@ -508,7 +508,7 @@ final class CodeReviewRegressionTests: XCTestCase {
     // MARK: - TC-REV-26: Enhanced keep-alive setting dynamically controls NativeSSHSession keep-alive
     func testEnhancedKeepAliveSettingControlsNativeSSHSession() {
         let suiteName = "com.apexterm.tests.keepalive.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryTestUserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomainAndPlist(forName: suiteName) }
 
         XCTAssertTrue(NativeSSHSession.isEnhancedKeepAliveEnabled(defaults: defaults), "Enhanced keep-alive must default to true")

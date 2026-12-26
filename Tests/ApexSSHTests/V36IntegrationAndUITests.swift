@@ -307,7 +307,7 @@ final class V36IntegrationAndUITests: XCTestCase {
     @MainActor
     func testStartupRemotePathPruningAndApexLogSanitization() throws {
         let suiteName = "com.apexterm.tests.v36.prune.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let defaults = try XCTUnwrap(InMemoryTestUserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomainAndPlist(forName: suiteName) }
 
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("V36Prune_\(UUID().uuidString)")

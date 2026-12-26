@@ -19,7 +19,7 @@ final class V37SFTPQuickLookAndCompareTests: XCTestCase {
         try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
 
         defaultsSuiteName = "com.apexterm.tests.v37.sftp.\(UUID().uuidString)"
-        testDefaults = UserDefaults(suiteName: defaultsSuiteName)
+        testDefaults = InMemoryTestUserDefaults(suiteName: defaultsSuiteName)
     }
 
     override func tearDown() {

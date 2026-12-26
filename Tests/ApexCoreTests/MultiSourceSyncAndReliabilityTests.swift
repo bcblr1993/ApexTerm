@@ -123,6 +123,7 @@ private final class ControlledCloudBackend: CloudStorageBackend, @unchecked Send
     private var storedData: Data?
     private var _readCount = 0
     private var _writeCount = 0
+    private var _inFlightWrites = 0
     private var _corruptedBackups: [Data] = []
     var writeDelayNanos: UInt64 = 0
     var shouldFailWrite: Bool = false
@@ -138,6 +139,10 @@ private final class ControlledCloudBackend: CloudStorageBackend, @unchecked Send
 
     var writeCount: Int {
         lock.lock(); defer { lock.unlock() }; return _writeCount
+    }
+
+    var inFlightWrites: Int {
+        lock.lock(); defer { lock.unlock() }; return _inFlightWrites
     }
 
     var currentData: Data? {
@@ -175,6 +180,8 @@ private final class ControlledCloudBackend: CloudStorageBackend, @unchecked Send
     }
 
     func writePayloadDataAsync(_ data: Data) async throws {
+        lock.withLock { _inFlightWrites += 1 }
+        defer { lock.withLock { _inFlightWrites -= 1 } }
         if writeDelayNanos > 0 {
             try? await Task.sleep(nanoseconds: writeDelayNanos)
         }
@@ -360,7 +367,7 @@ final class MultiSourceSyncAndReliabilityTests: XCTestCase {
     func testTC02_ConcurrentSyncRequestsSerializeAndCoalesceWithoutDropping() async throws {
         try await withIsolatedDefaults { defaults, _ in
             let backend = ControlledCloudBackend()
-            backend.writeDelayNanos = 80_000_000 // 80ms
+            backend.writeDelayNanos = 250_000_000 // 250ms window so concurrent callers reliably coalesce under CI load
 
             let store = SessionStore(baseDirectory: tempDir.appendingPathComponent("CoalesceStore"))
             store.addSession(Session(name: "Initial-Host", host: "10.0.0.1", username: "ops"))
@@ -373,7 +380,10 @@ final class MultiSourceSyncAndReliabilityTests: XCTestCase {
             )
 
             let t1 = Task { try await manager.syncNow() }
-            try await Task.sleep(nanoseconds: 15_000_000)
+            let enterDeadline = Date().addingTimeInterval(3.0)
+            while Date() < enterDeadline && backend.inFlightWrites == 0 {
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
 
             // Add another session while sync #1 is in flight and trigger 3 concurrent sync requests
             store.addSession(Session(name: "Queued-Host", host: "10.0.0.2", username: "ops"))

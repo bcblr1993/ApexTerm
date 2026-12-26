@@ -46,7 +46,7 @@ final class DesktopNotificationTests: XCTestCase {
 
     private func makeIsolatedDefaults() -> (UserDefaults, String) {
         let suite = "com.apexterm.tests.desktop-notify.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
+        let defaults = InMemoryTestUserDefaults(suiteName: suite)!
         defaults.removePersistentDomainAndPlist(forName: suite)
         return (defaults, suite)
     }

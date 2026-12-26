@@ -42,7 +42,7 @@ final class AppLockAndSecurityGateTests: XCTestCase {
 
     private func makeIsolatedDefaults() -> (defaults: UserDefaults, suiteName: String) {
         let suiteName = "com.apexterm.tests.applock.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryTestUserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomainAndPlist(forName: suiteName)
         return (defaults, suiteName)
     }

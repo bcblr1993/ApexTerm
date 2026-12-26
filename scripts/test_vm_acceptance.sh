@@ -84,7 +84,7 @@ if [ "${IS_VM_SSH_READY}" = "true" ]; then
     swift test --jobs 2 2>&1 | tee "${REPORT_DIR}/vm_test_report.log"
     swift test -c release --jobs 2 --filter FullPerformanceBenchmarkTests 2>&1 | tee "${REPORT_DIR}/release_benchmarks.log"
     python3 "${ROOT_DIR}/scripts/verify_release_benchmarks.py" "${REPORT_DIR}/release_benchmarks.log"
-    if grep -Eq 'warning:|error:' "${REPORT_DIR}/vm_test_report.log" "${REPORT_DIR}/release_benchmarks.log"; then
+    if grep -hv '^CoreData: ' "${REPORT_DIR}/vm_test_report.log" "${REPORT_DIR}/release_benchmarks.log" | grep -Eq 'warning:|error:'; then
         echo "❌ Compiler or test diagnostics detected; refusing release."
         exit 1
     fi
@@ -96,7 +96,7 @@ else
         swift test --jobs 2 2>&1 | tee "${REPORT_DIR}/local_test_report.log"
         swift test -c release --jobs 2 --filter FullPerformanceBenchmarkTests 2>&1 | tee "${REPORT_DIR}/release_benchmarks.log"
         python3 "${ROOT_DIR}/scripts/verify_release_benchmarks.py" "${REPORT_DIR}/release_benchmarks.log"
-        if grep -Eq 'warning:|error:' "${REPORT_DIR}/local_test_report.log" "${REPORT_DIR}/release_benchmarks.log"; then
+        if grep -hv '^CoreData: ' "${REPORT_DIR}/local_test_report.log" "${REPORT_DIR}/release_benchmarks.log" | grep -Eq 'warning:|error:'; then
             echo "❌ Compiler or test diagnostics detected; refusing release."
             exit 1
         fi

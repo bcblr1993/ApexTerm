@@ -84,7 +84,7 @@ final class V30CoreSecurityTests: XCTestCase {
 
     private func makeIsolatedDefaults(prefix: String = "v30") -> (defaults: UserDefaults, suite: String) {
         let suite = "com.apexterm.tests.\(prefix).\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
+        let defaults = InMemoryTestUserDefaults(suiteName: suite)!
         defaults.removePersistentDomainAndPlist(forName: suite)
         return (defaults, suite)
     }

@@ -238,6 +238,15 @@ if ! grep -Fq "V37MenuBarAndLocalShellTests' passed" "${REPORT_DIR}/v37_menubar_
     exit 1
 fi
 
+echo "🧪 [Release Regression RG-21] Verifying v1.38.0 VT220/xterm Completeness, Prompt Marks Navigation, Dynamic Title & Command Block Inspector Gate..."
+swift test --jobs 2 --filter "V38VTCompletenessAndPromptNavTests|V38TerminalTitleAndOutputFilterTests" \
+    2>&1 | tee "${REPORT_DIR}/v38_vt_title_inspector_regression.log"
+if ! grep -Fq "V38VTCompletenessAndPromptNavTests' passed" "${REPORT_DIR}/v38_vt_title_inspector_regression.log" || \
+   ! grep -Fq "V38TerminalTitleAndOutputFilterTests' passed" "${REPORT_DIR}/v38_vt_title_inspector_regression.log"; then
+    echo "❌ Required v1.38.0 VT220/xterm Completeness, Dynamic Title & Command Block Inspector regression (RG-21) did not pass."
+    exit 1
+fi
+
 echo "======================================================="
 echo "🎉 [Tart VM Gate] Quality Gate Cleared! Ready for Release Build."
 echo "======================================================="

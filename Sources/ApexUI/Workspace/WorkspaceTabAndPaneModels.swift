@@ -358,6 +358,7 @@ public final class TerminalPaneItem: Identifiable, ObservableObject {
         ringBuffer.onDesktopNotification = nil
         ringBuffer.onTriggerSendResponse = nil
         ringBuffer.onTerminalQueryResponse = nil
+        ringBuffer.onWindowTitleChanged = nil
         ringBuffer.isTriggerAutoResponseEnabled = nil
         ringBuffer.shellIntegration.onCommandCompleted = nil
         pendingOSC52Request = nil
@@ -422,6 +423,19 @@ public final class TerminalPaneItem: Identifiable, ObservableObject {
         ringBuffer.onOSC52WriteRequest = { [weak self] request in
             Task { @MainActor [weak self] in
                 self?.handleOSC52WriteRequest(request)
+            }
+        }
+        ringBuffer.onWindowTitleChanged = { [weak self] newTitle in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    guard let self, !self.isTornDown else { return }
+                    self.dynamicTerminalTitle = newTitle
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isTornDown else { return }
+                    self.dynamicTerminalTitle = newTitle
+                }
             }
         }
         ringBuffer.onTerminalQueryResponse = { [weak self] response in

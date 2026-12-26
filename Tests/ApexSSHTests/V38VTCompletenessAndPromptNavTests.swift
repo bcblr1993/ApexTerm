@@ -3,6 +3,7 @@ import AppKit
 @testable import ApexCore
 @testable import ApexSSH
 @testable import ApexTerminal
+@testable import ApexUI
 
 /// v1.38.0 VT220/xterm Protocol Completeness & Prompt Mark Navigation TDD Suite.
 /// Covers:
@@ -529,5 +530,53 @@ final class V38VTCompletenessAndPromptNavTests: XCTestCase {
         activeScroll.tearDown()
         inactiveScroll.tearDown()
         window.contentView = nil
+    }
+
+    // MARK: - 8. TerminalPaneItem <-> RingBuffer Dynamic Title Integration & Teardown
+
+    @MainActor
+    func testV38_TerminalPaneItem_BindsRingBufferWindowTitleCallbackAndClearsOnTearDown() async {
+        let session = Session(
+            name: "prod-gateway",
+            host: "198.51.100.42",
+            port: 22,
+            username: "ops",
+            authMethod: .agent
+        )
+        let mockClient = MockSSHSession(session: session)
+        let pane = TerminalPaneItem(
+            session: session,
+            sshClient: mockClient,
+            title: session.name
+        )
+
+        XCTAssertNil(pane.dynamicTerminalTitle)
+
+        // Duplicate session name is suppressed automatically
+        pane.ringBuffer.appendStream("\u{1B}]2;prod-gateway\u{07}")
+        XCTAssertNil(pane.dynamicTerminalTitle)
+
+        // Distinct OSC 2 title from main thread updates dynamicTerminalTitle immediately
+        pane.ringBuffer.appendStream("\u{1B}]2;ops@prod-gateway: /etc/nginx\u{07}")
+        XCTAssertEqual(pane.dynamicTerminalTitle, "ops@prod-gateway: /etc/nginx")
+
+        // Background PTY output thread updates dynamicTerminalTitle via @MainActor dispatch
+        await Task.detached { [ringBuffer = pane.ringBuffer] in
+            ringBuffer.appendData(Data("\u{1B}]0;htop — load 0.42\u{07}".utf8))
+            ringBuffer.finishStream()
+        }.value
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(pane.dynamicTerminalTitle, "htop — load 0.42")
+
+        // RIS (ESC c) resets title to nil
+        pane.ringBuffer.appendStream("\u{1B}c")
+        XCTAssertNil(pane.dynamicTerminalTitle)
+
+        // Re-populate then verify tearDown() clears dynamicTerminalTitle and detaches callback
+        pane.ringBuffer.appendStream("\u{1B}]2;vim /etc/hosts\u{07}")
+        XCTAssertEqual(pane.dynamicTerminalTitle, "vim /etc/hosts")
+        pane.tearDown()
+        XCTAssertNil(pane.dynamicTerminalTitle)
+        XCTAssertNil(pane.ringBuffer.onWindowTitleChanged)
     }
 }

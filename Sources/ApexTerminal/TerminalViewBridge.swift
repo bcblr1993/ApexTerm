@@ -902,13 +902,6 @@ public final class NativeTerminalScrollView: NSScrollView {
     }
 }
 
-public extension Notification.Name {
-    @_disfavoredOverload
-    static var aetherTermJumpPreviousPrompt: Notification.Name { Notification.Name("aetherTermJumpPreviousPrompt") }
-    @_disfavoredOverload
-    static var aetherTermJumpNextPrompt: Notification.Name { Notification.Name("aetherTermJumpNextPrompt") }
-}
-
 /// Native Terminal View with full macOS Chinese IME (拼音/五笔) support and incremental 120Hz rendering
 @MainActor
 public final class NativeTerminalView: NSTextView {

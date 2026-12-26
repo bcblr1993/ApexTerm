@@ -333,7 +333,7 @@
 
 ### 模块 18：主流终端 VT100/VT220/xterm/Ghostty/iTerm2 合规矩阵 (Mainstream VT Conformance Matrix)
 
-> **引擎能力边界说明**：当前 `TerminalRingBuffer` 已完整实现 DEC 私有模式 `1, 25, 47, 1000, 1002, 1003, 1006, 1047, 1049, 2004, 2026`、DECSTBM、SGR 冒号子参数、OSC `0/2/7/8/9/52/133/777/1337` 及控制串隔离；`?1004` Focus Reporting、`?6` DECOM、`?7` DECAWM 禁用与可编程制表位 (`ESC H`/`CSI g`) 尚未在引擎中启用，用例严格对齐已实现能力。
+> **引擎能力边界说明**：当前 `TerminalRingBuffer` 已完整实现 DEC 私有模式 `1, 6 (DECOM), 7 (DECAWM), 25, 47, 1000, 1002, 1003, 1004 (Focus Reporting), 1006, 1047, 1049, 2004, 2026`、可编程水平制表位 (`HTS` `ESC H` / `TBC` `CSI 0/3 g` / `CHT` `CSI I` / `CBT` `CSI Z`)、`DECSTR` (`CSI ! p`) 软复位与 `RIS` (`ESC c`) 全复位、DECSTBM、SGR 冒号子参数、OSC `0/2/7/8/9/52/133/777/1337`（含 `OSC 0/2` 动态窗口标题实时跟踪回调）及控制串隔离，全面对齐 VT100/VT220/xterm/Ghostty/iTerm2 规范。
 
 | 用例 ID | 场景描述 | 优先级 | 测试步骤 / 验证方法 | 预期结果 | 自动化覆盖 / 状态 |
 | :--- | :--- | :---: | :--- | :--- | :--- |
@@ -408,6 +408,7 @@
 | **TC-LIVE-12** | 批量执行 (`Snippet` 插值 + 聚类 + CSV/Markdown 导出) 与 Docker/K8s/ZMODEM 能力探测 | P0 | 运行带 `{{token}}`/`{{date}}` 的批量命令并验证聚类与导出，无损探测远端容器、`kubectl` 与 `sz`/`rz` | 批量执行、聚类与报告导出全通，可选工具缺失时不误报失败 | `LiveServerComprehensiveE2ETests.testTC_LIVE_12_BatchOps_QuickCommands_And_OptionalDockerK8sZmodem` |
 | **TC-LIVE-13** | 自定义 SFTP 多源云同步实机连通测试、推拉与并发 Smart Merge 闭环 | P0 | 使用 `SFTPSyncBackend` 指向 `/tmp/aetherterm_live_e2e_<UUID>/cloud_vault.json` 执行 `testConnection()`、Device A 推送与 `chmod 600` 校验、Device B 拉取、双端并发修改 + 本地 `proxyCommand` 保留 + `.bak` 原子备份与 `defer` 清理 | 双端数据零丢失，本地 `proxyCommand` 不泄漏云端且双端各自保留，远端主文件与 `.bak` 均为 `600` 权限，退出后临时目录彻底清除 | `LiveServerComprehensiveE2ETests.testTC_LIVE_13_CustomSFTPCloudSync_RealServerPushPullMergeRoundtrip` |
 | **TC-LIVE-14** | SFTP 实机目录差异对比 (`SFTPDirectoryComparator`) 与非破坏性选择同步闭环 | P0 | 在本地与远端 `/tmp/aetherterm_live_e2e_<UUID>` 构造 `.onlyLocal`、`.onlyRemote`、`.modified`（本地较新/远端较新）与 `.identical` 文件集，执行 `SFTPFolderCompareViewModel` + `TransferManager` 选择性双向上传下载同步并二次对比 | 首次对比精准分类全部 4 类状态且跳过 `.identical`；同步后二次对比 `differenceCount == 0`、5 项全为 `.identical`、文件内容与时间戳对齐且零 `.aetherpart`/临时目录残留 | `LiveServerComprehensiveE2ETests.testTC_LIVE_14_SFTPDirectoryCompareAndSelectiveSyncRoundtrip` |
+| **TC-LIVE-15** | 实机 PTY VT220/xterm 完备协议、`OSC 2` 动态标题、`DEC ?1004`/`?7`/`?6`、可编程制表位与 `OSC 133` 命令块排障报告闭环 | P0 | 经真实远程 SSH PTY 输出 `OSC 2` 标题、`?1004h`、`?7l` 右边界覆写、`HTS`/`TBC`/`CHT`/`CBT` 自定义制表位、`DECSTBM`+`?6h` 相对寻址与钳制、`DECSTR` 软复位，以及成功/失败 `OSC 133` 命令块与含 Bearer 凭据输出 | `TerminalPaneItem.dynamicTerminalTitle` 实时同步；焦点上报、不自动换行、原点模式与自定义制表位逐列精确；`CommandBlockInspectorModel` 精准筛选失败块且导出的排障 Markdown 自动脱敏 Bearer 密钥 | `LiveServerComprehensiveE2ETests.testTC_LIVE_15_VT220Completeness_OSCWindowTitle_FocusAndCommandInspector` |
 
 ---
 
@@ -437,6 +438,20 @@
 | **TC-V37-SFTP-04~05** | `SFTPFolderCompareViewModel` 本地读取、行级勾选切换与 `TransferManager` 批量同步入队 | P0 | 加载真实本地目录与远端列表，切换方向预设与单行动作，执行 `enqueueSelectedTransfers` | 仅入队所选上传/下载项，批次完成后准确回调快照并自动复位 `isSyncing` | `V37SFTPQuickLookAndCompareTests.testTC_V37_SFTP_04` ~ `05` |
 | **TC-V37-SFTP-06** | `SFTPQuickLookController` 原生空格预览护栏、会话级 `0o700` 缓存防穿越与断开自动清理 | P0 | 校验文件夹/断链/>15MB 体积上限拦截、`../` 与反斜杠文件名净化、焦点在重命名/路径栏/搜索框时抑制 `Space` 误触，以及会话断开自动清理缓存目录 | 仅常规安全文件进入 Quick Look，缓存权限严格 `0700` 且断开即刻清除零残留 | `V37SFTPQuickLookAndCompareTests.testTC_V37_SFTP_06` |
 | **TC-V37-SFTP-07~08** | `SFTPItem.parseDirectoryListing` 零正则单遍 UTF-8 扫描兼容矩阵与万级条目 `<15ms` 基准 | P0 | 校验 GNU epoch/ISO/BSD 3 段日期、前导空格文件名、CRLF、中文、含空格软链与特殊权限位 (`suid`/`sgid`/`sticky`)，并在 Debug 下解析 10,000 条 `ls -la` 输出 | 全格式逐字段精确对齐，10,000 条目录列表 Debug 解析稳定 `< 15ms`（实测 ~6ms） | `V37SFTPQuickLookAndCompareTests.testTC_V37_SFTP_07` ~ `08` |
+
+---
+
+### 模块 25：VT220/xterm 协议完备性、提示符快捷巡航、动态终端标题与命令块排障矩阵 (v1.38.0 VT220/xterm Completeness, Prompt Marks Navigation, Dynamic Title & Command Block Inspector Matrix)
+
+| 用例 ID | 场景描述 | 优先级 | 测试步骤 / 验证方法 | 预期结果 | 自动化覆盖 / 状态 |
+| :--- | :--- | :---: | :--- | :--- | :--- |
+| **TC-V38-VT-01** | `DEC ?1004` Focus In/Out 焦点报告、去重防抖与多窗格焦点隔离 | P0 | 单字节分片输入 `\e[?1000;1004;1006h`，校验 `encodeFocusEvent`、`DECSTR`/`RIS` 复位，以及双窗格切换第一响应者与窗口激活/失焦事件 | 仅当前聚焦且开启 `?1004h` 的窗格在状态变化时单次发送 `\e[I`/`\e[O`，兄弟窗格与重复通知零误报 | `V38VTCompletenessAndPromptNavTests.testV38_DEC1004_*`, `testV38_NativeTerminalView_FocusReportingDeduplicationAndPaneIsolation` |
+| **TC-V38-VT-02** | `DEC ?7` (`DECAWM`) 自动换行开关、右边界覆写与双宽 CJK 字形保护 | P0 | 在普通与备用屏关闭 `?7l` 后持续向行尾输出 ASCII 与中文双宽字符、测试挂起换行取消及 `?7h`/`DECSTR`/`RIS` 恢复 | `?7l` 下光标钳制于 `cols - 1` 原地覆写且半覆盖宽字符干净清除不越界，恢复 `?7h` 后正常软换行 | `V38VTCompletenessAndPromptNavTests.testV38_DEC7_DECAWM_*` |
+| **TC-V38-VT-03** | `DEC ?6` (`DECOM`) 原点模式与 `DECSTBM` 滚动区相对定位及钳制 | P0 | 设置 `3;7r` 滚动区并开启 `?6h`，测试自动归位 `(scrollTop, 0)`、`CUP`/`HVP`/`VPA` 相对行号与越界钳制、动态更新 `DECSTBM` 及 `?6l` 恢复 | `?6h` 下所有绝对行寻址均相对于 `scrollTop` 且严格钳制在滚动区内，绝不污染区外页眉页脚 | `V38VTCompletenessAndPromptNavTests.testV38_DEC6_DECOM_*` |
+| **TC-V38-VT-04** | 零堆分配位图可编程水平制表位 (`HTS`/`TBC`/`CHT`/`CBT`) 与 `>512` 列扩容 | P0 | 执行 `CSI 3 g` 全清、`ESC H` 自定义设位、`CSI 0 g` 单点清除、`CSI Ps I`/`CSI Ps Z` 前后多跳与缩放至 `600` 列超宽视口 | `≤512` 列内联 `UInt64×8` 位图零堆分配，超宽扩容保留自定义位并无缝延伸 8 列默认制表位，`RIS` 还原默认 8 列间隔 | `V38VTCompletenessAndPromptNavTests.testV38_ProgrammableTabStops_*` |
+| **TC-V38-VT-05** | `OSC 0` / `OSC 2` 动态窗口标题无锁回调、控制符/Bidi 净化与 `TerminalPaneItem` 联动 | P0 | 逐字节分片输入 BEL/ST 结尾的 `OSC 0/2`（含 CJK/Emoji、C0/C1/Bidi 欺骗字符与 `>256` 超长串），校验 `OSC 1` 隔离、空标题清空、`RIS` 复位、与会话名重复抑制及偏好开关 | 彻底剥离 ANSI/控制符/Bidi 覆盖并限制上限，与会话/标签同名时自动隐藏避免冗余，关闭开关或 `tearDown()` 即刻归零 | `V38VTCompletenessAndPromptNavTests.testV38_OSC0_And_OSC2_*`, `V38TerminalTitleAndOutputFilterTests` |
+| **TC-V38-NAV-01** | iTerm2 风格 `OSC 133` 提示符上下巡航 (`⌘↑` / `⌘↓`)、备用屏直通与行首瞬态高亮 | P0 | 在多段命令历史中触发 `⌘↑`/`⌘↓` 及菜单通知 `.aetherTermJumpPreviousPrompt`/`.aetherTermJumpNextPrompt`，验证备用屏 (`?1049h`) 按键直通、应用锁拦截与可编辑输入框透传 | 普通屏精准在 `OSC 133` 提示符行间上下跳转并渲染瞬态视觉标记，备用屏 TUI、锁定态与文本输入框零冲突 | `V38VTCompletenessAndPromptNavTests.testV38_PromptMarksNavigation_*`, `V38TerminalTitleAndOutputFilterTests` |
+| **TC-V38-CMD-01** | `CommandBlockInspectorModel` 失败筛选、跨输出检索、收藏持久化与排障 Markdown 脱敏导出 | P0 | 在命令面板 `!` 模式切换 `全部 / 仅失败 / 已收藏`，检索命令+目录+输出预览关键词，收藏命令并导出含反引号代码块与 Bearer/密码输出的排障 Markdown | `.failedOnly` 精准隔离非零退出码（排除 `0` 与运行中），自适应扩展围栏防代码块逃逸，自动调用 `SessionLogRedactor` 脱敏敏感凭据 | `V38TerminalTitleAndOutputFilterTests`, `LiveServerComprehensiveE2ETests.testTC_LIVE_15_*` |
 
 ---
 

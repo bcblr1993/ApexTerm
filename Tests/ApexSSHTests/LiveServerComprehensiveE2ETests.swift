@@ -8,7 +8,7 @@ import Darwin
 @testable import ApexTerminal
 @testable import ApexUI
 
-/// Comprehensive 14-scenario live remote SSH server E2E test matrix (`TC-LIVE-01` .. `TC-LIVE-14`).
+/// Comprehensive 15-scenario live remote SSH server E2E test matrix (`TC-LIVE-01` .. `TC-LIVE-15`).
 ///
 /// Zero-hardcoding security contract:
 /// - Reads target configuration strictly from `ProcessInfo.processInfo.environment`:
@@ -1346,6 +1346,189 @@ final class LiveServerComprehensiveE2ETests: XCTestCase {
         try FileManager.default.removeItem(at: localDir)
         XCTAssertFalse(FileManager.default.fileExists(atPath: localDir.path))
 
+        await client.disconnect()
+    }
+
+    // MARK: - TC-LIVE-15: VT220/xterm Completeness, Dynamic OSC Window Title, Focus Reporting & Command Block Inspector
+
+    @MainActor
+    func testTC_LIVE_15_VT220Completeness_OSCWindowTitle_FocusAndCommandInspector() async throws {
+        let config = try requireLiveConfig()
+        let session = config.makeSession(name: "live-v38-vt220-pane")
+        let client = config.makeClient(name: "live-v38-vt220-pane")
+        client.setShellIntegrationEnabled(false)
+        let pane = TerminalPaneItem(
+            session: session,
+            sshClient: client,
+            title: session.name,
+            initialState: .connecting(step: "正在连接")
+        )
+        let token = String(UUID().uuidString.prefix(8))
+
+        try await client.connect()
+        defer {
+            pane.tearDown()
+            Task { await client.disconnect() }
+        }
+
+        // Fixed 24x10 viewport for deterministic DECAWM, DECOM/DECSTBM, and programmable tab-stop verification
+        pane.ringBuffer.setDimensions(columns: 24, rows: 10)
+        try await client.resizeTerminal(columns: 24, rows: 10)
+
+        let parser = VTParser()
+        func plainLine(_ raw: String) -> String {
+            raw.contains("\u{1B}") ? parser.parseANSI(raw).map(\.text).joined() : raw
+        }
+
+        // Disable remote input echo and prompt escape noise so PTY output is 100% controlled
+        let bootstrapCmd = "stty -echo; PS1=''; PROMPT_COMMAND=''; printf 'READY_V38_\(token)\\n'\r"
+        try await client.sendInput(Data(bootstrapCmd.utf8))
+        let ready = try await waitUntil(timeout: .seconds(10)) {
+            pane.ringBuffer.exportTranscript(includeANSI: false).contains("READY_V38_\(token)")
+        }
+        XCTAssertTrue(ready, "Expected remote shell bootstrap marker READY_V38_\(token)")
+
+        // Phase 1: Over real remote SSH PTY, enter alt-screen, emit OSC 2 dynamic title, enable DEC ?1004,
+        // disable DECAWM (?7l), configure HTS/TBC/CHT/CBT tab stops, enable DECSTBM + DECOM (?6h),
+        // and pause on `IFS= read -r _` so we inspect exact live buffer + pane state before soft reset.
+        let expectedTitle = "AetherLive-集群-\(token)"
+        let phase1And2Script = [
+            "printf '\\033[?1049h\\033[2J'",
+            "printf '\\033]2;\(expectedTitle)\\007'",
+            "printf '\\033[?1004h'",
+            // Row 1 (0-based 0): DECAWM off (?7l) overwrites rightmost column 23 in-place with 'Y'
+            "printf '\\033[?7l\\033[1;1H123456789012345678901234XY'",
+            // Row 2 (0-based 1): Clear all stops (3g), set HTS at 1-based cols 5, 11, 17, 21 (0-based 4, 10, 16, 20),
+            // clear col 11 (0g), then exercise \\t -> 4 ('B'), CHT (\\033[I) -> 16 ('C'), and CBT from col 23 (\\033[Z) -> 20 ('D')
+            "printf '\\033[3g\\033[2;5H\\033H\\033[2;11H\\033H\\033[2;17H\\033H\\033[2;21H\\033H'",
+            "printf '\\033[2;11H\\033[0g\\033[2;1HA\\tB\\033[IC\\033[2;23H\\033[ZD'",
+            // Rows 4..7 (0-based 3..6): DECSTBM (4;7r) + DECOM (?6h) relative CUP homing & bottom clamping
+            "printf '\\033[4;7r\\033[?6h\\033[1;3HORIG_TOP\\033[99;2HORIG_CLAMP'",
+            "IFS= read -r _",
+            // Phase 2: DECSTR (!p) soft reset + exit alt-screen (?1049l), verify normal auto-wrap restored,
+            // and emit two real OSC 133 command blocks (1 success exit 0, 1 failure exit 23 with synthetic Bearer token)
+            "printf '\\033[!p\\033[?1049l'",
+            "printf '123456789012345678901234WRAP\\n'",
+            "printf '\\033]7;file://live-node/var/log\\007'",
+            "printf '\\033]133;A\\007$ \\033]133;B\\007uptime -p\\n\\033]133;C;uptime -p\\007up 42 days\\n\\033]133;D;0\\007'",
+            "printf '\\033]133;A\\007$ \\033]133;B\\007curl -fsSL https://198.51.100.25/healthz\\n\\033]133;C;curl -fsSL https://198.51.100.25/healthz\\007'",
+            "printf 'HTTP 502 Bad Gateway (Authorization: Bearer live_v38_secret_998877)\\n\\033]133;D;23\\007'",
+            "printf 'DONE_V38_\(token)\\n'"
+        ].joined(separator: "; ")
+
+        try await client.sendInput(Data((phase1And2Script + "\r").utf8))
+
+        let phase1Ready = try await waitUntil(timeout: .seconds(10)) {
+            let lines = (pane.ringBuffer.screenLines ?? []).map(plainLine)
+            return pane.dynamicTerminalTitle == expectedTitle
+                && lines.contains(where: { $0.contains("ORIG_CLAMP") })
+        }
+        XCTAssertTrue(phase1Ready, "Expected Phase 1 alt-screen VT220 state & OSC 2 dynamic title to arrive over live SSH PTY")
+
+        // Verify OSC 2 -> ringBuffer.onWindowTitleChanged -> @MainActor pane.dynamicTerminalTitle wiring
+        XCTAssertEqual(pane.ringBuffer.windowTitle, expectedTitle)
+        XCTAssertEqual(pane.dynamicTerminalTitle, expectedTitle)
+        XCTAssertEqual(pane.effectiveDynamicTerminalTitle(isEnabled: true), expectedTitle)
+        XCTAssertNil(pane.effectiveDynamicTerminalTitle(isEnabled: false))
+
+        // Verify DEC ?1004 Focus Reporting state & focus escape encoding
+        XCTAssertTrue(pane.ringBuffer.isFocusReportingEnabled)
+        XCTAssertEqual(pane.ringBuffer.encodeFocusEvent(focused: true), Data("\u{1B}[I".utf8))
+        XCTAssertEqual(pane.ringBuffer.encodeFocusEvent(focused: false), Data("\u{1B}[O".utf8))
+
+        // Verify DEC ?7 (DECAWM off) & DEC ?6 (DECOM) + programmable HTS/TBC/CHT/CBT tab stops on live alt-screen
+        XCTAssertFalse(pane.ringBuffer.isAutoWrapEnabled)
+        XCTAssertTrue(pane.ringBuffer.isOriginModeEnabled)
+
+        let altLines = (pane.ringBuffer.screenLines ?? []).map(plainLine)
+        XCTAssertEqual(altLines.count, 10)
+        XCTAssertEqual(altLines[0], "12345678901234567890123Y", "DECAWM (?7l) must overwrite col 23 in-place without wrapping")
+
+        let row1Chars = Array(altLines[1])
+        XCTAssertGreaterThanOrEqual(row1Chars.count, 21, "Unexpected tab-stop row: '\(altLines[1])'")
+        if row1Chars.count >= 21 {
+            XCTAssertEqual(row1Chars[0], "A")
+            XCTAssertEqual(row1Chars[4], "B", "Tab must land on HTS stop at col 4")
+            XCTAssertEqual(row1Chars[16], "C", "CHT must skip TBC-cleared col 10 and land on col 16")
+            XCTAssertEqual(row1Chars[20], "D", "CBT from col 22 must step backward to HTS stop at col 20")
+        }
+
+        XCTAssertEqual(altLines[3], "  ORIG_TOP", "DECOM (?6h) row 1 col 3 must address (scrollTop=3, col=2)")
+        XCTAssertEqual(altLines[6], " ORIG_CLAMP", "DECOM (?6h) row 99 col 2 must clamp to scrollBottom=6, col=1")
+        XCTAssertEqual(altLines[7], "")
+        XCTAssertEqual(altLines[9], "")
+
+        // Release Phase 2 (`DECSTR` + exit alt-screen + DECAWM restored + OSC 133 command blocks)
+        try await client.sendInput(Data("go\n".utf8))
+
+        let phase2Done = try await waitUntil(timeout: .seconds(10)) {
+            pane.ringBuffer.exportTranscript(includeANSI: false).contains("DONE_V38_\(token)")
+                && pane.ringBuffer.shellIntegration.allRecords().count >= 2
+        }
+        XCTAssertTrue(phase2Done, "Expected Phase 2 DECSTR reset & OSC 133 command blocks to complete")
+
+        // Verify DECSTR (!p) + ?1049l restored normal modes & soft-wrapping
+        XCTAssertFalse(pane.ringBuffer.isInAlternateScreen)
+        XCTAssertFalse(pane.ringBuffer.isFocusReportingEnabled)
+        XCTAssertNil(pane.ringBuffer.encodeFocusEvent(focused: true))
+        XCTAssertTrue(pane.ringBuffer.isAutoWrapEnabled)
+        XCTAssertFalse(pane.ringBuffer.isOriginModeEnabled)
+
+        let normalTranscript = pane.ringBuffer.exportTranscript(includeANSI: false)
+        XCTAssertTrue(normalTranscript.contains("123456789012345678901234WRAP"), "DECAWM on soft-wrapped line must rejoin cleanly in transcript")
+
+        // Verify OSC 133 prompt marks & CommandBlockInspectorModel failed-only filtering, bookmarking & redacted Markdown report
+        let promptLines = pane.ringBuffer.shellIntegration.allPromptLines()
+        XCTAssertGreaterThanOrEqual(promptLines.count, 2)
+
+        let records = Array(pane.ringBuffer.shellIntegration.allRecords().suffix(2))
+        XCTAssertEqual(records.count, 2)
+
+        var inspector = CommandBlockInspectorModel()
+        let failedOnly = inspector.filter(records, statusFilter: .failedOnly, query: "", scopeID: pane.id)
+        XCTAssertEqual(failedOnly.count, 1)
+        let failedRecord = try XCTUnwrap(failedOnly.first)
+        XCTAssertEqual(failedRecord.exitCode, 23)
+        XCTAssertEqual(failedRecord.workingDirectory, "/var/log")
+        XCTAssertEqual(failedRecord.commandText, "curl -fsSL https://198.51.100.25/healthz")
+
+        // Output keyword search ("502 gateway") via real ringBuffer.extractOSC133CommandOutput(for:)
+        let keywordMatched = inspector.filter(
+            records,
+            statusFilter: .all,
+            query: "! 502 gateway",
+            scopeID: pane.id,
+            outputPreviewProvider: { pane.ringBuffer.extractOSC133CommandOutput(for: $0) }
+        )
+        XCTAssertEqual(keywordMatched.map(\.id), [failedRecord.id])
+
+        // Toggle bookmark & verify .bookmarked filter
+        XCTAssertTrue(inspector.toggleBookmark(for: failedRecord, scopeID: pane.id))
+        XCTAssertEqual(inspector.filter(records, statusFilter: .bookmarked, query: "", scopeID: pane.id).map(\.id), [failedRecord.id])
+
+        // 1-click Incident Markdown export with SessionLogRedactor secret scrubbing (RFC 5737 host label)
+        let extractedOutput = pane.ringBuffer.extractOSC133CommandOutput(for: failedRecord)
+        XCTAssertTrue(extractedOutput?.contains("HTTP 502 Bad Gateway") == true)
+        let markdown = CommandBlockInspectorModel.formatMarkdownReport(
+            for: failedRecord,
+            hostLabel: "ops@198.51.100.25:22",
+            output: extractedOutput,
+            redactSecrets: true
+        )
+        XCTAssertTrue(markdown.contains("### 终端命令排障记录"))
+        XCTAssertTrue(markdown.contains("`ops@198.51.100.25:22`"))
+        XCTAssertTrue(markdown.contains("`/var/log`"))
+        XCTAssertTrue(markdown.contains("23 (失败)"))
+        XCTAssertTrue(markdown.contains("HTTP 502 Bad Gateway"))
+        XCTAssertFalse(markdown.contains("live_v38_secret_998877"), "Bearer token in live PTY output must be scrubbed from Markdown incident report")
+
+        // Confirm zero remote /tmp/aetherterm_live_e2e_* leftovers across TC-LIVE-01..15
+        let leftoverRaw = try await client.executeCommand("ls -1d /tmp/aetherterm_live_e2e_* 2>/dev/null | wc -l")
+        XCTAssertEqual(Int(leftoverRaw.trimmingCharacters(in: .whitespacesAndNewlines)), 0, "Expected 0 remote /tmp/aetherterm_live_e2e_* leftovers")
+
+        // Teardown clears dynamicTerminalTitle & callbacks cleanly
+        pane.tearDown()
+        XCTAssertNil(pane.dynamicTerminalTitle)
         await client.disconnect()
     }
 }

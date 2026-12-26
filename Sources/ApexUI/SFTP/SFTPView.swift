@@ -137,6 +137,18 @@ public struct SFTPView: View {
     @State var itemToExtract: SFTPItem? = nil
     @State var isShowingExtractConfirm = false
 
+    // v1.37.0 Native Quick Look & Directory Compare/Sync
+    @State var isShowingFolderCompareSheet = false
+    @State var quickLookFallbackSessionID = UUID()
+
+    var quickLookSessionID: UUID {
+        session?.session.id ?? tabID ?? quickLookFallbackSessionID
+    }
+    var isEditingPathActive: Bool { isEditingPath || isPathFocused }
+    var isDualPaneActive: Bool { isDualPaneEnabled }
+    var currentLocalDualPanePath: String { localDualPanePath }
+    var currentShowHiddenFiles: Bool { showHiddenFiles }
+
     public init(
         currentPath: Binding<String>,
         isLinkageEnabled: Binding<Bool> = .constant(true),
@@ -326,6 +338,12 @@ public struct SFTPView: View {
                     isShowingNewFileAlert = true
                 }
                 .disabled(connectionState != .connected)
+                Divider()
+                Button("目录对比同步…", systemImage: "arrow.left.arrow.right.square") {
+                    isShowingFolderCompareSheet = true
+                }
+                .disabled(connectionState != .connected)
+                Divider()
                 Toggle("显示隐藏文件", isOn: $showHiddenFiles)
             } label: {
                 ApexMenuTrigger(
@@ -385,6 +403,18 @@ public struct SFTPView: View {
             .accessibilityLabel("切换本地与远端双栏对比视图")
             .accessibilityAddTraits(isDualPaneEnabled ? .isSelected : [])
             .help("显示或隐藏本地目录侧边对比栏")
+
+            ApexIconButton(
+                icon: "arrow.left.arrow.right.square",
+                label: "目录对比同步…",
+                size: 24,
+                iconSize: 11,
+                isSelected: isShowingFolderCompareSheet
+            ) {
+                isShowingFolderCompareSheet = true
+            }
+            .help("目录对比同步…")
+            .disabled(connectionState != .connected)
 
             Divider().frame(height: 14)
 
@@ -803,7 +833,7 @@ public struct SFTPView: View {
                                 loadDirectory(path: currentPath)
                             },
                             onQuickInspect: {
-                                handleKeyboardInspectSelection()
+                                handleKeyboardQuickLookSelection()
                             }
                         )
                         .frame(width: 0, height: 0)
@@ -829,6 +859,10 @@ public struct SFTPView: View {
                             isShowingNewFileAlert = true
                         }
                         Divider()
+                        Button("目录对比同步…") {
+                            isShowingFolderCompareSheet = true
+                        }
+                        .disabled(connectionState != .connected)
                         Button("修改当前目录权限 (chmod)...") {
                             itemToChmod = nil
                             chmodText = "755"
@@ -919,6 +953,7 @@ public struct SFTPView: View {
             loadTask?.cancel()
             remoteSearchTask?.cancel()
             remoteSearchTask = nil
+            SFTPQuickLookController.shared.cleanupSessionCache(sessionId: quickLookSessionID)
         }
         .onAppear {
             showHiddenFiles = themeSettings.showHiddenFiles
@@ -1008,6 +1043,7 @@ public struct SFTPView: View {
                 if !selectedPaths.isEmpty { selectedPaths = [] }
                 if !symlinkTargetKinds.isEmpty { symlinkTargetKinds.removeAll() }
                 isDropTargeted = false
+                SFTPQuickLookController.shared.cleanupSessionCache(sessionId: quickLookSessionID)
             }
         }
         .onChange(of: {
@@ -1170,6 +1206,21 @@ public struct SFTPView: View {
         .sheet(item: $inspectingItem) { item in
             SFTPFileInspectorSheet(item: item, session: session)
                 .apexTheme()
+        }
+        .sheet(isPresented: $isShowingFolderCompareSheet) {
+            SFTPFolderCompareSheet(
+                initialLocalPath: isDualPaneEnabled
+                    ? localDualPanePath
+                    : NativeSSHSession.expandPath(AppSettings.shared.defaultDownloadDirectory),
+                remotePath: currentPath,
+                remoteItems: items,
+                includeHiddenFiles: showHiddenFiles,
+                session: session,
+                tabID: tabID
+            ) { snapshot in
+                handleFolderCompareSyncCompletion(snapshot)
+            }
+            .apexTheme()
         }
         .alert("创建软链接 (ln -s)", isPresented: $isShowingSymlinkAlert) {
             TextField("链接名称", text: $symlinkNameText)
@@ -1373,6 +1424,13 @@ public struct SFTPView: View {
             if !item.isDirectory {
                 let knownSymlinkKind = item.isSymlink ? symlinkTargetKinds[item.path] : nil
                 let symlinkBlocksFileEdit = (knownSymlinkKind == .directory || knownSymlinkKind == .broken)
+                Button {
+                    selectedPaths = [item.path]
+                    triggerQuickLook(for: item)
+                } label: {
+                    Label("快速预览 (Quick Look)", systemImage: "eye")
+                }
+                .disabled(connectionState != .connected || symlinkBlocksFileEdit)
                 Button(L10n.quickViewEdit) {
                     selectedPaths = [item.path]
                     openEditor(item)

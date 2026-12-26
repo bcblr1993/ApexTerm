@@ -467,6 +467,139 @@ extension SFTPView {
         inspectingItem = item
     }
 
+    // MARK: - Native Quick Look (`Space` & Context Menu) & Folder Compare Completion (v1.37.0)
+
+    public static func shouldTriggerSpaceQuickLook(
+        selectedCount: Int,
+        isEditingPath: Bool,
+        isFilterFocused: Bool,
+        isRemoteSearchFocused: Bool,
+        hasActiveModalPrompt: Bool
+    ) -> Bool {
+        selectedCount == 1
+            && !isEditingPath
+            && !isFilterFocused
+            && !isRemoteSearchFocused
+            && !hasActiveModalPrompt
+    }
+
+    private var hasActiveQuickLookBlockingModal: Bool {
+        isShowingRenameAlert
+            || isShowingNewFolderAlert
+            || isShowingNewFileAlert
+            || isShowingSymlinkAlert
+            || isShowingArchiveAlert
+            || isShowingChmodAlert
+            || isShowingFolderCompareSheet
+            || editingFile != nil
+            || inspectingItem != nil
+            || tailingLogItem != nil
+            || itemToDelete != nil
+            || batchItemsToDelete != nil
+    }
+
+    func handleKeyboardQuickLookSelection() {
+        guard Self.shouldTriggerSpaceQuickLook(
+            selectedCount: selectedPaths.count,
+            isEditingPath: isEditingPathActive,
+            isFilterFocused: isFilterFocused,
+            isRemoteSearchFocused: isRemoteSearchFocused,
+            hasActiveModalPrompt: hasActiveQuickLookBlockingModal
+        ),
+        let path = selectedPaths.first,
+        let item = items.first(where: { $0.path == path }),
+        !item.isParentNavigationEntry else {
+            return
+        }
+        triggerQuickLook(for: item)
+    }
+
+    func triggerQuickLook(for item: SFTPItem) {
+        guard let session, Self.shouldLoadDirectory(for: connectionState) else {
+            setNotice("会话尚未连接，无法快速预览远程文件", kind: .warning)
+            return
+        }
+        let qlSessionID = quickLookSessionID
+        if SFTPQuickLookController.shared.toggleCloseIfShowing(remotePath: item.path, sessionId: qlSessionID) {
+            return
+        }
+
+        switch SFTPQuickLookController.shared.validate(item: item) {
+        case .allowed:
+            break
+        case .rejectedParentEntry:
+            return
+        case .rejectedDirectory(let message):
+            setNotice(message, kind: .info, autoDismissAfter: 3.0)
+            return
+        case .rejectedOversized(_, _, let message),
+             .rejectedUnsafeName(let message):
+            setNotice(message, kind: .warning, autoDismissAfter: 4.5)
+            return
+        }
+
+        Task {
+            if item.isSymlink {
+                let targetKind = await Self.probeSymlinkTarget(for: item, session: session)
+                await MainActor.run {
+                    self.symlinkTargetKinds[item.path] = targetKind
+                }
+                if targetKind == .directory {
+                    await MainActor.run {
+                        self.setNotice("「\(item.name)」是指向目录的符号链接，不支持快速预览", kind: .info, autoDismissAfter: 3.5)
+                    }
+                    return
+                }
+                if targetKind == .broken {
+                    await MainActor.run {
+                        self.setNotice("符号链接「\(item.name)」指向的目标不存在或已失效", kind: .warning)
+                    }
+                    return
+                }
+            }
+            do {
+                _ = try await SFTPQuickLookController.shared.previewRemoteItem(
+                    item,
+                    session: session,
+                    sessionId: qlSessionID
+                )
+            } catch is CancellationError {
+                return
+            } catch {
+                await MainActor.run {
+                    self.setNotice("快速预览失败：\(error.localizedDescription)", kind: .error)
+                }
+            }
+        }
+    }
+
+    func handleFolderCompareSyncCompletion(_ snapshot: SFTPBatchTracker.Snapshot) {
+        loadDirectory(path: currentPath)
+        if snapshot.failed > 0 {
+            let cancelNote = snapshot.cancelled > 0 ? "，取消 \(snapshot.cancelled)" : ""
+            setNotice(
+                "目录同步部分失败（成功 \(snapshot.succeeded)，失败 \(snapshot.failed)\(cancelNote)）",
+                kind: .error,
+                isTransferOutcome: true
+            )
+        } else if snapshot.cancelled > 0 {
+            setNotice(
+                snapshot.succeeded > 0
+                    ? "目录同步已取消部分任务（成功 \(snapshot.succeeded)，取消 \(snapshot.cancelled)）"
+                    : "已取消目录同步任务",
+                kind: snapshot.succeeded > 0 ? .warning : .cancelled,
+                isTransferOutcome: true
+            )
+        } else {
+            setNotice(
+                "目录同步完成（共同步 \(snapshot.succeeded) 个项目）",
+                kind: .success,
+                isTransferOutcome: true,
+                autoDismissAfter: 3.5
+            )
+        }
+    }
+
     static func probeSymlinkTarget(
         for item: SFTPItem,
         session: SSHSessionProtocol

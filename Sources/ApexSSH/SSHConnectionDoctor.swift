@@ -751,6 +751,8 @@ public struct LiveSSHDoctorProbeDriver: SSHDoctorProbeDriver, Sendable {
                 }
 
                 if Task.isCancelled {
+                    errPipe.fileHandleForReading.readabilityHandler = nil
+                    try? errPipe.fileHandleForWriting.close()
                     let should = state.withLock { box -> Bool in
                         let s = !box.resumed
                         box.resumed = true
@@ -766,6 +768,15 @@ public struct LiveSSHDoctorProbeDriver: SSHDoctorProbeDriver, Sendable {
                 do {
                     try proc.run()
                     try? errPipe.fileHandleForWriting.close()
+                    if Task.isCancelled, proc.isRunning {
+                        proc.terminate()
+                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.15) {
+                            if proc.isRunning {
+                                kill(proc.processIdentifier, SIGKILL)
+                            }
+                        }
+                        return
+                    }
                     let deadline = DispatchTime.now() + .milliseconds(max(1_500, (timeoutSeconds + 2) * 1000))
                     DispatchQueue.global(qos: .utility).asyncAfter(deadline: deadline) {
                         let procToKill = state.withLock { box -> Process? in

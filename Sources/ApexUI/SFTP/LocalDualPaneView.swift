@@ -797,6 +797,10 @@ public struct LocalDualPaneView: View {
             pathInput = localPath
             loadLocalDirectory(localPath)
         }
+        .onDisappear {
+            loadTask?.cancel()
+            loadTask = nil
+        }
         .onChange(of: localPath) { _, newPath in
             if !isEditingPath {
                 pathInput = newPath

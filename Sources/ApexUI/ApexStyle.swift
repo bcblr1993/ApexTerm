@@ -472,6 +472,52 @@ public struct ApexMiniSpinner: View {
     }
 }
 
+/// Pure-SwiftUI indeterminate linear progress capsule avoiding AppKit linear ProgressView
+/// height-constraint inversion faults on macOS 27+.
+public struct ApexIndeterminateProgressBar: View {
+    public let tint: Color
+    public let height: CGFloat
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var phase: CGFloat = -0.35
+
+    public init(tint: Color = ApexStyle.accent, height: CGFloat = 5) {
+        self.tint = tint
+        self.height = height
+    }
+
+    public var body: some View {
+        GeometryReader { geo in
+            let w = max(0, geo.size.width)
+            let barW = max(24, w * 0.34)
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(ApexStyle.primary.opacity(0.08))
+                    .overlay(
+                        Capsule()
+                            .stroke(ApexStyle.border.opacity(0.45), lineWidth: 0.5)
+                    )
+                Capsule()
+                    .fill(tint)
+                    .frame(width: min(w, barW))
+                    .offset(x: reduceMotion ? max(0, (w - barW) * 0.5) : phase * w)
+            }
+            .clipShape(Capsule())
+        }
+        .frame(height: height)
+        .onAppear {
+            guard !reduceMotion else { return }
+            phase = -0.35
+            withAnimation(.easeInOut(duration: 1.15).repeatForever(autoreverses: true)) {
+                phase = 0.72
+            }
+        }
+        .onDisappear {
+            phase = -0.35
+        }
+    }
+}
+
 /// Standardized trigger view for native SwiftUI Menus adhering to macOS Liquid Class HIG
 public struct ApexMenuTrigger: View {
     @ObservedObject private var themeSettings = AppSettings.shared
@@ -576,7 +622,6 @@ private struct ApexThemeModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var settings = AppSettings.shared
     func body(content: Content) -> some View {
-        let _ = syncSystemColorSchemeIfNeeded()
         content
             .apexDynamicTypeScale(settings.uiFontScale)
             .preferredColorScheme(settings.followsSystemAppearance ? nil : (settings.themePreset.isDark ? .dark : .light))
@@ -584,20 +629,18 @@ private struct ApexThemeModifier: ViewModifier {
             .accentColor(ApexStyle.accent)
             .foregroundStyle(ApexStyle.primary)
             .background(ApexStyle.surface)
-            .onAppear { syncSystemColorSchemeIfNeeded() }
+            .onAppear { syncSystemColorSchemeIfNeeded(colorScheme) }
             .onChange(of: colorScheme) { _, newScheme in
-                if settings.followsSystemAppearance {
-                    ApexStyle.systemColorScheme = newScheme
-                }
+                syncSystemColorSchemeIfNeeded(newScheme)
             }
             .transaction { transaction in
                 if reduceMotion { transaction.animation = nil }
             }
     }
 
-    private func syncSystemColorSchemeIfNeeded() {
-        if settings.followsSystemAppearance, ApexStyle.systemColorScheme != colorScheme {
-            ApexStyle.systemColorScheme = colorScheme
+    private func syncSystemColorSchemeIfNeeded(_ scheme: ColorScheme) {
+        if settings.followsSystemAppearance, ApexStyle.systemColorScheme != scheme {
+            ApexStyle.systemColorScheme = scheme
         }
     }
 }

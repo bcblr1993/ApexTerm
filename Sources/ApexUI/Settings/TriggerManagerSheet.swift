@@ -18,7 +18,6 @@ public struct TriggerSandboxMatch: Identifiable, Equatable, Sendable {
 
 /// Visual Trigger CRUD manager, ops preset importer, and live log regex preview sandbox.
 public struct TriggerManagerSheet: View {
-    @ObservedObject private var themeSettings = AppSettings.shared
     @ObservedObject private var store: SessionStore
     @ObservedObject private var settings: AppSettings
     @Environment(\.dismiss) private var dismiss
@@ -103,7 +102,9 @@ public struct TriggerManagerSheet: View {
                 store.addTrigger(newTrigger)
                 selectedTriggerID = newTrigger.id
                 if case .sendResponse = newTrigger.action, !settings.triggerAutoResponseEnabled {
-                    isConfirmingAutoResponse = true
+                    DispatchQueue.main.async {
+                        isConfirmingAutoResponse = true
+                    }
                 }
             }
             .apexTheme()
@@ -116,7 +117,9 @@ public struct TriggerManagerSheet: View {
                 store.updateTrigger(updated)
                 selectedTriggerID = updated.id
                 if case .sendResponse = updated.action, !settings.triggerAutoResponseEnabled {
-                    isConfirmingAutoResponse = true
+                    DispatchQueue.main.async {
+                        isConfirmingAutoResponse = true
+                    }
                 }
             }
             .apexTheme()

@@ -139,11 +139,7 @@ public struct ApexTransferProgressTrack: View {
             }
             .frame(height: height)
         } else {
-            ProgressView()
-                .progressViewStyle(.linear)
-                .controlSize(.small)
-                .tint(tint)
-                .frame(height: height)
+            ApexIndeterminateProgressBar(tint: tint, height: height)
         }
     }
 }

@@ -795,12 +795,13 @@ public final class TerminalRingBuffer: @unchecked Sendable {
             willRestoreSnapshot = false
         }
 
+        let effectiveBufferCleared = willRestoreSnapshot ? false : bufferCleared
         let baseCommitted = willRestoreSnapshot ? (snapshotLastCommitted ?? lastCommittedIndex) : lastCommittedIndex
         let rewindTarget = min(currentTotal, rewindWatermark ?? currentTotal)
-        let rewoundLines = (!bufferCleared && rewindTarget < baseCommitted) ? Int(baseCommitted - rewindTarget) : 0
-        let canIncrementalRewind = !exitedAlternateScreen && rewoundLines > 0 && rewoundLines <= renderedCommittedCount
+        let rewoundLines = (!effectiveBufferCleared && rewindTarget < baseCommitted) ? Int(baseCommitted - rewindTarget) : 0
+        let canIncrementalRewind = (!exitedAlternateScreen || willRestoreSnapshot) && rewoundLines > 0 && rewoundLines <= renderedCommittedCount
         let isCleared = willRestoreSnapshot
-            ? false
+            ? (rewindTarget < baseCommitted && !canIncrementalRewind)
             : (exitedAlternateScreen || bufferCleared || (rewindTarget < baseCommitted && !canIncrementalRewind))
 
         let effectiveStart: Int64

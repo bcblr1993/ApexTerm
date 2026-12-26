@@ -611,7 +611,44 @@ public final class UpdateManager: ObservableObject {
                 exit(0)
             }
         } catch {
+            try? FileManager.default.removeItem(at: scriptURL)
             self.status = .failed("启动更新安装进程失败: \(error.localizedDescription)")
+        }
+    }
+
+    /// Removes orphaned `ApexTerm_Staging_*` directories and `apexterm_relaunch_*.sh` scripts in `directory`.
+    nonisolated public static func cleanupStaleStagingDirectories(
+        in directory: URL = FileManager.default.temporaryDirectory,
+        excluding activeStagedAppURL: URL? = nil
+    ) {
+        let fm = FileManager.default
+        let activeStagingDirName: String? = {
+            guard let appURL = activeStagedAppURL else { return nil }
+            var cursor = appURL
+            while cursor.path != "/" {
+                let name = cursor.lastPathComponent
+                if name.hasPrefix("ApexTerm_Staging_") {
+                    return name
+                }
+                let parent = cursor.deletingLastPathComponent()
+                if parent.path == cursor.path { break }
+                cursor = parent
+            }
+            return nil
+        }()
+        guard let entries = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        for url in entries {
+            let name = url.lastPathComponent
+            if name.hasPrefix("ApexTerm_Staging_") {
+                if name == activeStagingDirName { continue }
+                try? fm.removeItem(at: url)
+            } else if name.hasPrefix("apexterm_relaunch_"), name.hasSuffix(".sh") {
+                try? fm.removeItem(at: url)
+            }
         }
     }
 

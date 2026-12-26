@@ -278,8 +278,9 @@ public struct SFTPView: View {
             ) {
                 isLinkageEnabled.toggle()
             } icon: {
-                Image(systemName: isLinkageEnabled ? "link" : "link.slash")
+                Image(systemName: "link")
                     .font(.system(size: 11, weight: .medium))
+                    .opacity(isLinkageEnabled ? 1.0 : 0.45)
             }
             .accessibilityLabel(isLinkageEnabled ? L10n.linkageOn : L10n.linkageOff)
             .accessibilityAddTraits(isLinkageEnabled ? .isSelected : [])
@@ -296,6 +297,7 @@ public struct SFTPView: View {
             ) {
                 navigateUp()
             }
+            .disabled(connectionState != .connected)
 
             if isLoading {
                 ApexMiniSpinner(size: 12, lineWidth: 1.6, tint: ApexStyle.accent)
@@ -309,6 +311,7 @@ public struct SFTPView: View {
                 ) {
                     loadDirectory(path: currentPath)
                 }
+                .disabled(connectionState != .connected)
             }
 
             Divider().frame(height: 14)
@@ -459,7 +462,7 @@ public struct SFTPView: View {
                     Button("") {
                         if isRemoteSearchVisible {
                             closeRemoteSearch()
-                        } else {
+                        } else if connectionState == .connected {
                             isRemoteSearchVisible = true
                             isRemoteSearchFocused = true
                         }

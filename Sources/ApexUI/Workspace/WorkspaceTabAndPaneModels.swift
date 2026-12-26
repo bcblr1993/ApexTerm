@@ -195,7 +195,7 @@ public final class TerminalPaneItem: Identifiable, ObservableObject {
         NotificationCenter.default.post(
             name: Self.zmodemToastNotification,
             object: self.id,
-            userInfo: ["message": message, "isWarning": isError]
+            userInfo: ["paneId": self.id, "message": message, "isWarning": isError]
         )
     }
 
@@ -764,13 +764,24 @@ public final class TerminalTabItem: Identifiable, ObservableObject {
                 
                 // Auto-start configured tunnels for this session
                 let autoTunnels = SSHTunnelManager.shared.tunnels(for: self.session.id).filter { $0.autoStart }
+                let jumpChain = SSHArgumentBuilder.resolveJumpChain(
+                    for: self.session,
+                    availableSessions: SessionStore.shared.sessions
+                ).hops
                 for t in autoTunnels {
                     if !SSHTunnelManager.shared.state(for: t.id).isRunning {
                         let pw = await SSHTunnelManager.resolveSecret(for: self.session)
                         guard p.isCurrentConnectAttempt(attemptId), !p.isTornDown, !self.isTornDown else { return }
                         let sshpass = (p.sshClient as? NativeSSHSession)?.sshpassExecutablePath
                             ?? (self.sshClient as? NativeSSHSession)?.sshpassExecutablePath
-                        try? SSHTunnelManager.shared.startTunnel(id: t.id, session: self.session, password: pw, privateKeyPath: self.session.privateKeyPath, sshpassPath: sshpass)
+                        try? SSHTunnelManager.shared.startTunnel(
+                            id: t.id,
+                            session: self.session,
+                            password: pw,
+                            privateKeyPath: self.session.privateKeyPath,
+                            sshpassPath: sshpass,
+                            jumpChain: jumpChain
+                        )
                     }
                 }
             } catch is CancellationError {

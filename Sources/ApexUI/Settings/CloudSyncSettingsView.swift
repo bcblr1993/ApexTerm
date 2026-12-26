@@ -293,6 +293,10 @@ public struct CloudSyncSettingsContent: View {
                 }
             )) {
                 Text("手动填写自定义服务器").tag(UUID?.none)
+                if let missingID = draftConfig.sftp.sessionId,
+                   !sessionStore.sessions.contains(where: { !$0.isLocal && $0.id == missingID }) {
+                    Text("已删除的会话 (请重新选择)").tag(UUID?.some(missingID))
+                }
                 ForEach(sessionStore.sessions.filter { !$0.isLocal }) { session in
                     Text("\(session.name) (\(session.username)@\(session.host):\(session.port))")
                         .tag(UUID?.some(session.id))

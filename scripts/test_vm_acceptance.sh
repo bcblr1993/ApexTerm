@@ -247,14 +247,15 @@ if ! grep -Fq "V38VTCompletenessAndPromptNavTests' passed" "${REPORT_DIR}/v38_vt
     exit 1
 fi
 
-echo "🧪 [Release Regression RG-22] Verifying v1.39.x WebDAV Cloud Sync, 1-Click Port Forwarding, SSH Doctor, Metric Capsule & MenuBarExtra Hang Gate..."
-swift test --jobs 2 --filter "V39WebDAVSyncTests|V39PortForwardAndDoctorTests|V39HangRegressionTests|V39MetricCapsuleAndIPTests" \
+echo "🧪 [Release Regression RG-22] Verifying v1.39.x WebDAV Cloud Sync, 1-Click Port Forwarding, SSH Doctor, Metric Capsule, MenuBarExtra Hang & Quality Audit Gate..."
+swift test --jobs 2 --filter "V39WebDAVSyncTests|V39PortForwardAndDoctorTests|V39HangRegressionTests|V39MetricCapsuleAndIPTests|V39QualityAuditRegressionTests" \
     2>&1 | tee "${REPORT_DIR}/v39_webdav_portmap_doctor_regression.log"
 if ! grep -Fq "V39WebDAVSyncTests' passed" "${REPORT_DIR}/v39_webdav_portmap_doctor_regression.log" || \
    ! grep -Fq "V39PortForwardAndDoctorTests' passed" "${REPORT_DIR}/v39_webdav_portmap_doctor_regression.log" || \
    ! grep -Fq "V39HangRegressionTests' passed" "${REPORT_DIR}/v39_webdav_portmap_doctor_regression.log" || \
-   ! grep -Fq "V39MetricCapsuleAndIPTests' passed" "${REPORT_DIR}/v39_webdav_portmap_doctor_regression.log"; then
-    echo "❌ Required v1.39.x WebDAV Sync, Port Forwarding, SSH Doctor, Metric Capsule & Launch Hang regression (RG-22) did not pass."
+   ! grep -Fq "V39MetricCapsuleAndIPTests' passed" "${REPORT_DIR}/v39_webdav_portmap_doctor_regression.log" || \
+   ! grep -Fq "V39QualityAuditRegressionTests' passed" "${REPORT_DIR}/v39_webdav_portmap_doctor_regression.log"; then
+    echo "❌ Required v1.39.x WebDAV Sync, Port Forwarding, SSH Doctor, Metric Capsule, Launch Hang & Quality Audit regression (RG-22) did not pass."
     exit 1
 fi
 

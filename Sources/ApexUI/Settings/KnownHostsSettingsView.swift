@@ -215,7 +215,7 @@ public struct KnownHostsSettingsView: View {
 
     private func entryRow(_ entry: KnownHostEntry) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: entry.isHashed ? "number.shield" : "server.rack")
+            Image(systemName: entry.isHashed ? "lock.shield" : "server.rack")
                 .font(.system(size: 14))
                 .foregroundColor(entry.marker == .revoked ? ApexStyle.error : ApexStyle.accent)
                 .frame(width: 28, height: 28)

@@ -11,6 +11,7 @@ public struct QuickCommandBarView: View {
     
     @State private var selectedCategory: String = "全部"
     @State private var snippetWithVariables: Snippet? = nil
+    @State private var pendingOverrideAutoExecute: Bool? = nil
     @State private var variableValues: [String: String] = [:]
     @State private var isAddSheetPresented: Bool = false
     @State private var editingSnippet: Snippet? = nil
@@ -188,18 +189,28 @@ public struct QuickCommandBarView: View {
             .background(ApexStyle.subtleSurface.opacity(0.65))
         }
         .sheet(item: $snippetWithVariables) { snippet in
+            let effectiveSnippet: Snippet = {
+                var copy = snippet
+                if let override = pendingOverrideAutoExecute {
+                    copy.autoExecute = override
+                }
+                return copy
+            }()
             VariableInputSheet(
-                snippet: snippet,
+                snippet: effectiveSnippet,
                 variableValues: $variableValues,
                 onConfirm: { resolved in
                     onExecuteCommand(resolved + "\n")
+                    pendingOverrideAutoExecute = nil
                     snippetWithVariables = nil
                 },
                 onInsertCommand: { resolved in
                     onExecuteCommand(resolved)
+                    pendingOverrideAutoExecute = nil
                     snippetWithVariables = nil
                 },
                 onCancel: {
+                    pendingOverrideAutoExecute = nil
                     snippetWithVariables = nil
                 }
             )
@@ -259,6 +270,7 @@ public struct QuickCommandBarView: View {
                 initialDict[v] = ""
             }
             variableValues = initialDict
+            pendingOverrideAutoExecute = overrideAutoExecute
             snippetWithVariables = snippet
         }
     }
@@ -271,7 +283,6 @@ public struct VariableInputSheet: View {
     public let onConfirm: (String) -> Void
     public let onInsertCommand: ((String) -> Void)?
     public let onCancel: () -> Void
-    @State private var formContentHeight: CGFloat = 0
     
     public init(
         snippet: Snippet,
@@ -314,7 +325,7 @@ public struct VariableInputSheet: View {
                 }
             }
             
-            ScrollView(.vertical, showsIndicators: formContentHeight > maxScrollableHeight) {
+            ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: ApexStyle.s3) {
                     VStack(alignment: .leading, spacing: 4) {
                         let previewText = QuickCommandBarView.livePreviewText(for: snippet, variableValues: variableValues)
@@ -369,10 +380,9 @@ public struct VariableInputSheet: View {
                     }
                     .padding(.vertical, 4)
                 }
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { formContentHeight = $0 }
             }
-            .frame(height: formContentHeight > 0 ? min(formContentHeight, maxScrollableHeight) : nil)
-            .frame(maxHeight: maxScrollableHeight)
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(minHeight: 110, maxHeight: maxScrollableHeight)
             
             HStack(spacing: ApexStyle.s2) {
                 Spacer()

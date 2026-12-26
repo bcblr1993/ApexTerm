@@ -660,8 +660,9 @@ struct StatusBarLinkageChip: View {
             isLinked.toggle()
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: isLinked ? "link" : "link.slash")
+                Image(systemName: "link")
                     .font(.system(size: 10.5, weight: .medium))
+                    .opacity(isLinked ? 1.0 : 0.45)
                 if !compact {
                     Text(isLinked ? L10n.linkageOn : L10n.linkageOff)
                         .font(.system(size: 11, weight: isLinked ? .semibold : .medium))

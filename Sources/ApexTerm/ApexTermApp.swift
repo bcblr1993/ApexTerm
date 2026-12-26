@@ -95,6 +95,9 @@ private final class ApexTermAppDelegate: NSObject, NSApplicationDelegate, UNUser
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         SSHKeyVaultManager.cleanupStaleMaterializedKeys()
+        NativeSSHSession.cleanupStaleConnectionLogs()
+        SSHTunnelManager.cleanupStaleTunnelArtifacts()
+        UpdateManager.cleanupStaleStagingDirectories(excluding: UpdateManager.shared.currentStagedAppURL)
         SessionStore.shared.pruneStaleRemotePathDefaults()
         let syncConfig = SyncSourceConfiguration.load(from: .standard)
         let autoSyncEnabled = UserDefaults.standard.bool(forKey: "icloud.sync.autoEnabled")
@@ -187,11 +190,13 @@ private final class ApexTermAppDelegate: NSObject, NSApplicationDelegate, UNUser
         if let onBeforeTerminate {
             onBeforeTerminate()
         } else {
-            SSHControlMasterPool.shared.closeAll()
-            SSHTunnelManager.shared.stopAll()
+            SSHControlMasterPool.shared.closeAll(synchronous: true)
+            SSHTunnelManager.shared.stopAll(synchronous: true)
             TransferManager.shared.cancelAllTasks()
             ExternalEditSessionManager.shared.stopAllSessions()
             SSHKeyVaultManager.cleanupMaterializedKeys()
+            NativeSSHSession.cleanupStaleConnectionLogs(olderThan: 0)
+            SSHTunnelManager.cleanupStaleTunnelArtifacts(olderThan: 0)
         }
     }
 
@@ -329,7 +334,6 @@ struct ApexTermApp: App {
     
     @State private var isAboutPresented = false
     @State private var isShortcutsPresented = false
-    @State private var isNewSessionPresented = false
     @State private var hasAttemptedSnapshotRestore = false
     @State private var hasPerformedTerminationCleanup = false
 
@@ -431,11 +435,6 @@ struct ApexTermApp: App {
             .sheet(isPresented: $isShortcutsPresented) {
                 ShortcutsSheetView().apexTheme()
             }
-            .sheet(isPresented: $isNewSessionPresented) {
-                SessionEditModal(session: nil) { session in
-                    sessionStore.addSession(session)
-                }.apexTheme()
-            }
             .sheet(isPresented: $updateManager.isUpdateSheetPresented) {
                 UpdateSheetView().apexTheme()
             }
@@ -475,6 +474,7 @@ struct ApexTermApp: App {
             }
             .onReceive(NotificationCenter.default.publisher(for: IncomingURLRouter.connectSessionNotification)) { notif in
                 guard !lockManager.isLocked else { return }
+                guard isWorkspaceWindow != false else { return }
                 if let session = notif.object as? Session {
                     connectToSession(session)
                     showMainWindow()
@@ -953,7 +953,6 @@ struct ApexTermApp: App {
     private func dismissAppLevelSheetsForLock() {
         isAboutPresented = false
         isShortcutsPresented = false
-        isNewSessionPresented = false
         updateManager.isUpdateSheetPresented = false
     }
 
@@ -961,8 +960,8 @@ struct ApexTermApp: App {
         guard !hasPerformedTerminationCleanup else { return }
         hasPerformedTerminationCleanup = true
         persistLastWorkspaceSnapshot()
-        SSHControlMasterPool.shared.closeAll()
-        SSHTunnelManager.shared.stopAll()
+        SSHControlMasterPool.shared.closeAll(synchronous: true)
+        SSHTunnelManager.shared.stopAll(synchronous: true)
         TransferManager.shared.cancelAllTasks()
         ExternalEditSessionManager.shared.stopAllSessions()
         SSHKeyVaultManager.cleanupMaterializedKeys()
@@ -972,6 +971,8 @@ struct ApexTermApp: App {
                 (pane.sshClient as? LocalTerminalSession)?.terminatePTYProcess()
             }
         }
+        NativeSSHSession.cleanupStaleConnectionLogs(olderThan: 0)
+        SSHTunnelManager.cleanupStaleTunnelArtifacts(olderThan: 0)
     }
 
     private func persistLastWorkspaceSnapshot() {

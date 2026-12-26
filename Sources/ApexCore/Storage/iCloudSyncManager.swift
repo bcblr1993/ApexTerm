@@ -864,16 +864,19 @@ public final class iCloudSyncManager: ObservableObject {
             appVersion: Self.resolvedAppVersion
         )
 
-        // Capture pre-write local IDs and digests so any local item created or modified while the
-        // remote write is in flight is NEVER overwritten or lost when applying the merge result.
+        // Capture pre-write local IDs and snapshots so any local item created, modified, or deleted
+        // while the remote write is in flight is NEVER overwritten or lost when applying the merge result.
         let preWriteSessionIDs = Set(sessionStore.sessions.map(\.id))
         let preWriteSessionHashes = Dictionary(sessionStore.sessions.map { ($0.id, sessionDigest($0)) }, uniquingKeysWith: { f, _ in f })
-        let preWriteSnippetIDs = Set(sessionStore.snippets.map(\.id))
-        let preWriteTriggerIDs = Set(sessionStore.triggers.map(\.id))
-        let preWriteTunnelIDs = Set(tunnelManager.tunnels.map(\.id))
-        let preWriteTemplateIDs = Set(batchTemplateStore.customTemplates.map(\.id))
-        let preWriteFolderIDs = Set(sessionStore.folderRecords.map(\.id))
-        let preWriteBookmarkPaths = Set(bookmarkManager.customBookmarks.filter { !$0.isPreset }.map(\.path))
+        let preWriteSnippetsByID = Dictionary(sessionStore.snippets.map { ($0.id, $0) }, uniquingKeysWith: { f, _ in f })
+        let preWriteTriggersByID = Dictionary(sessionStore.triggers.map { ($0.id, $0) }, uniquingKeysWith: { f, _ in f })
+        let preWriteTunnelsByID = Dictionary(tunnelManager.tunnels.map { ($0.id, $0) }, uniquingKeysWith: { f, _ in f })
+        let preWriteTemplatesByID = Dictionary(batchTemplateStore.customTemplates.map { ($0.id, $0) }, uniquingKeysWith: { f, _ in f })
+        let preWriteFoldersByID = Dictionary(sessionStore.folderRecords.map { ($0.id, $0) }, uniquingKeysWith: { f, _ in f })
+        let preWriteBookmarksByPath = Dictionary(
+            bookmarkManager.customBookmarks.filter { !$0.isPreset }.map { ($0.path, $0) },
+            uniquingKeysWith: { f, _ in f }
+        )
 
         // Layer 2b: Only write sanitized payload to cloud when merged syncable content differs from remote.
         // Mutate local stores & baseline ONLY after cloud write succeeds (or is skipped as identical).
@@ -906,48 +909,145 @@ public final class iCloudSyncManager: ObservableObject {
         finalSessions.sort { $0.name < $1.name }
 
         var finalSnippets = outcome.mergedPayload.snippets
-        for current in sessionStore.snippets where !preWriteSnippetIDs.contains(current.id) {
-            if !finalSnippets.contains(where: { $0.id == current.id }) {
+        let currentSnippetsByID = Dictionary(sessionStore.snippets.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        for (id, _) in preWriteSnippetsByID where currentSnippetsByID[id] == nil {
+            if finalSnippets.contains(where: { $0.id == id }) {
+                finalSnippets.removeAll { $0.id == id }
+                hadMidFlightChanges = true
+            }
+        }
+        for current in sessionStore.snippets {
+            if let before = preWriteSnippetsByID[current.id] {
+                if before != current {
+                    if let idx = finalSnippets.firstIndex(where: { $0.id == current.id }) {
+                        finalSnippets[idx] = current
+                    } else {
+                        finalSnippets.append(current)
+                    }
+                    hadMidFlightChanges = true
+                }
+            } else if !finalSnippets.contains(where: { $0.id == current.id }) {
                 finalSnippets.append(current)
                 hadMidFlightChanges = true
             }
         }
 
         var finalTriggers = outcome.mergedPayload.triggers
-        for current in sessionStore.triggers where !preWriteTriggerIDs.contains(current.id) {
-            if !finalTriggers.contains(where: { $0.id == current.id }) {
+        let currentTriggersByID = Dictionary(sessionStore.triggers.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        for (id, _) in preWriteTriggersByID where currentTriggersByID[id] == nil {
+            if finalTriggers.contains(where: { $0.id == id }) {
+                finalTriggers.removeAll { $0.id == id }
+                hadMidFlightChanges = true
+            }
+        }
+        for current in sessionStore.triggers {
+            if let before = preWriteTriggersByID[current.id] {
+                if before != current {
+                    if let idx = finalTriggers.firstIndex(where: { $0.id == current.id }) {
+                        finalTriggers[idx] = current
+                    } else {
+                        finalTriggers.append(current)
+                    }
+                    hadMidFlightChanges = true
+                }
+            } else if !finalTriggers.contains(where: { $0.id == current.id }) {
                 finalTriggers.append(current)
                 hadMidFlightChanges = true
             }
         }
 
         var finalTunnels = outcome.mergedPayload.tunnels
-        for current in tunnelManager.tunnels where !preWriteTunnelIDs.contains(current.id) {
-            if !finalTunnels.contains(where: { $0.id == current.id }) {
+        let currentTunnelsByID = Dictionary(tunnelManager.tunnels.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        for (id, _) in preWriteTunnelsByID where currentTunnelsByID[id] == nil {
+            if finalTunnels.contains(where: { $0.id == id }) {
+                finalTunnels.removeAll { $0.id == id }
+                hadMidFlightChanges = true
+            }
+        }
+        for current in tunnelManager.tunnels {
+            if let before = preWriteTunnelsByID[current.id] {
+                if before != current {
+                    if let idx = finalTunnels.firstIndex(where: { $0.id == current.id }) {
+                        finalTunnels[idx] = current
+                    } else {
+                        finalTunnels.append(current)
+                    }
+                    hadMidFlightChanges = true
+                }
+            } else if !finalTunnels.contains(where: { $0.id == current.id }) {
                 finalTunnels.append(current)
                 hadMidFlightChanges = true
             }
         }
 
         var finalTemplates = outcome.mergedPayload.batchCommandTemplates
-        for current in batchTemplateStore.customTemplates where !preWriteTemplateIDs.contains(current.id) {
-            if !finalTemplates.contains(where: { $0.id == current.id }) {
+        let currentTemplatesByID = Dictionary(batchTemplateStore.customTemplates.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        for (id, _) in preWriteTemplatesByID where currentTemplatesByID[id] == nil {
+            if finalTemplates.contains(where: { $0.id == id }) {
+                finalTemplates.removeAll { $0.id == id }
+                hadMidFlightChanges = true
+            }
+        }
+        for current in batchTemplateStore.customTemplates {
+            if let before = preWriteTemplatesByID[current.id] {
+                if before != current {
+                    if let idx = finalTemplates.firstIndex(where: { $0.id == current.id }) {
+                        finalTemplates[idx] = current
+                    } else {
+                        finalTemplates.append(current)
+                    }
+                    hadMidFlightChanges = true
+                }
+            } else if !finalTemplates.contains(where: { $0.id == current.id }) {
                 finalTemplates.append(current)
                 hadMidFlightChanges = true
             }
         }
 
         var finalFolders = outcome.mergedPayload.folders ?? []
-        for current in sessionStore.folderRecords where !preWriteFolderIDs.contains(current.id) {
-            if !finalFolders.contains(where: { $0.id == current.id }) {
+        let currentFoldersByID = Dictionary(sessionStore.folderRecords.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        for (id, _) in preWriteFoldersByID where currentFoldersByID[id] == nil {
+            if finalFolders.contains(where: { $0.id == id }) {
+                finalFolders.removeAll { $0.id == id }
+                hadMidFlightChanges = true
+            }
+        }
+        for current in sessionStore.folderRecords {
+            if let before = preWriteFoldersByID[current.id] {
+                if before != current {
+                    if let idx = finalFolders.firstIndex(where: { $0.id == current.id }) {
+                        finalFolders[idx] = current
+                    } else {
+                        finalFolders.append(current)
+                    }
+                    hadMidFlightChanges = true
+                }
+            } else if !finalFolders.contains(where: { $0.id == current.id }) {
                 finalFolders.append(current)
                 hadMidFlightChanges = true
             }
         }
 
         var finalBookmarks = outcome.mergedPayload.bookmarks
-        for current in bookmarkManager.customBookmarks where !current.isPreset && !preWriteBookmarkPaths.contains(current.path) {
-            if !finalBookmarks.contains(where: { $0.path == current.path }) {
+        let currentBookmarksList = bookmarkManager.customBookmarks.filter { !$0.isPreset }
+        let currentBookmarksByPath = Dictionary(currentBookmarksList.map { ($0.path, $0) }, uniquingKeysWith: { _, latest in latest })
+        for (path, _) in preWriteBookmarksByPath where currentBookmarksByPath[path] == nil {
+            if finalBookmarks.contains(where: { $0.path == path }) {
+                finalBookmarks.removeAll { $0.path == path }
+                hadMidFlightChanges = true
+            }
+        }
+        for current in currentBookmarksList {
+            if let before = preWriteBookmarksByPath[current.path] {
+                if before != current {
+                    if let idx = finalBookmarks.firstIndex(where: { $0.path == current.path }) {
+                        finalBookmarks[idx] = current
+                    } else {
+                        finalBookmarks.append(current)
+                    }
+                    hadMidFlightChanges = true
+                }
+            } else if !finalBookmarks.contains(where: { $0.path == current.path }) {
                 finalBookmarks.append(current)
                 hadMidFlightChanges = true
             }

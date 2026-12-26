@@ -11,6 +11,7 @@ public struct SSHTunnelModalView: View {
     @State private var isAddSheetPresented = false
     @State private var editingTunnel: SSHTunnel? = nil
     @State private var errorMessage: String? = nil
+    @State private var startingTunnelIDs: Set<UUID> = []
     @State private var diagnosticTunnel: SSHTunnel? = nil
     @State private var logViewerTunnel: SSHTunnel? = nil
     
@@ -224,7 +225,10 @@ public struct SSHTunnelModalView: View {
             errorMessage = "未找到关联的主机会话"
             return
         }
+        guard !startingTunnelIDs.contains(tunnel.id) else { return }
+        startingTunnelIDs.insert(tunnel.id)
         Task { @MainActor in
+            defer { startingTunnelIDs.remove(tunnel.id) }
             let pw = await SSHTunnelManager.resolveSecret(for: session)
             let keyPath = session.privateKeyPath
             let sshpassPath = (SSHClientFactory.makeClient(for: session) as? NativeSSHSession)?.sshpassExecutablePath
@@ -697,7 +701,7 @@ private struct TunnelDiagnosticsSheet: View {
                 }
                 Spacer()
                 if isRunning {
-                    ProgressView().controlSize(.small)
+                    ApexMiniSpinner(size: 12, lineWidth: 1.6, tint: ApexStyle.accent)
                 }
                 ApexActionButton("重新检测", icon: "arrow.clockwise", tint: ApexStyle.accent, size: .small) {
                     runDiagnostics()
@@ -801,6 +805,10 @@ private struct TunnelDiagnosticsSheet: View {
         .onAppear {
             runDiagnostics()
         }
+        .onDisappear {
+            diagnosticsTask?.cancel()
+            diagnosticsTask = nil
+        }
     }
 
     private func diagnosticRow(title: String, ok: Bool, detail: String) -> some View {
@@ -824,13 +832,18 @@ private struct TunnelDiagnosticsSheet: View {
         .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
     }
 
+    @State private var diagnosticsTask: Task<Void, Never>? = nil
+
     private func runDiagnostics() {
         guard let session else { return }
+        diagnosticsTask?.cancel()
         isRunning = true
         let chain = SSHArgumentBuilder.resolveJumpChain(for: session, availableSessions: availableSessions).hops
-        Task {
+        diagnosticsTask = Task {
             let result = await tunnelManager.diagnoseTunnel(tunnel, session: session, jumpChain: chain)
+            guard !Task.isCancelled else { return }
             await MainActor.run {
+                guard !Task.isCancelled else { return }
                 self.report = result
                 self.isRunning = false
             }

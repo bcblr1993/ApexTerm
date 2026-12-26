@@ -391,6 +391,12 @@ public struct WorkspaceView: View {
                                             .onAppear {
                                                 draggedTabID = tab.id
                                             }
+                                            .onDisappear {
+                                                if draggedTabID == tab.id {
+                                                    draggedTabID = nil
+                                                    dropTargetTabID = nil
+                                                }
+                                            }
                                     }
                                     .dropDestination(for: String.self) { items, _ in
                                         defer {
@@ -1097,6 +1103,10 @@ public struct WorkspaceView: View {
                     }
                 )
                 .apexTheme()
+            } else {
+                Color.clear
+                    .frame(width: 1, height: 1)
+                    .onAppear { isProcessInspectorPresented = false }
             }
         }
         .overlay {
@@ -1406,7 +1416,11 @@ public struct WorkspaceView: View {
             case .toggleQuickCommandBar:
                 isQuickCommandBarVisible.toggle()
             case .toggleSFTP:
-                isSFTPVisible.toggle()
+                if currentTab != nil {
+                    isSFTPVisible.toggle()
+                } else {
+                    showHUDToast("请先打开或连接一个终端会话", isWarning: true)
+                }
             case .openBatchOperations:
                 batchOperationsRequest = BatchOperationsRequest(sessionIDs: [], folderName: nil)
             case .manageTriggers:
@@ -1613,7 +1627,7 @@ struct MetricsDetailOverlay: View {
             let maxCardHeight: CGFloat = containerSize.height > 0
                 ? max(180, containerSize.height - 52)
                 : 560
-            let needsScroll = measuredContentHeight > maxCardHeight + 1
+            let needsScroll = measuredContentHeight > maxCardHeight + 2
             let detailView = MetricDetailView(
                 historyStore: historyStore,
                 monitoringEnabled: monitoringEnabled,
@@ -1646,14 +1660,24 @@ struct MetricsDetailOverlay: View {
                             detailView
                                 .fixedSize(horizontal: false, vertical: true)
                                 .frame(width: cardWidth, alignment: .topLeading)
-                                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measuredContentHeight = $0 }
+                                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+                                    let quantized = ceil(newHeight)
+                                    if abs(quantized - measuredContentHeight) > 2.0 {
+                                        measuredContentHeight = quantized
+                                    }
+                                }
                         }
                         .frame(width: cardWidth, height: maxCardHeight, alignment: .top)
                     } else {
                         detailView
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(width: cardWidth, alignment: .topLeading)
-                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measuredContentHeight = $0 }
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+                                let quantized = ceil(newHeight)
+                                if abs(quantized - measuredContentHeight) > 2.0 {
+                                    measuredContentHeight = quantized
+                                }
+                            }
                     }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -2214,8 +2238,7 @@ private struct PaneContainerView: View {
                     if case .connecting(let step) = pane.connectionState, !tab.session.isLocal {
                         terminalTopBanner(borderColor: ApexStyle.warning.opacity(0.4)) {
                             HStack(spacing: 8) {
-                                ProgressView()
-                                    .controlSize(.small)
+                                ApexMiniSpinner(size: 13, lineWidth: 1.8, tint: ApexStyle.accent)
                                 Text(step.isEmpty || step == "正在连接" ? "正在连接 \(tab.session.username)@\(tab.session.host):\(tab.session.port)…" : step)
                                     .font(.system(size: 12, weight: .medium))
                                     .monospacedDigit()

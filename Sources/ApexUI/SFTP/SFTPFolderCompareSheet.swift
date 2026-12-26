@@ -234,6 +234,13 @@ public final class SFTPFolderCompareViewModel: ObservableObject {
         guard !jobs.isEmpty else { return 0 }
         isSyncing = true
         activeSyncCompletion = onComplete
+        final class MainActorCompletionBox: @unchecked Sendable {
+            var callback: ((SFTPBatchTracker.Snapshot) -> Void)?
+            init(_ callback: ((SFTPBatchTracker.Snapshot) -> Void)?) {
+                self.callback = callback
+            }
+        }
+        let completionBox = MainActorCompletionBox(onComplete)
         let tracker = SFTPBatchTracker(total: jobs.count)
 
         for job in jobs {
@@ -252,7 +259,15 @@ public final class SFTPFolderCompareViewModel: ObservableObject {
                         let snapshot = tracker.record(outcome)
                         if snapshot.isDone {
                             Task { @MainActor [weak self] in
-                                self?.completeSyncBatch(snapshot)
+                                if let self {
+                                    self.completeSyncBatch(snapshot)
+                                } else {
+                                    // Sheet dismissed before batch finished: still invoke caller completion
+                                    // so remote SFTP refreshes and the completion toast displays.
+                                    let cb = completionBox.callback
+                                    completionBox.callback = nil
+                                    cb?(snapshot)
+                                }
                             }
                         }
                     }
@@ -273,7 +288,13 @@ public final class SFTPFolderCompareViewModel: ObservableObject {
                         let snapshot = tracker.record(outcome)
                         if snapshot.isDone {
                             Task { @MainActor [weak self] in
-                                self?.completeSyncBatch(snapshot)
+                                if let self {
+                                    self.completeSyncBatch(snapshot)
+                                } else {
+                                    let cb = completionBox.callback
+                                    completionBox.callback = nil
+                                    cb?(snapshot)
+                                }
                             }
                         }
                     }

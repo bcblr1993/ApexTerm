@@ -620,6 +620,7 @@ public final class RemoteLogTailStreamer: ObservableObject {
 
                     var binaryPath = "/usr/bin/ssh"
                     var args: [String]
+                    var processEnv: [String: String]?
                     let hasStoreAuth = channel == .appStore && !(resolvedSecret?.isEmpty ?? true)
                     if let secret = resolvedSecret, !secret.isEmpty,
                        let passBin = nativeSession.sshpassExecutablePath {
@@ -632,7 +633,8 @@ public final class RemoteLogTailStreamer: ObservableObject {
                             tailCommand: tailCommand,
                             includeBatchMode: false
                         )
-                        args = nativeSession.sshpassArguments(secret: secret, tool: "/usr/bin/ssh") + sshArgs
+                        args = nativeSession.sshpassEnvArguments(tool: "/usr/bin/ssh") + sshArgs
+                        processEnv = NativeSSHSession.processEnvironment(withSSHPass: secret)
                     } else {
                         args = buildSSHStreamArguments(
                             session: nativeSession.session,
@@ -647,6 +649,9 @@ public final class RemoteLogTailStreamer: ObservableObject {
                     let process = Process()
                     process.executableURL = URL(fileURLWithPath: binaryPath)
                     process.arguments = args
+                    if let processEnv {
+                        process.environment = processEnv
+                    }
                     process.standardInput = FileHandle.nullDevice
 
                     if channel == .appStore,

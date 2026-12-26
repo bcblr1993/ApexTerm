@@ -16,6 +16,7 @@ public struct ConnectionDoctorSheet: View {
     @State private var isRunning: Bool = false
     @State private var copyFeedback: String? = nil
     @State private var diagnosisTask: Task<Void, Never>? = nil
+    @State private var diagnosisGeneration: Int = 0
 
     public init(
         session: Session,
@@ -144,8 +145,7 @@ public struct ConnectionDoctorSheet: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 if isRunning {
-                    ProgressView()
-                        .controlSize(.mini)
+                    ApexMiniSpinner(size: 10, lineWidth: 1.5, tint: ApexStyle.accent)
                 } else {
                     Image(systemName: report.hasFailures ? "exclamationmark.octagon.fill" : (report.hasWarnings ? "exclamationmark.triangle.fill" : "checkmark.seal.fill"))
                         .font(.system(size: 11.5, weight: .semibold))
@@ -241,6 +241,8 @@ public struct ConnectionDoctorSheet: View {
 
     private func startDiagnosis() {
         diagnosisTask?.cancel()
+        diagnosisGeneration &+= 1
+        let expectedGeneration = diagnosisGeneration
         report = SSHConnectionDoctor.makeInitialReport(for: session)
         isRunning = true
 
@@ -254,12 +256,13 @@ public struct ConnectionDoctorSheet: View {
                 availableSessions: pool
             ) { interim in
                 Task { @MainActor in
-                    guard !Task.isCancelled else { return }
+                    guard self.diagnosisGeneration == expectedGeneration else { return }
                     self.report = interim
                 }
             }
             guard !Task.isCancelled else { return }
             await MainActor.run {
+                guard self.diagnosisGeneration == expectedGeneration else { return }
                 self.report = finalReport
                 self.isRunning = false
             }
@@ -361,8 +364,7 @@ private struct DoctorStageCardView: View {
                 .font(.system(size: 13))
                 .foregroundColor(ApexStyle.secondary.opacity(0.6))
         case .running:
-            ProgressView()
-                .controlSize(.small)
+            ApexMiniSpinner(size: 13, lineWidth: 1.8, tint: ApexStyle.accent)
         case .passed:
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 14))

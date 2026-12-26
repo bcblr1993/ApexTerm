@@ -36,6 +36,7 @@ public struct ProcessInspectorView: View {
     @State private var pendingSystemdTarget: SystemdServiceItem? = nil
     @State private var fetchTask: Task<Void, Never>? = nil
     @State private var mutationTask: Task<Void, Never>? = nil
+    @State private var startingForwardTunnelIDs: Set<UUID> = []
 
     public enum InspectorMode: String, CaseIterable, Identifiable {
         case processes = "活跃进程"
@@ -141,7 +142,7 @@ public struct ProcessInspectorView: View {
             }
             Button("取消", role: .cancel) {}
         } message: { proc in
-            Text("确定要向进程 \(proc.command) (PID: \(proc.pid), 用户: \(proc.user)) 发送信号吗？")
+            Text("确定要向进程 \(proc.command) (PID: \(String(proc.pid)), 用户: \(proc.user)) 发送信号吗？")
         }
         .confirmationDialog(
             "容器操作确认",
@@ -201,8 +202,7 @@ public struct ProcessInspectorView: View {
             Spacer()
             
             if isLoading {
-                ProgressView()
-                    .controlSize(.small)
+                ApexMiniSpinner(size: 13, lineWidth: 1.8, tint: ApexStyle.accent)
                     .padding(.trailing, 4)
             }
             
@@ -426,7 +426,7 @@ public struct ProcessInspectorView: View {
             // Table Header
             HStack(spacing: 8) {
                 Text("PID")
-                    .frame(width: 60, alignment: .leading)
+                    .frame(width: 68, alignment: .leading)
                 Text("用户")
                     .frame(width: 80, alignment: .leading)
                 Text("状态")
@@ -598,7 +598,7 @@ public struct ProcessInspectorView: View {
                 Text("暴露范围")
                     .frame(width: 88, alignment: .leading)
                 Text("PID")
-                    .frame(width: 58, alignment: .leading)
+                    .frame(width: 68, alignment: .leading)
                 Text("所属进程")
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Text("快捷操作")
@@ -776,8 +776,13 @@ public struct ProcessInspectorView: View {
             statusFeedback = "仅支持对 TCP 监听端口建立 SSH 本地转发 (-L)"
             return
         }
+        let resolvedSession = SessionStore.shared.sessions.first(where: { $0.id == session.id }) ?? session
+        guard !resolvedSession.isLocal, !resolvedSession.host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            statusFeedback = "本地终端会话无需建立 SSH 端口转发"
+            return
+        }
         let plan = QuickPortForwardPlanner.plan(
-            for: session,
+            for: resolvedSession,
             item: item,
             existingTunnels: tunnelManager.tunnels,
             activeStates: tunnelManager.activeStates
@@ -791,15 +796,15 @@ public struct ProcessInspectorView: View {
                 statusFeedback = "本地转发已激活：\(plan.localEndpointDisplay) → \(plan.remoteTargetHost):\(plan.remoteTargetPort)"
                 return
             }
-
-            let resolvedSession = SessionStore.shared.sessions.first(where: { $0.id == session.id }) ?? session
-            guard !resolvedSession.isLocal, !resolvedSession.host.isEmpty else {
-                statusFeedback = "已保存本地转发规则 \(plan.localEndpointDisplay) → \(plan.remoteTargetHost):\(plan.remoteTargetPort)"
+            guard !startingForwardTunnelIDs.contains(tunnel.id) else {
+                statusFeedback = "正在启动本地转发 \(plan.localEndpointDisplay)…"
                 return
             }
+            startingForwardTunnelIDs.insert(tunnel.id)
 
             statusFeedback = "正在启动本地转发 \(plan.localEndpointDisplay) → \(plan.remoteTargetHost):\(plan.remoteTargetPort)…"
             Task { @MainActor in
+                defer { startingForwardTunnelIDs.remove(tunnel.id) }
                 let pw = await SSHTunnelManager.resolveSecret(for: resolvedSession)
                 let keyPath = resolvedSession.privateKeyPath
                 let sshpassPath = (sshClient as? NativeSSHSession)?.sshpassExecutablePath
@@ -1068,7 +1073,7 @@ public struct ProcessInspectorView: View {
                     fetchProcessData()
                 }
             } catch is CancellationError {
-                await MainActor.run { self.isLoading = false }
+                // Superseded by a newer mutation or view dismissal; do not clear `isLoading` for a replacement task.
             } catch {
                 await MainActor.run {
                     guard !Task.isCancelled else { return }
@@ -1119,11 +1124,12 @@ private struct ProcessRowView: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Text("\(proc.pid)")
+            Text(verbatim: String(proc.pid))
                 .font(.system(size: 11, design: .monospaced))
                 .monospacedDigit()
+                .lineLimit(1)
                 .foregroundColor(ApexStyle.secondary)
-                .frame(width: 60, alignment: .leading)
+                .frame(width: 68, alignment: .leading)
             
             Text(proc.user)
                 .font(.system(size: 11, design: .monospaced))
@@ -1255,11 +1261,12 @@ private struct ListeningPortRowView: View {
             }
             .frame(width: 88, alignment: .leading)
 
-            Text(item.pid.map { "\($0)" } ?? "—")
+            Text(verbatim: item.pid.map(String.init) ?? "—")
                 .font(.system(size: 11, design: .monospaced))
                 .monospacedDigit()
+                .lineLimit(1)
                 .foregroundColor(ApexStyle.secondary)
-                .frame(width: 58, alignment: .leading)
+                .frame(width: 68, alignment: .leading)
 
             Text(item.processName.isEmpty ? "未知或内核进程" : item.processName)
                 .font(.system(size: 11, weight: .medium, design: .monospaced))
@@ -1288,8 +1295,7 @@ private struct ListeningPortRowView: View {
                     } label: {
                         HStack(spacing: 4) {
                             if tunnelState == .starting {
-                                ProgressView()
-                                    .controlSize(.mini)
+                                ApexMiniSpinner(size: 10, lineWidth: 1.5, tint: ApexStyle.success)
                             } else {
                                 Circle()
                                     .fill(ApexStyle.success)

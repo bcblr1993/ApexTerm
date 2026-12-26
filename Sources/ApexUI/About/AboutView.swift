@@ -183,8 +183,7 @@ public struct AboutView: View {
                         }
                     case .downloading(let progress, _, _):
                         HStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.small)
+                            ApexMiniSpinner(size: 13, lineWidth: 1.8, tint: ApexStyle.accent)
                             Text("\(L10n.downloadingUpdate) \(Int(progress * 100))%")
                                 .font(.caption)
                                 .monospacedDigit()
@@ -202,8 +201,7 @@ public struct AboutView: View {
                         }
                     case .preparing(let msg):
                         HStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.small)
+                            ApexMiniSpinner(size: 13, lineWidth: 1.8, tint: ApexStyle.accent)
                             Text(msg)
                                 .font(.caption)
                                 .foregroundColor(ApexStyle.secondary)

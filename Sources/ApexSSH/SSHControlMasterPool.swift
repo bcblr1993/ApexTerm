@@ -361,7 +361,9 @@ public final class SSHControlMasterPool: @unchecked Sendable {
         }
     }
 
-    public func closeAll() {
+    /// Closes all managed ControlMaster sockets (e.g. on application termination or user disabling pooling).
+    /// Pass `synchronous: true` during app exit so `ssh -O exit` finishes before the process exits.
+    public func closeAll(synchronous: Bool = false) {
         let drained: [PoolEntry] = {
             lock.lock()
             defer { lock.unlock() }
@@ -370,6 +372,33 @@ public final class SSHControlMasterPool: @unchecked Sendable {
             creationGates.removeAll()
             return all
         }()
+
+        guard !drained.isEmpty else { return }
+
+        if synchronous && !usesCustomTeardownHandler {
+            let group = DispatchGroup()
+            for entry in drained {
+                guard entry.controlSocketOption != "ControlPath=none",
+                      FileManager.default.fileExists(atPath: entry.socketPath) else {
+                    continue
+                }
+                group.enter()
+                Self.teardownQueue.async {
+                    Self.performControlSocketExitSync(
+                        socketPath: entry.socketPath,
+                        controlOption: entry.controlSocketOption,
+                        destination: entry.destination,
+                        port: entry.port,
+                        distributionChannel: entry.distributionChannel,
+                        bridgeExecutableURL: entry.bridgeExecutableURL,
+                        sandboxPaths: entry.sandboxPaths
+                    )
+                    group.leave()
+                }
+            }
+            _ = group.wait(timeout: .now() + 2.0)
+            return
+        }
 
         for entry in drained {
             teardownHandler(

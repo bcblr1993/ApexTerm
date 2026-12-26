@@ -150,10 +150,7 @@ public struct BroadcastBar: View {
                 
                 if isBroadcastActive {
                     TextField(L10n.broadcastPlaceholder, text: $broadcastText, onCommit: {
-                        if !broadcastText.isEmpty {
-                            onBroadcastSubmit(broadcastText + "\n")
-                            broadcastText = ""
-                        }
+                        submitBroadcastIfValid()
                     })
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 12, design: .monospaced))
@@ -167,10 +164,7 @@ public struct BroadcastBar: View {
                         size: .small,
                         isProminent: true
                     ) {
-                        if !broadcastText.isEmpty {
-                            onBroadcastSubmit(broadcastText + "\n")
-                            broadcastText = ""
-                        }
+                        submitBroadcastIfValid()
                     }
                     .fixedSize()
                     .disabled(broadcastText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || resolvedTargetCount == 0)
@@ -282,6 +276,16 @@ public struct BroadcastBar: View {
             let prodNames = targetTabs.filter { !$0.isSelected && $0.environmentTier == .prod }.map(\.title).joined(separator: "、")
             Text("未选中的标签页包含生产环境 [PROD] 主机（\(prodNames)）。当前广播模式已激活，全选后命令将立即同步发送至这些生产主机。")
         }
+    }
+
+    public static func canSubmitBroadcast(text: String, targetCount: Int) -> Bool {
+        targetCount > 0 && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func submitBroadcastIfValid() {
+        guard Self.canSubmitBroadcast(text: broadcastText, targetCount: resolvedTargetCount) else { return }
+        onBroadcastSubmit(broadcastText + "\n")
+        broadcastText = ""
     }
 
     @ViewBuilder

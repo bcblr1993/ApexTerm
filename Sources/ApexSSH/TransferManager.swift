@@ -1194,7 +1194,8 @@ public final class TransferManager: ObservableObject {
         process.standardError = FileHandle.nullDevice
         if let secret, !secret.isEmpty, let passBin = nativeSession.sshpassExecutablePath {
             process.executableURL = URL(fileURLWithPath: passBin)
-            process.arguments = nativeSession.sshpassArguments(secret: secret, tool: "/usr/bin/rsync") + rsyncArgs
+            process.environment = NativeSSHSession.processEnvironment(withSSHPass: secret)
+            process.arguments = nativeSession.sshpassEnvArguments(tool: "/usr/bin/rsync") + rsyncArgs
         } else {
             process.executableURL = URL(fileURLWithPath: "/usr/bin/rsync")
             process.arguments = rsyncArgs

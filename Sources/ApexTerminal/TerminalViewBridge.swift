@@ -125,30 +125,35 @@ public struct TerminalRepresentable: NSViewRepresentable {
         terminal.multilinePasteGuardEnabled = multilinePasteGuardEnabled
         terminal.prodPasteGuardEnabled = prodPasteGuardEnabled
         terminal.isProductionEnvironment = isProductionEnvironment
-        terminal.ligaturesEnabled = ligaturesEnabled
-        terminal.lineHeightMultiple = lineHeightMultiple
-        terminal.environmentWatermarkText = environmentWatermarkText
         terminal.onResize = onResize
         terminal.onFileDrop = onFileDrop
         terminal.onFocus = onFocus
         terminal.onExportTranscript = onExportTranscript
         terminal.onCloseCurrentSession = onCloseCurrentSession
         terminal.onCloseAllSessions = onCloseAllSessions
+
+        let appearanceChanged = terminal.applyBatchedAppearanceUpdate(
+            ligaturesEnabled: ligaturesEnabled,
+            lineHeightMultiple: lineHeightMultiple,
+            environmentWatermarkText: environmentWatermarkText,
+            applyImmediately: false
+        )
         
         terminal.bindUpdateHandler(to: ringBuffer)
         
-        // If textStorage is empty but ringBuffer already contains output, force immediate rehydration
-        if (terminal.textStorage?.length ?? 0) == 0 && (ringBuffer.totalCommittedCount > 0 || !ringBuffer.currentActiveLine.isEmpty) {
-            terminal.refresh()
-        }
-        
-        nsView.terminalView.notifyDimensionsChangedIfNeeded(immediate: false)
-        
+        let needsRehydrate = (terminal.textStorage?.length ?? 0) == 0 && (ringBuffer.totalCommittedCount > 0 || !ringBuffer.currentActiveLine.isEmpty)
         let shouldFocus = isFocused && (!context.coordinator.wasFocused || bufferChanged)
         context.coordinator.wasFocused = isFocused
-        if shouldFocus {
-            if let window = nsView.window, window.firstResponder != terminal {
-                DispatchQueue.main.async {
+        if appearanceChanged || needsRehydrate || shouldFocus || bufferChanged {
+            DispatchQueue.main.async { [weak terminal, weak nsView] in
+                guard let terminal else { return }
+                if appearanceChanged {
+                    terminal.applyAppSettings()
+                } else if needsRehydrate {
+                    terminal.refresh()
+                }
+                terminal.notifyDimensionsChangedIfNeeded(immediate: false)
+                if shouldFocus, let window = nsView?.window, window.firstResponder != terminal {
                     window.makeFirstResponder(terminal)
                 }
             }
@@ -1017,9 +1022,10 @@ public final class NativeTerminalView: NSTextView {
     public var multilinePasteGuardEnabled: Bool = true
     public var prodPasteGuardEnabled: Bool = true
     public var isProductionEnvironment: Bool = false
+    private var isApplyingBatchedAppearance = false
     public var ligaturesEnabled: Bool = false {
         didSet {
-            if oldValue != ligaturesEnabled {
+            if !isApplyingBatchedAppearance, oldValue != ligaturesEnabled {
                 applyAppSettings()
             }
         }
@@ -1031,17 +1037,40 @@ public final class NativeTerminalView: NSTextView {
                 lineHeightMultiple = clamped
                 return
             }
-            if oldValue != clamped {
+            if !isApplyingBatchedAppearance, oldValue != clamped {
                 applyAppSettings()
             }
         }
     }
     public var environmentWatermarkText: String? = nil {
         didSet {
-            if oldValue != environmentWatermarkText {
+            if !isApplyingBatchedAppearance, oldValue != environmentWatermarkText {
                 applyAppSettings()
             }
         }
+    }
+
+    @discardableResult
+    func applyBatchedAppearanceUpdate(
+        ligaturesEnabled newLigatures: Bool,
+        lineHeightMultiple newLineHeight: CGFloat,
+        environmentWatermarkText newWatermark: String?,
+        applyImmediately: Bool
+    ) -> Bool {
+        let clampedHeight = Self.clampedLineHeightMultiple(newLineHeight)
+        let changed = (ligaturesEnabled != newLigatures)
+            || (lineHeightMultiple != clampedHeight)
+            || (environmentWatermarkText != newWatermark)
+        guard changed else { return false }
+        isApplyingBatchedAppearance = true
+        ligaturesEnabled = newLigatures
+        lineHeightMultiple = clampedHeight
+        environmentWatermarkText = newWatermark
+        isApplyingBatchedAppearance = false
+        if applyImmediately {
+            applyAppSettings()
+        }
+        return true
     }
     public var pasteConfirmationHandler: ((PasteSafetyAnalysis) -> PasteSafetyAction)? = nil
     public private(set) var bellTriggerCount: Int = 0
@@ -1883,8 +1912,10 @@ public final class NativeTerminalView: NSTextView {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.syncTriggerAutoResponseFlag()
+                self.isApplyingBatchedAppearance = true
                 self.ligaturesEnabled = AppSettings.shared.ligaturesEnabled
                 self.lineHeightMultiple = Self.clampedLineHeightMultiple(CGFloat(AppSettings.shared.lineHeightMultiple))
+                self.isApplyingBatchedAppearance = false
                 self.applyAppSettings()
             }
         }
@@ -2543,12 +2574,11 @@ public final class NativeTerminalView: NSTextView {
             needsDisplay = true
             return
         }
-        cursorBlinkTimer?.invalidate()
         isCursorVisible = true
         needsDisplay = true
         cursorBlinkTimer = Timer.scheduledTimer(withTimeInterval: 0.55, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self = self else { return }
+            MainActor.assumeIsolated {
+                guard let self else { return }
                 self.isCursorVisible.toggle()
                 if let rect = self.getCursorRect() {
                     if let old = self.lastRenderedCursorRect, old != rect {
@@ -4455,7 +4485,7 @@ public final class NativeTerminalView: NSTextView {
                         clearFind()
                         (enclosingScrollView as? NativeTerminalScrollView)?.searchBarOverlay.updateMatchLabel()
                     }
-                    if currentTotal == lastCommittedIndex && active == renderedActiveLine {
+                    if !renderSnap.canIncrementalRewind && currentTotal == lastCommittedIndex && active == renderedActiveLine {
                         if snap.wasPinnedToBottom {
                             scrollToBottom(forceLayout: true)
                         } else if let clipView = enclosingScrollView?.contentView {
@@ -4473,8 +4503,9 @@ public final class NativeTerminalView: NSTextView {
                 }
             }
 
+            let effectiveBufferCleared = renderSnap.willRestoreSnapshot ? false : bufferCleared
             let rewindTarget = min(currentTotal, rewindWatermark ?? currentTotal)
-            let rewoundLines = (!bufferCleared && rewindTarget < lastCommittedIndex) ? Int(lastCommittedIndex - rewindTarget) : 0
+            let rewoundLines = (!effectiveBufferCleared && rewindTarget < lastCommittedIndex) ? Int(lastCommittedIndex - rewindTarget) : 0
             let canIncrementalRewind = renderSnap.canIncrementalRewind && rewoundLines > 0
             let isCleared = renderSnap.isCleared
             if (exitedAlternateScreen || isCleared) && !currentMatches.isEmpty {

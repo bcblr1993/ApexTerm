@@ -325,10 +325,13 @@ public struct AuditLogViewerSheet: View {
             guard !Task.isCancelled else { return }
             isLoadingFiles = false
             files = loaded
+            let previousSelectedID = selectedFileID
             if selectedFileID == nil || !loaded.contains(where: { $0.id == selectedFileID }) {
                 selectedFileID = loaded.first?.id
             }
-            loadSelectedTail()
+            if selectedFileID == previousSelectedID {
+                loadSelectedTail()
+            }
         }
     }
 

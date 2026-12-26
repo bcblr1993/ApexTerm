@@ -833,7 +833,17 @@ public final class SSHTunnelManager: ObservableObject {
         )
         
         do {
+            do {
             try process.run()
+            try? pipe.fileHandleForWriting.close()
+        } catch {
+            pipe.fileHandleForReading.readabilityHandler = nil
+            try? pipe.fileHandleForWriting.close()
+            processes.removeValue(forKey: id)
+            stderrPipes.removeValue(forKey: id)
+            activeStates[id] = .failed(error.localizedDescription)
+            throw error
+        }
             try? pipe.fileHandleForWriting.close()
             if logFd < 0 {
                 self.activeStates[id] = .active
@@ -876,6 +886,22 @@ public final class SSHTunnelManager: ObservableObject {
                 activeStates[id] = .active
                 reconnectAttempts[id] = 0
                 reconnectStatusNotes.removeValue(forKey: id)
+                // Handshake complete: immediately wipe password file and detach/unlink debug log
+                // so secrets and DEBUG1 logs never linger on disk for the tunnel's lifetime.
+                if let pwPath = res.passwordFilePath {
+                    Self.removePrivatePasswordFile(at: pwPath)
+                    res.passwordFilePath = nil
+                }
+                if let logSource = res.logSource {
+                    res.logSource = nil
+                    res.logPath = nil
+                    runtimeResources[id] = res
+                    logSource.cancel()
+                } else if let logPath = res.logPath {
+                    _ = unlink(logPath)
+                    res.logPath = nil
+                    runtimeResources[id] = res
+                }
                 break
             }
         }
@@ -924,16 +950,18 @@ public final class SSHTunnelManager: ObservableObject {
 
     public func stopTunnel(id: UUID) {
         manualStopIDs.insert(id)
+        lastStartParameters.removeValue(forKey: id)
         stopTunnelProcessOnly(id: id)
         reconnectAttempts[id] = 0
         reconnectStatusNotes.removeValue(forKey: id)
         activeStates[id] = .stopped
     }
     
-    public func stopAll() {
+    public func stopAll(synchronous: Bool = false) {
         for id in Set(processes.keys).union(reconnectTasks.keys) {
             manualStopIDs.insert(id)
         }
+        lastStartParameters.removeAll()
         for (_, task) in reconnectTasks {
             task.cancel()
         }
@@ -943,7 +971,7 @@ public final class SSHTunnelManager: ObservableObject {
         }
         for (id, proc) in processes {
             proc.terminationHandler = nil
-            Self.terminateTunnelProcessTree(proc)
+            Self.terminateTunnelProcessTree(proc, synchronous: synchronous)
             cleanupTunnelResources(for: id)
             activeStates[id] = .stopped
         }
@@ -1089,7 +1117,17 @@ public final class SSHTunnelManager: ObservableObject {
             pipe: pipe,
             logFd: -1
         )
-        try process.run()
+        do {
+            try process.run()
+            try? pipe.fileHandleForWriting.close()
+        } catch {
+            pipe.fileHandleForReading.readabilityHandler = nil
+            try? pipe.fileHandleForWriting.close()
+            processes.removeValue(forKey: id)
+            stderrPipes.removeValue(forKey: id)
+            activeStates[id] = .failed(error.localizedDescription)
+            throw error
+        }
     }
 
     nonisolated private static func makeLogDispatchSource(
@@ -1477,7 +1515,7 @@ public final class SSHTunnelManager: ObservableObject {
         return output
     }
 
-    nonisolated private static func terminateTunnelProcessTree(_ proc: Process) {
+    nonisolated private static func terminateTunnelProcessTree(_ proc: Process, synchronous: Bool = false) {
         guard proc.isRunning else { return }
         let pid = proc.processIdentifier
         guard pid > 0 else {
@@ -1490,8 +1528,7 @@ public final class SSHTunnelManager: ObservableObject {
         }
         proc.terminate()
 
-        // Offload grace-period reaping and SIGKILL escalation off @MainActor.
-        DispatchQueue.global(qos: .utility).async {
+        let escalate: @Sendable () -> Void = {
             for _ in 0..<15 {
                 if !proc.isRunning {
                     return
@@ -1504,6 +1541,42 @@ public final class SSHTunnelManager: ObservableObject {
                 kill(child, SIGKILL)
             }
             kill(pid, SIGKILL)
+        }
+
+        if synchronous {
+            escalate()
+        } else {
+            // Offload grace-period reaping and SIGKILL escalation off @MainActor.
+            DispatchQueue.global(qos: .utility).async(execute: escalate)
+        }
+    }
+
+    /// Removes stale `apx-tun-*.log` and `apx-tun-pw-*` files left behind by abnormal exits.
+    nonisolated public static func cleanupStaleTunnelArtifacts(
+        in directory: URL = FileManager.default.temporaryDirectory,
+        olderThan maxAge: TimeInterval = 300
+    ) {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let cutoff = Date().addingTimeInterval(-max(0, maxAge))
+        for url in entries {
+            let name = url.lastPathComponent
+            let isLog = name.hasPrefix("apx-tun-") && name.hasSuffix(".log")
+            let isPw = name.hasPrefix("apx-tun-pw-")
+            guard isLog || isPw else { continue }
+            let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey])
+            guard values?.isRegularFile != false else { continue }
+            if maxAge <= 0 || (values?.contentModificationDate ?? .distantPast) <= cutoff {
+                if isPw {
+                    Self.removePrivatePasswordFile(at: url.path)
+                } else {
+                    _ = unlink(url.path)
+                }
+            }
         }
     }
 

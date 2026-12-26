@@ -261,7 +261,7 @@ struct RemoteLogViewerSheet: View {
                 Spacer()
 
                 if isLoading {
-                    ProgressView().controlSize(.small)
+                    ApexMiniSpinner(size: 12, lineWidth: 1.6, tint: ApexStyle.accent)
                 }
 
                 ApexIconButton(
@@ -495,7 +495,7 @@ struct RemoteLogViewerSheet: View {
                     self.isLoading = false
                 }
             } catch is CancellationError {
-                await MainActor.run { self.isLoading = false }
+                // Superseded by a newer fetch/action or dismissal; keep replacement task's loading state intact.
             } catch {
                 await MainActor.run {
                     self.rawLogs = "拉取日志失败: \(error.localizedDescription)"
@@ -542,7 +542,7 @@ struct RemoteLogViewerSheet: View {
                     }
                 }
             } catch is CancellationError {
-                await MainActor.run { self.isLoading = false }
+                // Superseded by a newer fetch/action or dismissal; keep replacement task's loading state intact.
             } catch {
                 await MainActor.run {
                     guard !Task.isCancelled else { return }

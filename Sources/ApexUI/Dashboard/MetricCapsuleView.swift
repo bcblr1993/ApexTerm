@@ -69,7 +69,7 @@ public struct MetricCapsuleView: View {
         }) {
             HStack(spacing: compact ? 6 : 12) {
                 if monitoringEnabled && connectionConnecting {
-                    ProgressView().controlSize(.mini)
+                    ApexMiniSpinner(size: 10, lineWidth: 1.5, tint: ApexStyle.accent)
                     Text("监控连接中")
                         .font(.system(size: 11, weight: .medium))
                         .lineLimit(1)
@@ -529,7 +529,7 @@ public struct MetricDetailView: View {
 
             if latest == nil {
                 VStack(spacing: 8) {
-                    if monitoringEnabled && (connectionActive || connectionConnecting) { ProgressView().controlSize(.small) }
+                    if monitoringEnabled && (connectionActive || connectionConnecting) { ApexMiniSpinner(size: 12, lineWidth: 1.6, tint: ApexStyle.accent) }
                     Text(!monitoringEnabled ? "监控已关闭，可在会话设置中开启" : connectionConnecting ? "正在连接，等待监控数据…" : connectionActive ? "等待监控数据…" : "连接已中断，暂无监控数据")
                         .font(.caption)
                         .foregroundColor(ApexStyle.secondary)

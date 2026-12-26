@@ -43,67 +43,99 @@ public final class ProcessSyncSSHCommandExecutor: SyncSSHCommandExecutor, @unche
         environment: [String: String],
         stdinData: Data?
     ) async throws -> SyncSSHExecutionResult {
-        try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: executablePath)
-                process.arguments = arguments
-                if !environment.isEmpty {
-                    var env = ProcessInfo.processInfo.environment
-                    for (k, v) in environment { env[k] = v }
-                    process.environment = env
-                }
+        let activeProcess = OSAllocatedUnfairLock<Process?>(initialState: nil)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    if Task.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: executablePath)
+                    process.arguments = arguments
+                    if !environment.isEmpty {
+                        var env = ProcessInfo.processInfo.environment
+                        for (k, v) in environment { env[k] = v }
+                        process.environment = env
+                    }
 
-                let stdoutPipe = Pipe()
-                let stderrPipe = Pipe()
-                let stdinPipe = Pipe()
-                process.standardOutput = stdoutPipe
-                process.standardError = stderrPipe
-                process.standardInput = stdinPipe
+                    let stdoutPipe = Pipe()
+                    let stderrPipe = Pipe()
+                    let stdinPipe = Pipe()
+                    process.standardOutput = stdoutPipe
+                    process.standardError = stderrPipe
+                    process.standardInput = stdinPipe
 
-                do {
-                    try process.run()
-                } catch {
-                    continuation.resume(throwing: error)
-                    return
-                }
-
-                let group = DispatchGroup()
-                final class DataBox: @unchecked Sendable {
-                    var stdout = Data()
-                    var stderr = Data()
-                }
-                let box = DataBox()
-
-                group.enter()
-                DispatchQueue.global(qos: .utility).async {
-                    box.stdout = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-                    group.leave()
-                }
-
-                group.enter()
-                DispatchQueue.global(qos: .utility).async {
-                    box.stderr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-                    group.leave()
-                }
-
-                if let stdinData, !stdinData.isEmpty {
+                    activeProcess.withLock { $0 = process }
                     do {
-                        try stdinPipe.fileHandleForWriting.write(contentsOf: stdinData)
+                        try process.run()
                     } catch {
-                        // Process may have exited early; wait for exit status and stderr
+                        activeProcess.withLock { $0 = nil }
+                        try? stdoutPipe.fileHandleForWriting.close()
+                        try? stderrPipe.fileHandleForWriting.close()
+                        try? stdinPipe.fileHandleForWriting.close()
+                        continuation.resume(throwing: error)
+                        return
+                    }
+                    try? stdoutPipe.fileHandleForWriting.close()
+                    try? stderrPipe.fileHandleForWriting.close()
+                    if Task.isCancelled, process.isRunning {
+                        process.terminate()
+                    }
+
+                    let group = DispatchGroup()
+                    final class DataBox: @unchecked Sendable {
+                        var stdout = Data()
+                        var stderr = Data()
+                    }
+                    let box = DataBox()
+
+                    group.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        box.stdout = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                        group.leave()
+                    }
+
+                    group.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        box.stderr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                        group.leave()
+                    }
+
+                    if let stdinData, !stdinData.isEmpty {
+                        do {
+                            try stdinPipe.fileHandleForWriting.write(contentsOf: stdinData)
+                        } catch {
+                            // Process may have exited early; wait for exit status and stderr
+                        }
+                    }
+                    try? stdinPipe.fileHandleForWriting.close()
+
+                    process.waitUntilExit()
+                    group.wait()
+                    activeProcess.withLock { $0 = nil }
+
+                    if Task.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+
+                    continuation.resume(returning: SyncSSHExecutionResult(
+                        exitCode: process.terminationStatus,
+                        stdout: box.stdout,
+                        stderr: box.stderr
+                    ))
+                }
+            }
+        } onCancel: {
+            if let proc = activeProcess.withLock({ $0 }), proc.isRunning {
+                proc.terminate()
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.15) {
+                    if proc.isRunning {
+                        kill(proc.processIdentifier, SIGKILL)
                     }
                 }
-                try? stdinPipe.fileHandleForWriting.close()
-
-                process.waitUntilExit()
-                group.wait()
-
-                continuation.resume(returning: SyncSSHExecutionResult(
-                    exitCode: process.terminationStatus,
-                    stdout: box.stdout,
-                    stderr: box.stderr
-                ))
             }
         }
     }
@@ -595,13 +627,32 @@ public final class SFTPSyncBackend: CloudStorageBackend, @unchecked Sendable {
         if let override = sshpassPathOverride, FileManager.default.isExecutableFile(atPath: override) {
             return override
         }
-        let candidates: [String] = [
-            Bundle.main.resourceURL?.appendingPathComponent("sshpass").path,
-            Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/sshpass").path,
-            "/opt/homebrew/bin/sshpass",
-            "/usr/local/bin/sshpass",
-            "/usr/bin/sshpass"
+        return Self.resolveBundledOrSystemSSHPass(
+            bundleURL: Bundle.main.bundleURL,
+            executableURL: Bundle.main.executableURL,
+            resourceURL: Bundle.main.resourceURL
+        )
+    }
+
+    public static func resolveBundledOrSystemSSHPass(
+        bundleURL: URL = Bundle.main.bundleURL,
+        executableURL: URL? = Bundle.main.executableURL,
+        resourceURL: URL? = Bundle.main.resourceURL,
+        includeSystemPaths: Bool = true
+    ) -> String? {
+        var candidates: [String] = [
+            executableURL?.deletingLastPathComponent().appendingPathComponent("sshpass").path,
+            bundleURL.appendingPathComponent("Contents/MacOS/sshpass").path,
+            resourceURL?.appendingPathComponent("sshpass").path,
+            bundleURL.appendingPathComponent("Contents/Resources/sshpass").path
         ].compactMap { $0 }
+        if includeSystemPaths {
+            candidates.append(contentsOf: [
+                "/opt/homebrew/bin/sshpass",
+                "/usr/local/bin/sshpass",
+                "/usr/bin/sshpass"
+            ])
+        }
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 

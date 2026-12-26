@@ -1043,11 +1043,12 @@ public struct SessionEditModal: View {
                     icon: "checkmark",
                     tint: ApexStyle.accent,
                     size: .regular,
-                    isProminent: true
+                    isProminent: true,
+                    isLoading: isSaving
                 ) {
                     saveSession()
                 }
-                .disabled(host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !isValidPort || authValidationMessage != nil || customOptionsValidationMessage != nil || envValidationMessage != nil || jumpCycleMessage != nil)
+                .disabled(isSaving || host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !isValidPort || authValidationMessage != nil || customOptionsValidationMessage != nil || envValidationMessage != nil || jumpCycleMessage != nil)
                 .keyboardShortcut(.defaultAction)
             }
             .padding(ApexStyle.s4)

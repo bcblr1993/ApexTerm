@@ -469,8 +469,8 @@ public final class ExternalEditSessionManager: ObservableObject {
             editorAppURL: editorAppURL
         )
 
-        Self.registerActiveStagingID(editID.uuidString)
         try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        Self.registerActiveStagingID(editID.uuidString)
 
         let placeholder = ActiveEditSession(
             id: editID,

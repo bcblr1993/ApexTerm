@@ -132,13 +132,12 @@ public struct KubernetesOpsView: View {
                     .foregroundColor(ApexStyle.secondary)
 
                 Picker("上下文", selection: $selectedContext) {
-                    if contexts.isEmpty {
+                    if contexts.isEmpty || selectedContext.isEmpty {
                         Text("默认上下文").tag("")
-                    } else {
-                        ForEach(contexts) { ctx in
-                            Text(ctx.isCurrent ? "\(ctx.name) (当前)" : ctx.name)
-                                .tag(ctx.name)
-                        }
+                    }
+                    ForEach(contexts) { ctx in
+                        Text(ctx.isCurrent ? "\(ctx.name) (当前)" : ctx.name)
+                            .tag(ctx.name)
                     }
                 }
                 .labelsHidden()
@@ -175,8 +174,7 @@ public struct KubernetesOpsView: View {
             Spacer()
 
             if isLoading {
-                ProgressView()
-                    .controlSize(.small)
+                ApexMiniSpinner(size: 13, lineWidth: 1.8, tint: ApexStyle.accent)
             }
 
             Text("\(filteredPods.count) Pods")
@@ -792,7 +790,7 @@ public struct KubernetesPodLogsSheet: View {
                 Spacer()
 
                 if isLoading {
-                    ProgressView().controlSize(.small)
+                    ApexMiniSpinner(size: 12, lineWidth: 1.6, tint: ApexStyle.accent)
                 }
 
                 ApexIconButton(
@@ -951,12 +949,16 @@ public struct KubernetesPodLogsSheet: View {
                 for await result in stream {
                     if Task.isCancelled { break }
                     await MainActor.run {
+                        guard !Task.isCancelled else { return }
                         self.rawLogs = result.output
                         self.isLoading = false
                     }
                 }
-                await MainActor.run {
-                    self.isLoading = false
+                if !Task.isCancelled {
+                    await MainActor.run {
+                        guard !Task.isCancelled else { return }
+                        self.isLoading = false
+                    }
                 }
             } else {
                 let result = await KubernetesOperations.fetchPodLogs(

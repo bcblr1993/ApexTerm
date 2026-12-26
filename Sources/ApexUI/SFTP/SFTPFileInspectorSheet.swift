@@ -143,7 +143,7 @@ public struct SFTPFileInspectorSheet: View {
 
                         if isComputingChecksum {
                             HStack(spacing: 8) {
-                                ProgressView().controlSize(.small)
+                                ApexMiniSpinner(size: 12, lineWidth: 1.6, tint: ApexStyle.accent)
                                 Text("正在远端服务器计算 \(algorithm.rawValue) 摘要...")
                                     .font(.caption)
                                     .foregroundColor(ApexStyle.secondary)

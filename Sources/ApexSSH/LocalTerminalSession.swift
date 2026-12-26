@@ -56,16 +56,12 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
     public private(set) var connectionState: SSHConnectionState {
         get { stateLock.withLock { storedConnectionState } }
         set {
-            let changed: Bool = stateLock.withLock {
-                if storedConnectionState != newValue {
-                    storedConnectionState = newValue
-                    return true
-                }
-                return false
+            let handler: (@Sendable (SSHConnectionState) -> Void)? = stateLock.withLock {
+                guard storedConnectionState != newValue else { return nil }
+                storedConnectionState = newValue
+                return stateChangeHandler
             }
-            if changed {
-                stateChangeHandler?(newValue)
-            }
+            handler?(newValue)
         }
     }
     
@@ -519,15 +515,21 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
 
         var pid: pid_t = 0
         if DistributionChannel.current == .appStore {
-            let spawned = try Self.spawnPTYWithPosixSpawn(
-                shellPath: shellPath,
-                argv: launchPlan.argv,
-                environment: envVars,
-                workingDirectory: workingDir,
-                windowSize: &win
-            )
-            master = spawned.master
-            pid = spawned.pid
+            do {
+                let spawned = try Self.spawnPTYWithPosixSpawn(
+                    shellPath: shellPath,
+                    argv: launchPlan.argv,
+                    environment: envVars,
+                    workingDirectory: workingDir,
+                    windowSize: &win
+                )
+                master = spawned.master
+                pid = spawned.pid
+            } catch {
+                cleanupShellIntegrationTempDir()
+                self.connectionState = .failed(error.localizedDescription)
+                throw error
+            }
         } else {
             // Allocate all C buffers before forkpty so the child executes strictly async-signal-safe calls
             // while acquiring a controlling terminal (/dev/tty) via setsid + TIOCSCTTY.
@@ -1141,10 +1143,13 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
                 guard let self = self, self.connectionState == .connected else { break }
                 let rawOutput = await self.sampleLocalMacOSMetrics()
                 if !rawOutput.isEmpty {
-                    var net = self.prevNet
-                    let snapshot = monitor.parseMacOSOutput(rawOutput, prevNet: &net)
-                    self.prevNet = net
-                    self.metricsHandler?(snapshot)
+                    let (snapshot, handler): (ServerMetricsSnapshot, (@Sendable (ServerMetricsSnapshot) -> Void)?) = self.stateLock.withLock {
+                        var net = self.prevNet
+                        let snap = monitor.parseMacOSOutput(rawOutput, prevNet: &net)
+                        self.prevNet = net
+                        return (snap, self.metricsHandler)
+                    }
+                    handler?(snapshot)
                 }
                 try? await Task.sleep(nanoseconds: 1_500_000_000) // 1.5s smooth sampling interval
             }
@@ -1152,24 +1157,43 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
     }
     
     private func sampleLocalMacOSMetrics() async -> String {
-        return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/bin/sh")
-                process.arguments = ["-c", AgentlessMonitor.macosProbeCommand]
-                let pipe = Pipe()
-                process.standardInput = FileHandle.nullDevice
-                process.standardOutput = pipe
-                process.standardError = FileHandle.nullDevice
-                do {
-                    try process.run()
-                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                    process.waitUntilExit()
-                    let output = String(data: data, encoding: .utf8) ?? ""
-                    continuation.resume(returning: output)
-                } catch {
-                    continuation.resume(returning: "")
+        let activeProcess = OSAllocatedUnfairLock<Process?>(initialState: nil)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    guard !Task.isCancelled else {
+                        continuation.resume(returning: "")
+                        return
+                    }
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: "/bin/sh")
+                    process.arguments = ["-c", AgentlessMonitor.macosProbeCommand]
+                    let pipe = Pipe()
+                    process.standardInput = FileHandle.nullDevice
+                    process.standardOutput = pipe
+                    process.standardError = FileHandle.nullDevice
+                    activeProcess.withLock { $0 = process }
+                    do {
+                        try process.run()
+                        try? pipe.fileHandleForWriting.close()
+                        if Task.isCancelled {
+                            Self.terminateProcessSubtree(process)
+                        }
+                        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                        process.waitUntilExit()
+                        activeProcess.withLock { $0 = nil }
+                        let output = String(data: data, encoding: .utf8) ?? ""
+                        continuation.resume(returning: output)
+                    } catch {
+                        try? pipe.fileHandleForWriting.close()
+                        activeProcess.withLock { $0 = nil }
+                        continuation.resume(returning: "")
+                    }
                 }
+            }
+        } onCancel: {
+            if let proc = activeProcess.withLock({ $0 }) {
+                Self.terminateProcessSubtree(proc)
             }
         }
     }

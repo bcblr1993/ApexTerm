@@ -345,14 +345,35 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
 
     func recordLatencySample(ms: Int) {
         let clamped = max(1, ms)
-        stateLock.withLock {
-            lastLatencyMs = clamped
-        }
+        // Publish outside `stateLock` so subscribers reading `connectionState` or other
+        // lock-protected properties never deadlock on the non-recursive `NSLock`.
+        lastLatencyMs = clamped
     }
 
     private func clearLatencySample() {
-        stateLock.withLock {
-            lastLatencyMs = nil
+        lastLatencyMs = nil
+    }
+
+    /// Removes stale `apx-conn-*.log` files left behind by abnormal process termination or crashes.
+    public static func cleanupStaleConnectionLogs(
+        in directory: URL = FileManager.default.temporaryDirectory,
+        olderThan maxAge: TimeInterval = 300
+    ) {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let cutoff = Date().addingTimeInterval(-max(0, maxAge))
+        for url in entries {
+            let name = url.lastPathComponent
+            guard name.hasPrefix("apx-conn-"), name.hasSuffix(".log") else { continue }
+            let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey])
+            guard values?.isRegularFile != false else { continue }
+            if maxAge <= 0 || (values?.contentModificationDate ?? .distantPast) <= cutoff {
+                _ = unlink(url.path)
+            }
         }
     }
 
@@ -754,8 +775,8 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         stateLock.withLock {
             cancelZmodemIdleFlushTimerLocked()
             zmodemIdleFlushTimer = timer
+            timer.resume()
         }
-        timer.resume()
     }
 
     private func resetZmodemOnTeardown() {
@@ -897,6 +918,21 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         return args
     }
 
+    /// Builds `sshpass -e` arguments (reading from `SSHPASS` env) so plaintext secrets never appear in `argv`.
+    func sshpassEnvArguments(tool: String) -> [String] {
+        var args = ["-e"]
+        if usesKeyPassphrase { args.append(contentsOf: ["-P", "passphrase"]) }
+        args.append(tool)
+        return args
+    }
+
+    /// Returns an inherited process environment populated with `SSHPASS` for `sshpass -e`.
+    static func processEnvironment(withSSHPass secret: String) -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        env["SSHPASS"] = secret
+        return env
+    }
+
     /// Every child operation owns its grant independently, including cancellation cleanup.
     func acquirePrivateKeyAccess() throws -> FileAccessLease? {
         guard distributionChannel == .appStore,
@@ -938,11 +974,19 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         var toolPath = binaryPath
         var toolArguments = arguments
         let usesPasswordHelper = binaryPath != "/usr/bin/ssh" && binaryPath != "/usr/bin/scp"
+        var extractedInlineSecret: String?
         if usesPasswordHelper {
-            guard binaryPath == sshpassExecutablePath, arguments.count >= 3,
-                  arguments[0] == "-p" else { throw CocoaError(.fileReadCorruptFile) }
-            // Optional `-P <prompt>` follows the secret for key passphrases.
-            let toolIndex = arguments[2] == "-P" ? 4 : 2
+            guard binaryPath == sshpassExecutablePath, arguments.count >= 2 else { throw CocoaError(.fileReadCorruptFile) }
+            let toolIndex: Int
+            if arguments[0] == "-p" {
+                guard arguments.count >= 3 else { throw CocoaError(.fileReadCorruptFile) }
+                extractedInlineSecret = arguments[1]
+                toolIndex = arguments[2] == "-P" ? 4 : 2
+            } else if arguments[0] == "-e" {
+                toolIndex = arguments[1] == "-P" ? 3 : 1
+            } else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
             guard arguments.count > toolIndex else { throw CocoaError(.fileReadCorruptFile) }
             toolPath = arguments[toolIndex]
             toolArguments = Array(arguments.dropFirst(toolIndex + 1))
@@ -953,7 +997,7 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         toolArguments = try sandboxPaths.arguments(prependingTo: toolArguments, tool: tool)
         if tool == "scp" { toolArguments = ["-S", bridgeExecutableURL.path] + toolArguments }
         let authentication: ChildProcessAuthentication?
-        if let secret = usesPasswordHelper ? arguments[1] : authenticationSecret ?? stateLock.withLock({ resolvedPassword }), !secret.isEmpty {
+        if let secret = extractedInlineSecret ?? authenticationSecret ?? stateLock.withLock({ resolvedPassword }), !secret.isEmpty {
             let kind: ChildProcessAuthentication.Kind
             kind = usesKeyPassphrase ? .passphrase : .password
             authentication = ChildProcessAuthentication(kind: kind, secret: secret)
@@ -977,6 +1021,7 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         process.executableURL = URL(fileURLWithPath: command.binaryPath)
         process.arguments = command.arguments
         var environment = ProcessInfo.processInfo.environment
+        environment.removeValue(forKey: "SSHPASS")
         environment[ChildProcessFileGrants.environmentKey] = command.grants.fileURL.path
         process.environment = environment
         return command.grants
@@ -1182,9 +1227,9 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
             prevDiskIO = nil
             cachedStaticHostInfo = nil
             storedIsSuspendedWaitingForNetworkOrWake = false
-            lastLatencyMs = nil
             lastPromptRegexScanUptime = 0
         }
+        clearLatencySample()
         let initialStep = SSHConnectionState.connecting(step: "正在准备连接 \(session.host):\(session.port)...")
         let initialHandler = stateLock.withLock { () -> (@Sendable (SSHConnectionState) -> Void)? in
             activeAttemptId = attemptId
@@ -1278,7 +1323,7 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         let usesSSHPAss = (currentResolvedPassword?.isEmpty == false) && (sshpassExecutablePath != nil)
         if let pw = currentResolvedPassword, !pw.isEmpty, let sshpass = sshpassExecutablePath {
             binaryPath = sshpass
-            sshArgs = sshpassArguments(secret: pw, tool: "/usr/bin/ssh") + sshArgs
+            sshArgs = sshpassEnvArguments(tool: "/usr/bin/ssh") + sshArgs
         }
         
         let storeCommand: PreparedStoreCommand?
@@ -1339,7 +1384,8 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         let envVars = Self.ptyEnvironment(
             terminalType: terminalType,
             inherited: ProcessInfo.processInfo.environment,
-            grantsPath: storeCommand?.grants.fileURL.path
+            grantsPath: storeCommand?.grants.fileURL.path,
+            sshpassSecret: (usesSSHPAss && storeCommand == nil) ? currentResolvedPassword : nil
         )
         var cEnv: [UnsafeMutablePointer<CChar>?] = envVars.map { strdup($0) }
         cEnv.append(nil)
@@ -1826,6 +1872,7 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         var outHandler: (@Sendable (Data) -> Void)?
         var stateTransition: (state: SSHConnectionState, handler: (@Sendable (SSHConnectionState) -> Void)?)?
         var shouldEndAssertion = false
+        var establishedLatencyMs: Int?
 
         stateLock.withLock {
             guard self.activeAttemptId == attemptId,
@@ -1895,7 +1942,7 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
                     if self.handshakeStartUptimeNs > 0 {
                         let elapsedNs = DispatchTime.now().uptimeNanoseconds &- self.handshakeStartUptimeNs
                         let elapsedMs = max(1, Int(elapsedNs / 1_000_000))
-                        self.lastLatencyMs = elapsedMs
+                        establishedLatencyMs = elapsedMs
                     }
                     continuationToResume = tracker.continuation
                     tracker.continuation = nil
@@ -1928,6 +1975,10 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
                     stateTransition = (nextState, self.stateChangeHandler)
                 }
             }
+        }
+
+        if let establishedLatencyMs {
+            self.recordLatencySample(ms: establishedLatencyMs)
         }
 
         for diag in pendingDiagnostics {
@@ -2346,10 +2397,10 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
             connectedWakeObserverID = nil
             let wt = wakeHealthCheckTask
             wakeHealthCheckTask = nil
-            if cancelSelfHeal {
-                lastLatencyMs = nil
-            }
             return (ht, mp, obsID, wt)
+        }
+        if cancelSelfHeal {
+            clearLatencySample()
         }
         healTask?.cancel()
         wakeTask?.cancel()
@@ -2516,6 +2567,7 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
             Self.stopCancelledProcess(mProc)
         }
         cancelPendingHandshakeOnDisconnect()
+        resetZmodemOnTeardown()
         endSessionActivityAssertion()
         let (ka, pr, si, source, master, keyAccess, certAccess, grants, pid) = stateLock.withLock {
             () -> (Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?, DispatchSourceRead?, Int32, FileAccessLease?, FileAccessLease?, ChildProcessFileGrants?, pid_t) in
@@ -2876,7 +2928,8 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
             let hasStoreAuth = distributionChannel == .appStore && !(pw?.isEmpty ?? true)
             if let pw = pw, !pw.isEmpty, let sshpass = sshpassExecutablePath {
                 process.executableURL = URL(fileURLWithPath: sshpass)
-                process.arguments = sshpassArguments(secret: pw, tool: "/usr/bin/ssh") + [
+                process.environment = Self.processEnvironment(withSSHPass: pw)
+                process.arguments = sshpassEnvArguments(tool: "/usr/bin/ssh") + [
                     "-o", "StrictHostKeyChecking=accept-new",
                     "-o", "ConnectTimeout=5",
                 ] + authArgs + jumpArgs + ctrlArgs + [
@@ -3111,7 +3164,8 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         let hasStoreAuth = self.distributionChannel == .appStore && !(pw?.isEmpty ?? true)
         if let pw = pw, !pw.isEmpty, let passBin = sshpass {
             process.executableURL = URL(fileURLWithPath: passBin)
-            process.arguments = sshpassArguments(secret: pw, tool: "/usr/bin/ssh") + [
+            process.environment = Self.processEnvironment(withSSHPass: pw)
+            process.arguments = sshpassEnvArguments(tool: "/usr/bin/ssh") + [
                 "-o", "StrictHostKeyChecking=accept-new",
                 "-o", "ConnectTimeout=3",
             ] + authArgs + jumpArgs + ctrlArgs + [
@@ -3140,10 +3194,14 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         _ = ensurePoolLeaseIfNeeded()
         await withControlSocketGate {
             let process = Process()
-            guard let keyAccess = try? self.acquirePrivateKeyAccess() else { return }
-            defer { keyAccess.close() }
-            guard let certAccess = try? self.acquireCertificateAccess() else { return }
-            defer { certAccess.close() }
+            let keyAccess: FileAccessLease?
+            do { keyAccess = try self.acquirePrivateKeyAccess() }
+            catch { return }
+            defer { keyAccess?.close() }
+            let certAccess: FileAccessLease?
+            do { certAccess = try self.acquireCertificateAccess() }
+            catch { return }
+            defer { certAccess?.close() }
             configureAgentlessProcess(process, command: AgentlessMonitor.staticProbeCommand, keyAccess: keyAccess, certAccess: certAccess)
             do {
                 let grants = try self.configureStoreProcess(process, accesses: [keyAccess, certAccess])
@@ -3239,17 +3297,22 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
                 let keyAccess = try self.acquirePrivateKeyAccess()
                 do {
                     let certAccess = try self.acquireCertificateAccess()
-                    let process = Process()
-                    self.configureAgentlessProcess(
-                        process,
-                        command: AgentlessMonitor.persistentStreamProbeCommand(intervalSeconds: interval),
-                        keyAccess: keyAccess,
-                        certAccess: certAccess
-                    )
-                    let outPipe = Pipe()
-                    process.standardOutput = outPipe
-                    let grants = try self.configureStoreProcess(process, accesses: [keyAccess, certAccess])
-                    return .success((process, outPipe, keyAccess, certAccess, grants))
+                    do {
+                        let process = Process()
+                        self.configureAgentlessProcess(
+                            process,
+                            command: AgentlessMonitor.persistentStreamProbeCommand(intervalSeconds: interval),
+                            keyAccess: keyAccess,
+                            certAccess: certAccess
+                        )
+                        let outPipe = Pipe()
+                        process.standardOutput = outPipe
+                        let grants = try self.configureStoreProcess(process, accesses: [keyAccess, certAccess])
+                        return .success((process, outPipe, keyAccess, certAccess, grants))
+                    } catch {
+                        certAccess?.close()
+                        throw error
+                    }
                 } catch {
                     keyAccess?.close()
                     throw error
@@ -3656,7 +3719,12 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
     }
     
     /// Environment for the ssh child; ssh forwards TERM to the remote PTY request.
-    static func ptyEnvironment(terminalType: TerminalType, inherited: [String: String], grantsPath: String?) -> [String] {
+    static func ptyEnvironment(
+        terminalType: TerminalType,
+        inherited: [String: String],
+        grantsPath: String?,
+        sshpassSecret: String? = nil
+    ) -> [String] {
         var envVars = [
             "TERM=\(terminalType.rawValue)",
             "COLORTERM=truecolor",
@@ -3671,7 +3739,10 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         if let grantsPath {
             envVars.append("\(ChildProcessFileGrants.environmentKey)=\(grantsPath)")
         }
-        let overridden: Set<String> = ["TERM", "COLORTERM", "LANG", "LC_ALL", "PATH", ChildProcessFileGrants.environmentKey]
+        if let sshpassSecret, !sshpassSecret.isEmpty {
+            envVars.append("SSHPASS=\(sshpassSecret)")
+        }
+        let overridden: Set<String> = ["TERM", "COLORTERM", "LANG", "LC_ALL", "PATH", "SSHPASS", ChildProcessFileGrants.environmentKey]
         for (k, v) in inherited where !overridden.contains(k) {
             envVars.append("\(k)=\(v)")
         }
@@ -3693,7 +3764,8 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         let hasStoreAuth = self.distributionChannel == .appStore && !(pw?.isEmpty ?? true)
         if let pw = pw, !pw.isEmpty, let passBin = sshpass {
             process.executableURL = URL(fileURLWithPath: passBin)
-            process.arguments = sshpassArguments(secret: pw, tool: "/usr/bin/ssh") + [
+            process.environment = Self.processEnvironment(withSSHPass: pw)
+            process.arguments = sshpassEnvArguments(tool: "/usr/bin/ssh") + [
                 "-o", "StrictHostKeyChecking=accept-new",
                 "-o", "ConnectTimeout=\(connectTimeout)",
             ] + authArgs + jumpArgs + ctrlArgs + [
@@ -3865,7 +3937,8 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         let hasStoreAuth = self.distributionChannel == .appStore && !(pw?.isEmpty ?? true)
         if let pw = pw, !pw.isEmpty, let passBin = sshpass {
             process.executableURL = URL(fileURLWithPath: passBin)
-            process.arguments = sshpassArguments(secret: pw, tool: "/usr/bin/ssh") + baseSSHArgs
+            process.environment = Self.processEnvironment(withSSHPass: pw)
+            process.arguments = sshpassEnvArguments(tool: "/usr/bin/ssh") + baseSSHArgs
         } else {
             process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
             process.arguments = (hasStoreAuth ? [] : ["-o", "BatchMode=yes"]) + baseSSHArgs
@@ -4080,7 +4153,8 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
             let hasStoreAuth = distributionChannel == .appStore && !(pw?.isEmpty ?? true)
             if let pw = pw, !pw.isEmpty, let passBin = sshpass {
                 process.executableURL = URL(fileURLWithPath: passBin)
-                process.arguments = sshpassArguments(secret: pw, tool: "/usr/bin/ssh") + [
+                process.environment = Self.processEnvironment(withSSHPass: pw)
+                process.arguments = sshpassEnvArguments(tool: "/usr/bin/ssh") + [
                     "-o", "StrictHostKeyChecking=accept-new",
                 ] + authArgs + jumpArgs + ctrlArgs + [
                     "-p", "\(session.port)",
@@ -4211,7 +4285,8 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
             
             if let pw = currentResolvedPassword, !pw.isEmpty, let passBin = sshpass {
                 process.executableURL = URL(fileURLWithPath: passBin)
-                process.arguments = sshpassArguments(secret: pw, tool: "/usr/bin/scp") + baseArgs
+                process.environment = Self.processEnvironment(withSSHPass: pw)
+                process.arguments = sshpassEnvArguments(tool: "/usr/bin/scp") + baseArgs
             } else {
                 let hasStoreAuth = distributionChannel == .appStore && !(currentResolvedPassword?.isEmpty ?? true)
                 process.executableURL = URL(fileURLWithPath: "/usr/bin/scp")
@@ -4271,7 +4346,8 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
             
             if let pw = currentResolvedPassword, !pw.isEmpty, let passBin = sshpass {
                 process.executableURL = URL(fileURLWithPath: passBin)
-                process.arguments = sshpassArguments(secret: pw, tool: "/usr/bin/scp") + baseArgs
+                process.environment = Self.processEnvironment(withSSHPass: pw)
+                process.arguments = sshpassEnvArguments(tool: "/usr/bin/scp") + baseArgs
             } else {
                 let hasStoreAuth = distributionChannel == .appStore && !(currentResolvedPassword?.isEmpty ?? true)
                 process.executableURL = URL(fileURLWithPath: "/usr/bin/scp")
@@ -4465,7 +4541,8 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
             let hasStoreAuth = distributionChannel == .appStore && !(pw?.isEmpty ?? true)
             if let pw = pw, !pw.isEmpty, let passBin = sshpass {
                 process.executableURL = URL(fileURLWithPath: passBin)
-                process.arguments = sshpassArguments(secret: pw, tool: "/usr/bin/ssh") + [
+                process.environment = Self.processEnvironment(withSSHPass: pw)
+                process.arguments = sshpassEnvArguments(tool: "/usr/bin/ssh") + [
                     "-o", "StrictHostKeyChecking=accept-new",
                 ] + authArgs + jumpArgs + ctrlArgs + [
                     "-p", "\(session.port)",

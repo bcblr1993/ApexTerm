@@ -4139,124 +4139,8 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         return Self.parseDirectoryListing(output, path: path)
     }
 
-    private static let lsMonthTokens: Set<String> = [
-        "jan", "feb", "mar", "apr", "may", "jun",
-        "jul", "aug", "sep", "oct", "nov", "dec"
-    ]
-
-    private static func parseLSDirectoryDate(
-        isEpoch: Bool,
-        isISO: Bool,
-        parts: [Substring],
-        now: Date = Date()
-    ) -> Date {
-        if isEpoch, let epoch = Double(parts[5]) {
-            return Date(timeIntervalSince1970: epoch)
-        }
-
-        let posixLocale = Locale(identifier: "en_US_POSIX")
-        if isISO {
-            let candidate = "\(parts[5]) \(parts[6])"
-            let formatter = DateFormatter()
-            formatter.locale = posixLocale
-            formatter.timeZone = .current
-            formatter.dateFormat = parts[6].count >= 8 ? "yyyy-MM-dd HH:mm:ss" : "yyyy-MM-dd HH:mm"
-            if let parsed = formatter.date(from: candidate) {
-                return parsed
-            }
-        }
-
-        if parts.count >= 8 {
-            let p5 = String(parts[5])
-            let p6 = String(parts[6])
-            let p7 = String(parts[7])
-            let monthFirst = lsMonthTokens.contains(p5.lowercased())
-            let dayFirst = lsMonthTokens.contains(p6.lowercased())
-            if monthFirst || dayFirst {
-                let month = monthFirst ? p5 : p6
-                let day = monthFirst ? p6 : p5
-                let formatter = DateFormatter()
-                formatter.locale = posixLocale
-                formatter.timeZone = .current
-                if p7.count == 4, p7.allSatisfy(\.isNumber) {
-                    formatter.dateFormat = "MMM d yyyy"
-                    if let parsed = formatter.date(from: "\(month) \(day) \(p7)") {
-                        return parsed
-                    }
-                } else if p7.contains(":") {
-                    let calendar = Calendar.current
-                    let currentYear = calendar.component(.year, from: now)
-                    formatter.dateFormat = p7.count >= 8 ? "MMM d HH:mm:ss yyyy" : "MMM d HH:mm yyyy"
-                    if var parsed = formatter.date(from: "\(month) \(day) \(p7) \(currentYear)") {
-                        if parsed.timeIntervalSince(now) > 180 * 86_400,
-                           let adjusted = calendar.date(byAdding: .year, value: -1, to: parsed) {
-                            parsed = adjusted
-                        }
-                        return parsed
-                    }
-                }
-            }
-        }
-
-        return now
-    }
-
     static func parseDirectoryListing(_ output: String, path: String) -> [SFTPItem] {
-        var items: [SFTPItem] = []
-        let lines = output.components(separatedBy: "\n")
-        for rawLine in lines {
-            let line = rawLine.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
-            let parts = line.split(whereSeparator: { $0.isWhitespace })
-            guard parts.count >= 7 else { continue }
-            let perms = String(parts[0])
-            guard perms.hasPrefix("-") || perms.hasPrefix("d") || perms.hasPrefix("l") else { continue }
-            
-            let isDir = perms.hasPrefix("d")
-            let isLink = perms.hasPrefix("l")
-            let size = UInt64(parts[4]) ?? 0
-            
-            // Check if parts[5] is a unix epoch timestamp (--time-style=+%s or -D '%s')
-            let isEpoch = !parts[5].isEmpty && parts[5].allSatisfy(\.isNumber)
-            let isISO = !isEpoch
-                && parts.count >= 8
-                && parts[5].count == 10
-                && parts[5].filter({ $0 == "-" }).count == 2
-                && parts[6].contains(":")
-            let isStandardThreeTokenDate = !isEpoch && !isISO && parts.count >= 8 && (
-                lsMonthTokens.contains(parts[5].lowercased()) || lsMonthTokens.contains(parts[6].lowercased())
-            )
-            let lastDateIndex = isEpoch ? 5 : (isISO ? 6 : ((isStandardThreeTokenDate || parts.count >= 9) ? 7 : 6))
-            guard parts.count > lastDateIndex else { continue }
-
-            // Scan immediately after the timestamp token and consume exactly ONE column-separator
-            // whitespace so filenames starting with spaces (e.g. " foo.txt") are preserved intact.
-            let afterDate = parts[lastDateIndex].endIndex
-            guard afterDate < line.endIndex else { continue }
-            let nameStart = line[afterDate].isWhitespace ? line.index(after: afterDate) : afterDate
-            let rawName = String(line[nameStart...])
-            if rawName == "." || rawName == ".." || rawName.isEmpty { continue }
-            
-            var name = rawName
-            if isLink, let arrow = rawName.range(of: " -> ") {
-                name = String(rawName[..<arrow.lowerBound])
-            }
-            
-            let modDate = parseLSDirectoryDate(isEpoch: isEpoch, isISO: isISO, parts: parts)
-            
-            let normalizedPath = path == "/" ? "" : (path.hasSuffix("/") ? String(path.dropLast()) : path)
-            let fullPath = "\(normalizedPath)/\(name)"
-            
-            items.append(SFTPItem(
-                name: name,
-                path: fullPath,
-                isDirectory: isDir,
-                isSymlink: isLink,
-                size: size,
-                permissions: Self.permissionMode(from: perms),
-                modificationDate: modDate
-            ))
-        }
-        return items
+        SFTPItem.parseDirectoryListing(output, path: path)
     }
     
     static func scpRemoteSpecifier(username: String, host: String, path: String) -> String {
@@ -4305,6 +4189,7 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
             let sshpass = self.sshpassExecutablePath
             
             var baseArgs: [String] = [
+                "-p",
                 "-r",
                 "-o", "StrictHostKeyChecking=accept-new",
                 "-o", "ConnectTimeout=10",
@@ -4364,6 +4249,7 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
             let sshpass = self.sshpassExecutablePath
             
             var baseArgs: [String] = [
+                "-p",
                 "-r",
                 "-o", "StrictHostKeyChecking=accept-new",
                 "-o", "ConnectTimeout=10",
@@ -4615,18 +4501,7 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
     }
     
     static func permissionMode(from symbolic: String) -> UInt32 {
-        let chars = Array(symbolic.dropFirst().prefix(9))
-        guard chars.count == 9 else { return 0 }
-        var mode: UInt32 = 0
-        for (index, char) in chars.enumerated() {
-            if char == "r" || char == "w" || char == "x" || char == "s" || char == "t" {
-                mode |= 1 << (8 - index)
-            }
-        }
-        if chars[2] == "s" || chars[2] == "S" { mode |= 0o4000 }
-        if chars[5] == "s" || chars[5] == "S" { mode |= 0o2000 }
-        if chars[8] == "t" || chars[8] == "T" { mode |= 0o1000 }
-        return mode
+        SFTPItem.permissionMode(from: symbolic)
     }
 
     /// Quote a remote shell argument without expanding filenames as shell syntax.

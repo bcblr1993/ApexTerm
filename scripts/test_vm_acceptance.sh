@@ -229,6 +229,15 @@ if ! grep -Fq "MultiSourceSyncAndReliabilityTests' passed" "${REPORT_DIR}/v36_sy
     exit 1
 fi
 
+echo "🧪 [Release Regression RG-20] Verifying v1.37.0 Menu Bar Quick Connect, Local Shell Profiles, SFTP Quick Look & Directory Compare/Sync Gate..."
+swift test --jobs 2 --filter "V37MenuBarAndLocalShellTests|V37SFTPQuickLookAndCompareTests" \
+    2>&1 | tee "${REPORT_DIR}/v37_menubar_sftp_regression.log"
+if ! grep -Fq "V37MenuBarAndLocalShellTests' passed" "${REPORT_DIR}/v37_menubar_sftp_regression.log" || \
+   ! grep -Fq "V37SFTPQuickLookAndCompareTests' passed" "${REPORT_DIR}/v37_menubar_sftp_regression.log"; then
+    echo "❌ Required v1.37.0 Menu Bar, Local Shell & SFTP Quick Look/Compare regression (RG-20) did not pass."
+    exit 1
+fi
+
 echo "======================================================="
 echo "🎉 [Tart VM Gate] Quality Gate Cleared! Ready for Release Build."
 echo "======================================================="

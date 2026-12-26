@@ -94,8 +94,9 @@ swift test
 13. **现代终端/容器/高级 SSH/SFTP 门禁 (RG-15 - 每版必测)**：须通过 `ModernTerminalProtocolTests`（OSC 52/DEC 2026/OSC 133）、`AgentlessContainerOpsTests`（Docker/Podman/Systemd 与 `sshd` 护栏）、`SSHAdvancedOptionsTests`（多跳 `-J`/环路/`-A` 禁入 `scp`/`ProxyCommand` 脱敏/沙盒校验）与 `SFTPOpsAndHighlightTests`（打包解压转义/`find`/`grep -F`/大文件高亮降级 <5ms）。
 14. **v1.32.0 全链路顺滑与安全门禁 (RG-16 - 每版必测)**：须通过 `V32MonitorAndReconnectTests`、`V32OpsWorkflowTests`、`V32TerminalReflowAndShellTests`、`V32TriggerAndURLSecurityTests`（23 项覆盖 `TC-V32-01 ~ 20`：休眠错峰自愈、持久监控单流、多挂载点/GPU、Reflow/Shell 集成、高危粘贴与 `[PROD]` 护栏、触发器、URL 注入拦截与锁屏延后）。
 15. **v1.33.0 ZMODEM/Kitty/TUI/K8s 门禁 (RG-17 - 每版必测)**：须通过 `V33ZmodemTests`、`V33KittyAndTUITests`、`V33KubernetesOpsTests`、`V33IntegrationTests`（36 项：CRC/ZDLE/ZRPOS/防穿越、Kitty 5 标志栈与宽字符/TUI 框线、无代理 K8s 与 `kube-system` 护栏及集成接线）。
-16. **主流终端/SSH 客户端全场景合规门禁 (RG-18 - 每版必测)**：须通过 `MainstreamVTConformanceTests`（`TC-VT-01 ~ 12`）、`MainstreamClientParityGapTests`（12 项）与 `V36*`（`V36CoreSecurityAndFeaturesTests`、`V36SSHAndZmodemReliabilityTests`、`V36IntegrationAndUITests`）；设置 `APEX_LIVE_SSH_HOST`/`APEX_LIVE_SSH_USER` 时可选运行 `LiveServerComprehensiveE2ETests`（`TC-LIVE-01 ~ 13`，严禁硬编码凭据，未设置自动 `XCTSkip`）。
+16. **主流终端/SSH 客户端全场景合规门禁 (RG-18 - 每版必测)**：须通过 `MainstreamVTConformanceTests`（`TC-VT-01 ~ 12`）、`MainstreamClientParityGapTests`（12 项）与 `V36*`（`V36CoreSecurityAndFeaturesTests`、`V36SSHAndZmodemReliabilityTests`、`V36IntegrationAndUITests`）；设置 `APEX_LIVE_SSH_HOST`/`APEX_LIVE_SSH_USER` 时可选运行 `LiveServerComprehensiveE2ETests`（`TC-LIVE-01 ~ 14`，严禁硬编码凭据，未设置自动 `XCTSkip`）。
 17. **多源云同步可靠性与字体排版门禁 (RG-19 - 每版必测)**：须通过 `MultiSourceSyncAndReliabilityTests`（24 项：iCloud/SFTP/GitHub 三源路由、多轮零丢单、并发合并、同步中本地编辑保留、本机凭据/`proxyCommand` 保留、写失败隔离、`.corrupted` 备份、4s 防抖推送与防回环、定时调度、GitHub SHA 锁/409/422/401/403、SFTP 路径安全与原子写入、标题栏状态胶囊及纯钥匙串隔离）与 `TypographyAndFontScaleTests`（5 项：`9–32pt` 缩放、5 档字重与粗体派生、4 档 `UIFontScale`、持久化与重置，零 `.plist` 残留）。
+18. **菜单栏快捷连接、本地 Shell 档案与 SFTP 预览对比门禁 (RG-20 - 每版必测)**：须通过 `V37MenuBarAndLocalShellTests`（本地 Shell 预设/路径安全回退、应用锁防护菜单栏面板与单次事件消费）与 `V37SFTPQuickLookAndCompareTests`（`TC-V37-SFTP-01 ~ 08`：Quick Look 缓存隔离清理、O(N) 目录差异对比同步及万级列表 `<15ms` 极速解析）。
 
 ---
 

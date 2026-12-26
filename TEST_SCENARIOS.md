@@ -407,6 +407,7 @@
 | **TC-LIVE-11** | `SSHTunnelManager` 实机本地转发 (`-L`) 与动态 SOCKS5 (`-D`) | P0 | 启动 `-L` 转发并用原始 TCP 读取 `SSH-2.0-` 横幅；启动 `-D` 并完成 `[0x05,0x01,0x00]` -> `[0x05,0x00]` 握手；执行 `stopAll()` | 双隧道真实数据面贯通，停止后状态全部回归 `.stopped` | `LiveServerComprehensiveE2ETests.testTC_LIVE_11_SSHTunnels_LocalForwardAndDynamicSOCKS5` |
 | **TC-LIVE-12** | 批量执行 (`Snippet` 插值 + 聚类 + CSV/Markdown 导出) 与 Docker/K8s/ZMODEM 能力探测 | P0 | 运行带 `{{token}}`/`{{date}}` 的批量命令并验证聚类与导出，无损探测远端容器、`kubectl` 与 `sz`/`rz` | 批量执行、聚类与报告导出全通，可选工具缺失时不误报失败 | `LiveServerComprehensiveE2ETests.testTC_LIVE_12_BatchOps_QuickCommands_And_OptionalDockerK8sZmodem` |
 | **TC-LIVE-13** | 自定义 SFTP 多源云同步实机连通测试、推拉与并发 Smart Merge 闭环 | P0 | 使用 `SFTPSyncBackend` 指向 `/tmp/aetherterm_live_e2e_<UUID>/cloud_vault.json` 执行 `testConnection()`、Device A 推送与 `chmod 600` 校验、Device B 拉取、双端并发修改 + 本地 `proxyCommand` 保留 + `.bak` 原子备份与 `defer` 清理 | 双端数据零丢失，本地 `proxyCommand` 不泄漏云端且双端各自保留，远端主文件与 `.bak` 均为 `600` 权限，退出后临时目录彻底清除 | `LiveServerComprehensiveE2ETests.testTC_LIVE_13_CustomSFTPCloudSync_RealServerPushPullMergeRoundtrip` |
+| **TC-LIVE-14** | SFTP 实机目录差异对比 (`SFTPDirectoryComparator`) 与非破坏性选择同步闭环 | P0 | 在本地与远端 `/tmp/aetherterm_live_e2e_<UUID>` 构造 `.onlyLocal`、`.onlyRemote`、`.modified`（本地较新/远端较新）与 `.identical` 文件集，执行 `SFTPFolderCompareViewModel` + `TransferManager` 选择性双向上传下载同步并二次对比 | 首次对比精准分类全部 4 类状态且跳过 `.identical`；同步后二次对比 `differenceCount == 0`、5 项全为 `.identical`、文件内容与时间戳对齐且零 `.aetherpart`/临时目录残留 | `LiveServerComprehensiveE2ETests.testTC_LIVE_14_SFTPDirectoryCompareAndSelectiveSyncRoundtrip` |
 
 ---
 
@@ -423,6 +424,19 @@
 | **TC-TYPO-01** | 终端字号 `9.0–32.0pt` 缩放、快捷键 (`⌘+`/`⌘-`/`⌘0`) 与选区/滚动保真 | P0 | 测试 `9–32pt` 边界钳制、快速预设 (`12/13/14/16/18pt`)、终端视图与菜单快捷键缩放及不向远端 PTY 发送字符 | 字号严格钳制在 `9...32pt`，实时重排并保留选区/滚动位置，绝不透传远端输入 | `TypographyAndFontScaleTests`, `TerminalFontShortcutTests` |
 | **TC-TYPO-02** | 终端 5 档等宽字重 (`TerminalFontWeight`) 与粗体 ANSI 派生 | P0 | 切换细体/标准/中等/半粗/粗体，验证等宽字体解析与 ANSI Bold 变体权重严格递增 | 所有字重均正确解析等宽字形并保持粗体视觉层次清晰 | `TypographyAndFontScaleTests` |
 | **TC-TYPO-03** | 全局界面字号缩放 (`UIFontScale`) 与默认重置持久化 | P0 | 切换紧凑 (`0.92×`)/标准 (`1.00×`)/舒适 (`1.10×`)/大号 (`1.22×`)，校验 `ApexStyle.scaledSize`/`scaledFont` 与 `resetToDefaults()` 还原 | 全局界面字体与设置预览即时联动缩放，持久化往返准确且零 `.plist` 残留 | `TypographyAndFontScaleTests` |
+
+---
+
+### 模块 24：菜单栏快捷连接、本地 Shell 配置档案、SFTP 快速预览与目录差异对比同步矩阵 (v1.37.0 Menu Bar, Local Shell, Quick Look & Directory Compare/Sync Matrix)
+
+| 用例 ID | 场景描述 | 优先级 | 测试步骤 / 验证方法 | 预期结果 | 自动化覆盖 / 状态 |
+| :--- | :--- | :---: | :--- | :--- | :--- |
+| **TC-V37-SHELL-01** | 本地 Shell 预设 (`systemDefault`/`zsh`/`bash`/`fish`/`custom`) 与启动目录策略校验及回退 | P0 | 测试有效可执行文件、相对路径、目录路径、不存在路径、NUL/控制字符路径与无效启动目录 | 非法/不可执行路径 100% 安全回退至系统登录 Shell 与 `$HOME`，`forkpty` 与沙盒 `posix_spawnp` 双链路统一登录参数 `-l` | `V37MenuBarAndLocalShellTests` |
+| **TC-V37-MENU-01** | macOS 菜单栏快捷连接面板排序、实时检索、应用锁防护与单次事件分发 | P0 | 验证置顶/最近使用前 8 主机排序、名称/主机/分组/标签搜索、SSH 隧道状态与启停、`AppLock` 锁定态隐藏敏感主机/隧道信息，以及菜单栏连接/新建本地终端通知单次消费 | 锁定态零敏感元数据暴露，搜索与一键连接/启停隧道即时响应，多窗口环境无重复打开标签页 | `V37MenuBarAndLocalShellTests` |
+| **TC-V37-SFTP-01~03** | `SFTPDirectoryComparator` O(N) 目录差异分类、2s 时间容差、方向预设与安全文件名校验 | P0 | 验证 `.onlyLocal`/`.onlyRemote`/`.modified` (`localNewer`/`remoteNewer`/`sameTimestamp`)/`.typeMismatch`/`.identical` 分类、隐藏文件开关、`bidirectionalNewer`/`mirrorLocalToRemote`/`mirrorRemoteToLocal` 预设及 `..`/路径分隔符拦截 | 分类与计数 100% 精确，绝不执行破坏性删除，`.typeMismatch` 与非法文件名强制隔离跳过 | `V37SFTPQuickLookAndCompareTests.testTC_V37_SFTP_01` ~ `03` |
+| **TC-V37-SFTP-04~05** | `SFTPFolderCompareViewModel` 本地读取、行级勾选切换与 `TransferManager` 批量同步入队 | P0 | 加载真实本地目录与远端列表，切换方向预设与单行动作，执行 `enqueueSelectedTransfers` | 仅入队所选上传/下载项，批次完成后准确回调快照并自动复位 `isSyncing` | `V37SFTPQuickLookAndCompareTests.testTC_V37_SFTP_04` ~ `05` |
+| **TC-V37-SFTP-06** | `SFTPQuickLookController` 原生空格预览护栏、会话级 `0o700` 缓存防穿越与断开自动清理 | P0 | 校验文件夹/断链/>15MB 体积上限拦截、`../` 与反斜杠文件名净化、焦点在重命名/路径栏/搜索框时抑制 `Space` 误触，以及会话断开自动清理缓存目录 | 仅常规安全文件进入 Quick Look，缓存权限严格 `0700` 且断开即刻清除零残留 | `V37SFTPQuickLookAndCompareTests.testTC_V37_SFTP_06` |
+| **TC-V37-SFTP-07~08** | `SFTPItem.parseDirectoryListing` 零正则单遍 UTF-8 扫描兼容矩阵与万级条目 `<15ms` 基准 | P0 | 校验 GNU epoch/ISO/BSD 3 段日期、前导空格文件名、CRLF、中文、含空格软链与特殊权限位 (`suid`/`sgid`/`sticky`)，并在 Debug 下解析 10,000 条 `ls -la` 输出 | 全格式逐字段精确对齐，10,000 条目录列表 Debug 解析稳定 `< 15ms`（实测 ~6ms） | `V37SFTPQuickLookAndCompareTests.testTC_V37_SFTP_07` ~ `08` |
 
 ---
 

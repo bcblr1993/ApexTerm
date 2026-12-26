@@ -1079,6 +1079,7 @@ public final class TransferManager: ObservableObject {
             let actualSize: Int64 = try await Task.detached(priority: .utility) {
                 let fm = FileManager.default
                 if stagingExists {
+                    let stagingMTime = (try? fm.attributesOfItem(atPath: stagingURL.path))?[.modificationDate] as? Date
                     let parentDir = localURL.deletingLastPathComponent()
                     if !fm.fileExists(atPath: parentDir.path) {
                         try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
@@ -1087,6 +1088,9 @@ public final class TransferManager: ObservableObject {
                         _ = try fm.replaceItemAt(localURL, withItemAt: stagingURL)
                     } else {
                         try fm.moveItem(at: stagingURL, to: localURL)
+                    }
+                    if let stagingMTime {
+                        try? fm.setAttributes([.modificationDate: stagingMTime], ofItemAtPath: localURL.path)
                     }
                 }
                 return Self.currentTransferredBytes(at: localURL)

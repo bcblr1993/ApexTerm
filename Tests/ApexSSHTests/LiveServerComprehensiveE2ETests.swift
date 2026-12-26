@@ -6,8 +6,9 @@ import Darwin
 @testable import ApexCore
 @testable import ApexSSH
 @testable import ApexTerminal
+@testable import ApexUI
 
-/// Comprehensive 13-scenario live remote SSH server E2E test matrix (`TC-LIVE-01` .. `TC-LIVE-13`).
+/// Comprehensive 14-scenario live remote SSH server E2E test matrix (`TC-LIVE-01` .. `TC-LIVE-14`).
 ///
 /// Zero-hardcoding security contract:
 /// - Reads target configuration strictly from `ProcessInfo.processInfo.environment`:
@@ -1207,5 +1208,144 @@ final class LiveServerComprehensiveE2ETests: XCTestCase {
         XCTAssertEqual(bakPerm.trimmingCharacters(in: .whitespacesAndNewlines), "600", "Remote .bak backup must exist with 600 permissions")
 
         await probeClient.disconnect()
+    }
+
+    // MARK: - TC-LIVE-14: SFTP Directory Compare & Selective Sync Roundtrip
+
+    @MainActor
+    func testTC_LIVE_14_SFTPDirectoryCompareAndSelectiveSyncRoundtrip() async throws {
+        let config = try requireLiveConfig()
+        let client = config.makeClient(name: "live-sftp-compare-sync")
+        let runID = UUID().uuidString
+        let remoteRoot = "/tmp/aetherterm_live_e2e_\(runID)"
+        let localDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aetherterm_live_e2e_cmp_\(runID)", isDirectory: true)
+        try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
+
+        defer {
+            try? FileManager.default.removeItem(at: localDir)
+            cleanupRemoteDirectory(remoteRoot, config: config)
+        }
+
+        try await client.createDirectory(remotePath: remoteRoot)
+
+        // Deterministic UTC timestamps (2024-12-25 04:13:20 UTC vs +1h 05:13:20 UTC) so clock skew cannot affect diffing
+        let baseDate = Date(timeIntervalSince1970: 1_735_100_000)
+        let newerDate = Date(timeIntervalSince1970: 1_735_103_600)
+        let baseTouchToken = "202412250413.20"
+        let newerTouchToken = "202412250513.20"
+
+        func writeLocal(_ name: String, content: String, mtime: Date) throws {
+            let url = localDir.appendingPathComponent(name)
+            try Data(content.utf8).write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: url.path)
+        }
+
+        // 1. Seed local files (.identical, .onlyLocal, .modified localNewer, .modified remoteNewer)
+        try writeLocal("identical.txt", content: "same-content-v37\n", mtime: baseDate)
+        try writeLocal("only_local.txt", content: "only-local-payload-v37\n", mtime: baseDate)
+        try writeLocal("mod_local_newer.txt", content: "updated-on-local-v37-longer\n", mtime: newerDate)
+        try writeLocal("mod_remote_newer.txt", content: "stale-local\n", mtime: baseDate)
+
+        // 2. Seed remote files (.identical, .onlyRemote, .modified localNewer, .modified remoteNewer)
+        let qIdentical = SFTPRemoteOperations.shellQuotedRemotePath("\(remoteRoot)/identical.txt")
+        let qOnlyRemote = SFTPRemoteOperations.shellQuotedRemotePath("\(remoteRoot)/only_remote.txt")
+        let qModLocalNewer = SFTPRemoteOperations.shellQuotedRemotePath("\(remoteRoot)/mod_local_newer.txt")
+        let qModRemoteNewer = SFTPRemoteOperations.shellQuotedRemotePath("\(remoteRoot)/mod_remote_newer.txt")
+
+        let seedCmd = [
+            "printf 'same-content-v37\\n' > \(qIdentical)",
+            "TZ=UTC touch -t \(baseTouchToken) \(qIdentical)",
+            "printf 'only-remote-payload-v37\\n' > \(qOnlyRemote)",
+            "TZ=UTC touch -t \(baseTouchToken) \(qOnlyRemote)",
+            "printf 'stale-remote\\n' > \(qModLocalNewer)",
+            "TZ=UTC touch -t \(baseTouchToken) \(qModLocalNewer)",
+            "printf 'updated-on-remote-v37-longer\\n' > \(qModRemoteNewer)",
+            "TZ=UTC touch -t \(newerTouchToken) \(qModRemoteNewer)"
+        ].joined(separator: " && ")
+        let seedRes = try await client.executeCommandWithResult(seedCmd)
+        XCTAssertEqual(seedRes.exitCode, 0, "Remote seed failed: \(seedRes.stderr)")
+
+        // 3. Initial listing & SFTPDirectoryComparator diffing
+        let remoteBefore = try await client.listDirectory(path: remoteRoot)
+        let localBefore = try SFTPFolderCompareViewModel.readLocalDirectoryItems(atPath: localDir.path)
+        let initialDiff = SFTPDirectoryComparator.compare(localItems: localBefore, remoteItems: remoteBefore)
+
+        XCTAssertEqual(initialDiff.summary.onlyLocalCount, 1)
+        XCTAssertEqual(initialDiff.summary.onlyRemoteCount, 1)
+        XCTAssertEqual(initialDiff.summary.modifiedCount, 2)
+        XCTAssertEqual(initialDiff.summary.identicalCount, 1)
+        XCTAssertEqual(initialDiff.summary.typeMismatchCount, 0)
+
+        let byName = Dictionary(uniqueKeysWithValues: initialDiff.entries.map { ($0.name, $0) })
+        XCTAssertEqual(byName["only_local.txt"]?.status, .onlyLocal)
+        XCTAssertEqual(byName["only_remote.txt"]?.status, .onlyRemote)
+        XCTAssertEqual(byName["identical.txt"]?.status, .identical)
+        XCTAssertEqual(byName["mod_local_newer.txt"]?.status, .modified)
+        XCTAssertEqual(byName["mod_local_newer.txt"]?.newerSide, .localNewer)
+        XCTAssertEqual(byName["mod_remote_newer.txt"]?.status, .modified)
+        XCTAssertEqual(byName["mod_remote_newer.txt"]?.newerSide, .remoteNewer)
+
+        // 4. Selective upload/download sync via SFTPFolderCompareViewModel + TransferManager
+        let vm = SFTPFolderCompareViewModel(
+            initialLocalPath: localDir.path,
+            remotePath: remoteRoot,
+            remoteItems: remoteBefore
+        )
+        vm.reloadLocalAndCompare()
+        XCTAssertEqual(vm.preset, .bidirectionalNewer)
+        XCTAssertEqual(vm.selectedUploadCount, 2)
+        XCTAssertEqual(vm.selectedDownloadCount, 2)
+        XCTAssertEqual(vm.selectedAction(for: "identical.txt"), .skip)
+
+        let transferManager = TransferManager()
+        let syncDone = expectation(description: "Selective SFTP directory sync batch completes")
+        var finalSnapshot: SFTPBatchTracker.Snapshot?
+        let enqueuedCount = vm.enqueueSelectedTransfers(
+            session: client,
+            transferManager: transferManager
+        ) { snapshot in
+            finalSnapshot = snapshot
+            syncDone.fulfill()
+        }
+        XCTAssertEqual(enqueuedCount, 4)
+        await fulfillment(of: [syncDone], timeout: 30.0)
+        XCTAssertEqual(finalSnapshot?.isDone, true)
+        XCTAssertEqual(finalSnapshot?.succeeded, 4)
+        XCTAssertEqual(finalSnapshot?.failed, 0)
+        XCTAssertFalse(vm.isSyncing)
+
+        // 5. Re-list & re-compare -> all 5 entries must now be .identical
+        let remoteAfter = try await client.listDirectory(path: remoteRoot)
+        let localAfter = try SFTPFolderCompareViewModel.readLocalDirectoryItems(atPath: localDir.path)
+        let afterDiff = SFTPDirectoryComparator.compare(localItems: localAfter, remoteItems: remoteAfter)
+
+        XCTAssertEqual(afterDiff.summary.differenceCount, 0, "Expected 0 differences after sync, got: \(afterDiff.entries)")
+        XCTAssertEqual(afterDiff.summary.identicalCount, 5)
+        XCTAssertTrue(afterDiff.entries.allSatisfy { $0.status == .identical })
+
+        // Verify synced contents byte-for-byte on both local and remote sides + zero .aetherpart leftovers
+        XCTAssertEqual(
+            try String(contentsOf: localDir.appendingPathComponent("only_remote.txt"), encoding: .utf8),
+            "only-remote-payload-v37\n"
+        )
+        XCTAssertEqual(
+            try String(contentsOf: localDir.appendingPathComponent("mod_remote_newer.txt"), encoding: .utf8),
+            "updated-on-remote-v37-longer\n"
+        )
+        let remoteOnlyLocalBody = try await client.executeCommand("cat -- \(SFTPRemoteOperations.shellQuotedRemotePath("\(remoteRoot)/only_local.txt"))")
+        XCTAssertEqual(remoteOnlyLocalBody, "only-local-payload-v37\n")
+        let remoteModLocalBody = try await client.executeCommand("cat -- \(qModLocalNewer)")
+        XCTAssertEqual(remoteModLocalBody, "updated-on-local-v37-longer\n")
+
+        let localEntries = try FileManager.default.contentsOfDirectory(atPath: localDir.path)
+        XCTAssertFalse(localEntries.contains(where: { $0.hasSuffix(".aetherpart") }))
+
+        // 6. Explicit remote & local temp cleanup before disconnect
+        try await client.removeDirectory(remotePath: remoteRoot, recursive: true)
+        try FileManager.default.removeItem(at: localDir)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: localDir.path))
+
+        await client.disconnect()
     }
 }

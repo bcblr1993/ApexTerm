@@ -2,6 +2,44 @@
 
 本项目的版本记录严格遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 与 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/) 规范。
 
+## [v1.39.0] - 2026-12-26 (Build 2026122603)
+
+### ✨ 新增特性 (Features)
+- **WebDAV 自建私有云同步源 (`WebDAVSyncBackend`, `SyncSourceConfiguration`, `iCloudSyncManager`, `CloudSyncSettingsView`)**：
+  - 新增第四种多源云同步通道「WebDAV / 私有云」，兼容 Nextcloud、ownCloud、群晖 Synology WebDAV、坚果云 (`https://dav.jianguoyun.com/dav/`)、Apache / Nginx 及任意 RFC 4918 HTTPS 端点；远程主机强制 `https://`，仅本地回环 (`127.0.0.1` / `localhost` / `[::1]`) 允许 `http://` 便于自测；
+  - 支持 HTTP Basic（用户名 + 应用专用密码）与 Bearer Token 两种认证，凭据仅存入钥匙串 (`SyncCredentialStore`)，绝不写入 `UserDefaults` 或同步载荷；
+  - 基于强 `ETag` + `If-Match` 的并发乐观锁：多设备同时写入时以 `412 Precondition Failed` 精准检出冲突并失效缓存 ETag，交由 Smart Merge 重新合并，杜绝静默覆盖；逐级幂等 `MKCOL` 自动创建父目录、可选 `.bak` 备份、损坏载荷归档为 `.corrupted.<timestamp>`；
+  - 设置页提供坚果云 / Nextcloud / 群晖・自建 HTTPS 快捷模板与基于 `PROPFIND Depth: 0` 的「测试连接」（含毫秒延迟）。
+- **监听端口一键本地转发 (`QuickPortForwardPlanner`, `ProcessInspectorView`)**：
+  - 进程与端口看板中对远端监听 TCP 端口一键「转发到本地」：自动将 `*` / `0.0.0.0` / `::` 通配绑定归一为 `127.0.0.1`，优先复用同号本地端口（`≥1024` 且空闲），特权端口或冲突时自动偏移分配（如 `80 → 10080`），并通过 POSIX `bind` 实测与既有隧道冲突检测双重避让；
+  - 已存在的同目标 `-L` 隧道自动识别复用并显示 `127.0.0.1:<port>` 活动徽章；Web 端口与 nginx / node / vite / grafana 等进程提供「浏览器打开」安全回环 URL（`443`/`8443` 自动 `https://`）。
+- **五阶段 SSH 连接诊断医生 (`SSHConnectionDoctor`, `ConnectionDoctorSheet`, `SidebarView`, `WorkspaceView`)**：
+  - 会话右键菜单与连接失败横幅新增「连接诊断…」，以原生面板实时展示五阶段渐进诊断：① 本地配置 / 私钥权限（`0644` 私钥给出 `chmod 600` 修复命令）/ 跳板环路；② 异步 DNS IPv4/IPv6 解析；③ 非阻塞 `O_NONBLOCK` TCP 握手 RTT；④ `SSH-2.0-` 协议横幅（甄别 HTTP 端口错配与代理断流）；⑤ 受限 `BatchMode` OpenSSH 协商（HostKey 冲突、旧算法 `HostKeyAlgorithms=+…` 建议、服务端允许认证方式）；
+  - 全程可取消不阻塞，并支持「复制脱敏报告」：自动擦除主机名、解析 IP、用户名与本地家目录路径，可直接贴入工单。
+
+### ⚡️ 体验优化 (Improvements)
+- **端口转发与诊断全链路非阻塞**：DNS / TCP / 横幅探测全部在后台任务执行并逐阶段回调刷新 UI，诊断面板与端口看板操作不卡主线程；`ProcessInspectorView` 隧道状态与 `SSHTunnelManager.shared` 实时联动。
+- **WebDAV 连接复用**：使用连接复用的临时 `URLSession`，同步往返减少 TLS 握手开销，并保持 Swift 6 严格并发模式下全工程 **0 编译警告**。
+
+### 🐞 问题修复 (Bug Fixes)
+- **连接诊断报告用户名脱敏大小写漏网 (`SSHConnectionDoctorReport.formatMarkdownReport`)**：实机验收发现当用户名与服务端横幅中的发行版标识仅大小写不同（如 `Ubuntu-3ubuntu…`）时，原区分大小写替换会残留可反推的用户名；改为大小写不敏感替换并引入占位符防止 `<REDACTED_USER>` 二次替换，新增对应单元回归。
+- **亚毫秒 TCP 握手 RTT 显示为 0 ms (`LiveSSHDoctorProbeDriver`)**：同机房 / 低延迟链路下握手耗时不足 1 ms 被截断为 `0 ms`，误导用户以为未测量；成功连接时 RTT 下界钳制为 `1 ms`。
+
+### 🧪 质量门禁与性能对比 (Verification & Benchmarks)
+- **全量自动化测试与 Tart VM 真机链路验证 (`./scripts/test_vm_acceptance.sh`)**：
+  - 全量 XCTest **1,081 项**（`ApexSSHTests` 890 项 + `ApexCoreTests` 191 项，**0 失败**），含 **Tart VM (`macos27`) 真实 SSH/SFTP/监控集成测试 10/10 全部通过**；`RG-08 ~ RG-22` 全部发布门禁 100% 通过（新增 `RG-22`：`V39WebDAVSyncTests` 10/10 + `V39PortForwardAndDoctorTests` 11/11）；
+  - **实机 Ubuntu Linux 全链路 E2E 验证 21/21 全部通过**（`LiveServerComprehensiveE2ETests` `TC-LIVE-01 ~ 16` 16/16 通过，含新增 `TC-LIVE-16` 实机五阶段连接诊断 + 远端监听端口发现 → 一键 `-L` 转发读取 `SSH-2.0-` 横幅闭环 + `PublicServerIntegrationTests` 5/5 通过，0 失败 0 远端残留；未配置环境变量时 16/16 自动干净 `XCTSkip`）；
+  - Python 门禁脚本测试（`scripts/tests`）**81/81 全部通过**；Swift 6 零警告零错误，`~/Library/Preferences` 零测试 `.plist` 残留。
+- **8 大 Release 性能基准测试 (`FullPerformanceBenchmarkTests`, 8/8 通过)**：
+  - `[Benchmark 1]` RingBuffer 写入吞吐：`4,042,683 行/秒`（`408.67 MB/秒`，单行 `247.4 ns`）
+  - `[Benchmark 2]` ANSI / TrueColor 颜色解析：`11,487,310 spans/秒`（`0.087 μs/span`）
+  - `[Benchmark 3]` 内存水位与驻留集（RSS）：Release 峰值 `87.77 MB`（初始 `45.95 MB`，符合 `≤ 250 MB` 门禁）
+  - `[Benchmark 4]` 16 线程并发写入吞吐：`2,561,016 writes/秒`
+  - `[Benchmark 5]` 64 核 Linux 无代理指标解析：`370,644 次/秒`（`2.70 μs/次`）
+  - `[Benchmark 6]` OpenSSH 500 主机集群解析：`156,089 hosts/秒`
+  - `[Benchmark 7]` SFTP 100 任务并发调度：`1,048 tasks/秒`
+  - `[Benchmark 8]` 终端物理按键直通延迟：`2.79 微秒 (μs)`（`357,807 keys/秒`）
+
 ## [v1.38.0] - 2026-12-26 (Build 2026122602)
 
 ### ✨ 新增特性 (Features)

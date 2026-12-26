@@ -409,6 +409,7 @@
 | **TC-LIVE-13** | 自定义 SFTP 多源云同步实机连通测试、推拉与并发 Smart Merge 闭环 | P0 | 使用 `SFTPSyncBackend` 指向 `/tmp/aetherterm_live_e2e_<UUID>/cloud_vault.json` 执行 `testConnection()`、Device A 推送与 `chmod 600` 校验、Device B 拉取、双端并发修改 + 本地 `proxyCommand` 保留 + `.bak` 原子备份与 `defer` 清理 | 双端数据零丢失，本地 `proxyCommand` 不泄漏云端且双端各自保留，远端主文件与 `.bak` 均为 `600` 权限，退出后临时目录彻底清除 | `LiveServerComprehensiveE2ETests.testTC_LIVE_13_CustomSFTPCloudSync_RealServerPushPullMergeRoundtrip` |
 | **TC-LIVE-14** | SFTP 实机目录差异对比 (`SFTPDirectoryComparator`) 与非破坏性选择同步闭环 | P0 | 在本地与远端 `/tmp/aetherterm_live_e2e_<UUID>` 构造 `.onlyLocal`、`.onlyRemote`、`.modified`（本地较新/远端较新）与 `.identical` 文件集，执行 `SFTPFolderCompareViewModel` + `TransferManager` 选择性双向上传下载同步并二次对比 | 首次对比精准分类全部 4 类状态且跳过 `.identical`；同步后二次对比 `differenceCount == 0`、5 项全为 `.identical`、文件内容与时间戳对齐且零 `.aetherpart`/临时目录残留 | `LiveServerComprehensiveE2ETests.testTC_LIVE_14_SFTPDirectoryCompareAndSelectiveSyncRoundtrip` |
 | **TC-LIVE-15** | 实机 PTY VT220/xterm 完备协议、`OSC 2` 动态标题、`DEC ?1004`/`?7`/`?6`、可编程制表位与 `OSC 133` 命令块排障报告闭环 | P0 | 经真实远程 SSH PTY 输出 `OSC 2` 标题、`?1004h`、`?7l` 右边界覆写、`HTS`/`TBC`/`CHT`/`CBT` 自定义制表位、`DECSTBM`+`?6h` 相对寻址与钳制、`DECSTR` 软复位，以及成功/失败 `OSC 133` 命令块与含 Bearer 凭据输出 | `TerminalPaneItem.dynamicTerminalTitle` 实时同步；焦点上报、不自动换行、原点模式与自定义制表位逐列精确；`CommandBlockInspectorModel` 精准筛选失败块且导出的排障 Markdown 自动脱敏 Bearer 密钥 | `LiveServerComprehensiveE2ETests.testTC_LIVE_15_VT220Completeness_OSCWindowTitle_FocusAndCommandInspector` |
+| **TC-LIVE-16** | 五阶段 `SSHConnectionDoctor` 实机网络诊断与监听端口一键本地转发 (`QuickPortForwardPlanner` -> `SSHTunnelManager`) 闭环 | P0 | 对真实远程主机执行 `SSHConnectionDoctor` 五阶段渐进探测并导出脱敏报告；运行 `listeningPortsProbeCommand` 发现远端 SSH 监听端口，调用 `QuickPortForwardPlanner` 生成无冲突本地 `-L` 隧道并通过 TCP 读取 `SSH-2.0-` 横幅后 `stopAll()` | Stage 1~4 全部通过（TCP RTT > 0、捕获真实 `SSH-2.0-` 横幅），脱敏 Markdown 零真实 IP/主机/用户名泄漏；一键规划的本地转发隧道真实数据面贯通、重复规划自动复用且 `stopAll()` 干净回收 | `LiveServerComprehensiveE2ETests.testTC_LIVE_16_SSHConnectionDoctorAndQuickPortForwardLiveRoundtrip` |
 
 ---
 
@@ -452,6 +453,18 @@
 | **TC-V38-VT-05** | `OSC 0` / `OSC 2` 动态窗口标题无锁回调、控制符/Bidi 净化与 `TerminalPaneItem` 联动 | P0 | 逐字节分片输入 BEL/ST 结尾的 `OSC 0/2`（含 CJK/Emoji、C0/C1/Bidi 欺骗字符与 `>256` 超长串），校验 `OSC 1` 隔离、空标题清空、`RIS` 复位、与会话名重复抑制及偏好开关 | 彻底剥离 ANSI/控制符/Bidi 覆盖并限制上限，与会话/标签同名时自动隐藏避免冗余，关闭开关或 `tearDown()` 即刻归零 | `V38VTCompletenessAndPromptNavTests.testV38_OSC0_And_OSC2_*`, `V38TerminalTitleAndOutputFilterTests` |
 | **TC-V38-NAV-01** | iTerm2 风格 `OSC 133` 提示符上下巡航 (`⌘↑` / `⌘↓`)、备用屏直通与行首瞬态高亮 | P0 | 在多段命令历史中触发 `⌘↑`/`⌘↓` 及菜单通知 `.aetherTermJumpPreviousPrompt`/`.aetherTermJumpNextPrompt`，验证备用屏 (`?1049h`) 按键直通、应用锁拦截与可编辑输入框透传 | 普通屏精准在 `OSC 133` 提示符行间上下跳转并渲染瞬态视觉标记，备用屏 TUI、锁定态与文本输入框零冲突 | `V38VTCompletenessAndPromptNavTests.testV38_PromptMarksNavigation_*`, `V38TerminalTitleAndOutputFilterTests` |
 | **TC-V38-CMD-01** | `CommandBlockInspectorModel` 失败筛选、跨输出检索、收藏持久化与排障 Markdown 脱敏导出 | P0 | 在命令面板 `!` 模式切换 `全部 / 仅失败 / 已收藏`，检索命令+目录+输出预览关键词，收藏命令并导出含反引号代码块与 Bearer/密码输出的排障 Markdown | `.failedOnly` 精准隔离非零退出码（排除 `0` 与运行中），自适应扩展围栏防代码块逃逸，自动调用 `SessionLogRedactor` 脱敏敏感凭据 | `V38TerminalTitleAndOutputFilterTests`, `LiveServerComprehensiveE2ETests.testTC_LIVE_15_*` |
+
+---
+
+### 模块 26：WebDAV 自建私有云同步、监听端口一键本地转发与五阶段 SSH 连接诊断矩阵 (v1.39.0 WebDAV Sync, 1-Click Port Forwarding & 5-Stage SSH Connection Doctor Matrix)
+
+| 用例 ID | 场景描述 | 优先级 | 测试步骤 / 验证方法 | 预期结果 | 自动化覆盖 / 状态 |
+| :--- | :--- | :---: | :--- | :--- | :--- |
+| **TC-V39-DAV-01~03** | WebDAV 端点 HTTPS 强制（仅放行本地回环 HTTP）、相对路径防穿越/防注入与 Basic/Bearer 钥匙串零明文隔离 | P0 | 校验远程 `http://` 拒绝、`http://127.0.0.1`/`localhost`/`[::1]` 放行、`..`/控制符/`?`/`#` 路径拦截，以及 Basic/Bearer 凭据仅存 `SyncCredentialStore` | 非安全传输与路径注入 100% 拦截，`UserDefaults` 与同步载荷零密码/Token 残留 | `V39WebDAVSyncTests.testTC01` ~ `testTC03` |
+| **TC-V39-DAV-04~08** | RFC 4918 `GET`/`MKCOL`/`PUT` 幂等建目录、强 `ETag` `If-Match` `412` 并发冲突锁、`401/403` 诊断与 `.corrupted` 归档 | P0 | 验证首次 `404 -> nil`、`200` 提取强 `ETag`（过滤 `W/` 弱标签）、逐级幂等 `MKCOL` (`201/405/301`)、`.bak` 备份、`If-Match` 触发 `412` 冲突失效及损坏 JSON 自动备份 `.corrupted.<ts>` | 兼容坚果云/Nextcloud/ownCloud/群晖/Nginx WebDAV，并发覆写零静默丢数据，损坏载荷可追溯恢复 | `V39WebDAVSyncTests.testTC04` ~ `testTC08` |
+| **TC-V39-DAV-09~10** | `PROPFIND Depth: 0` 连通性探测（含毫秒延迟）与双设备 WebDAV Smart Merge 全链路同步 | P0 | 执行 `testConnection()` 校验基础端点与父目录可达性；模拟双设备经 `.webdav` 源并发增改会话/片段并保留设备本地凭据 | 连通性延迟测量与错误提示清晰，双设备 Smart Merge 零丢单且本地凭据完整保留 | `V39WebDAVSyncTests.testTC09` ~ `testTC10`, `MultiSourceSyncAndReliabilityTests` |
+| **TC-V39-PORT-01~04** | `QuickPortForwardPlanner` 通配符归一、无冲突本地端口分配 (`>=1024`)、既有隧道复用与安全浏览器 URL | P0 | 测试 `*`/`0.0.0.0`/`::`/`[::]` 归一至 `127.0.0.1`、保留显式绑定 IP、特权端口 `<1024` 与本地占用端口自动偏移避让、活动 `-L` 隧道去重复用及 Web 端口/进程 `http(s)://127.0.0.1:<port>` 生成 | 零端口冲突、零重复创建隧道，进程与端口看板支持一键「转发到本地」与「浏览器打开」 | `V39PortForwardAndDoctorTests` (`TC-V39-01 ~ 04`, `11`), `LiveServerComprehensiveE2ETests.testTC_LIVE_16_*` |
+| **TC-V39-DOC-01~07** | `SSHConnectionDoctor` 五阶段非阻塞诊断（配置/密钥权限、DNS、TCP RTT、SSH-2.0 横幅、BatchMode 协商分类）、取消安全与脱敏 Markdown 报告 | P0 | 覆盖 `0644` 私钥 `chmod 600` 修复提示、跳板环路、DNS 失败、非阻塞 `O_NONBLOCK` TCP 超时/拒绝、`SSH-2.0` vs HTTP 错配/EOF、HostKey 冲突/旧算法 `HostKeyAlgorithms` 建议/允许认证方式、任务取消与 `formatMarkdownReport(redacted: true)` | 全程非阻塞可随时取消，精准定位故障阶段与可复制修复方案，脱敏报告彻底擦除主机名、解析 IP、用户名与本地家目录路径 | `V39PortForwardAndDoctorTests` (`TC-V39-05 ~ 11`), `LiveServerComprehensiveE2ETests.testTC_LIVE_16_*` |
 
 ---
 

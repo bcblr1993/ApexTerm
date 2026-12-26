@@ -247,6 +247,15 @@ if ! grep -Fq "V38VTCompletenessAndPromptNavTests' passed" "${REPORT_DIR}/v38_vt
     exit 1
 fi
 
+echo "🧪 [Release Regression RG-22] Verifying v1.39.0 WebDAV Cloud Sync, 1-Click Port Forwarding & 5-Stage SSH Connection Doctor Gate..."
+swift test --jobs 2 --filter "V39WebDAVSyncTests|V39PortForwardAndDoctorTests" \
+    2>&1 | tee "${REPORT_DIR}/v39_webdav_portmap_doctor_regression.log"
+if ! grep -Fq "V39WebDAVSyncTests' passed" "${REPORT_DIR}/v39_webdav_portmap_doctor_regression.log" || \
+   ! grep -Fq "V39PortForwardAndDoctorTests' passed" "${REPORT_DIR}/v39_webdav_portmap_doctor_regression.log"; then
+    echo "❌ Required v1.39.0 WebDAV Sync, 1-Click Port Forwarding & SSH Connection Doctor regression (RG-22) did not pass."
+    exit 1
+fi
+
 echo "======================================================="
 echo "🎉 [Tart VM Gate] Quality Gate Cleared! Ready for Release Build."
 echo "======================================================="

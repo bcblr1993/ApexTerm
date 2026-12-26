@@ -8,7 +8,7 @@ import Darwin
 @testable import ApexTerminal
 @testable import ApexUI
 
-/// Comprehensive 15-scenario live remote SSH server E2E test matrix (`TC-LIVE-01` .. `TC-LIVE-15`).
+/// Comprehensive 16-scenario live remote SSH server E2E test matrix (`TC-LIVE-01` .. `TC-LIVE-16`).
 ///
 /// Zero-hardcoding security contract:
 /// - Reads target configuration strictly from `ProcessInfo.processInfo.environment`:
@@ -1529,6 +1529,168 @@ final class LiveServerComprehensiveE2ETests: XCTestCase {
         // Teardown clears dynamicTerminalTitle & callbacks cleanly
         pane.tearDown()
         XCTAssertNil(pane.dynamicTerminalTitle)
+        await client.disconnect()
+    }
+
+    // MARK: - TC-LIVE-16: 5-Stage SSH Connection Doctor & 1-Click Remote Listening Port Forwarding Live Roundtrip
+
+    @MainActor
+    func testTC_LIVE_16_SSHConnectionDoctorAndQuickPortForwardLiveRoundtrip() async throws {
+        let config = try requireLiveConfig()
+        let session = config.makeSession(name: "live-v39-doctor-portmap")
+
+        // (a) Real 5-stage SSHConnectionDoctor live network diagnostics against remote server
+        final class DoctorProgressBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var snapshots: [SSHConnectionDoctorReport] = []
+            func append(_ report: SSHConnectionDoctorReport) {
+                lock.withLock { snapshots.append(report) }
+            }
+            var count: Int {
+                lock.withLock { snapshots.count }
+            }
+        }
+
+        let progressBox = DoctorProgressBox()
+        let doctor = SSHConnectionDoctor(timeoutSeconds: 6.0)
+        let report = await doctor.diagnose(session: session) { snapshot in
+            progressBox.append(snapshot)
+        }
+
+        XCTAssertTrue(report.isComplete, "SSHConnectionDoctor report must mark isComplete")
+        XCTAssertFalse(report.isCancelled, "SSHConnectionDoctor report must not be cancelled")
+        XCTAssertEqual(report.stages.count, 5)
+        XCTAssertGreaterThanOrEqual(progressBox.count, 5, "Expected progressive live stage updates")
+
+        let stage1 = try XCTUnwrap(report.stage(.localConfigAndKeyHygiene))
+        XCTAssertEqual(stage1.status, .passed, "Stage 1 local config & key hygiene must pass")
+
+        let stage2 = try XCTUnwrap(report.stage(.dnsResolution))
+        XCTAssertEqual(stage2.status, .passed, "Stage 2 DNS resolution must pass")
+        XCTAssertFalse(report.resolvedAddresses.isEmpty, "Stage 2 must resolve at least one IP address")
+
+        let stage3 = try XCTUnwrap(report.stage(.tcpHandshake))
+        XCTAssertEqual(stage3.status, .passed, "Stage 3 non-blocking TCP handshake must pass")
+        XCTAssertGreaterThan(try XCTUnwrap(stage3.latencyMs), 0, "Stage 3 non-blocking TCP RTT must be > 0 ms")
+
+        let stage4 = try XCTUnwrap(report.stage(.sshProtocolBanner))
+        XCTAssertEqual(stage4.status, .passed, "Stage 4 SSH banner probe must pass")
+        XCTAssertTrue(stage4.detail.contains("SSH-2.0-"), "Stage 4 must capture real SSH-2.0- server identification banner")
+
+        let stage5 = try XCTUnwrap(report.stage(.authAndHostKeyProbe))
+        XCTAssertTrue(
+            stage5.status == .passed || stage5.status == .warning,
+            "Stage 5 non-interactive auth/HostKey probe must succeed or report accepted password auth"
+        )
+        XCTAssertNotEqual(report.authClassification, .notRun)
+
+        let redactedReport = report.formatMarkdownReport(redacted: true)
+        XCTAssertTrue(redactedReport.contains("# AetherTerm SSH 连接诊断报告"))
+        XCTAssertTrue(redactedReport.contains("<REDACTED_USER>@<REDACTED_HOST>:\(config.port)"))
+        XCTAssertFalse(
+            redactedReport.localizedCaseInsensitiveContains(config.host),
+            "Redacted diagnostic Markdown must scrub raw server host"
+        )
+        for resolvedIP in report.resolvedAddresses where !resolvedIP.isEmpty {
+            XCTAssertFalse(
+                redactedReport.localizedCaseInsensitiveContains(resolvedIP),
+                "Redacted diagnostic Markdown must scrub every resolved server IP"
+            )
+        }
+        XCTAssertFalse(
+            redactedReport.localizedCaseInsensitiveContains("\(config.user)@"),
+            "Redacted diagnostic Markdown must scrub user@ endpoint prefix"
+        )
+        if config.user.count >= 3 && config.user.lowercased() != "ssh" {
+            XCTAssertFalse(
+                redactedReport.localizedCaseInsensitiveContains(config.user),
+                "Redacted diagnostic Markdown must scrub raw username"
+            )
+        }
+
+        // (b) Real remote listening port discovery -> QuickPortForwardPlanner -> SSHTunnelManager live -L forward -> SSH-2.0- banner -> stopAll()
+        let client = config.makeClient(name: "live-v39-portmap-probe")
+        let localTunnelDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aetherterm_live_v39_portmap_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: localTunnelDir, withIntermediateDirectories: true)
+        let tunnelManager = SSHTunnelManager(baseDirectory: localTunnelDir)
+
+        defer {
+            tunnelManager.stopAll()
+            try? FileManager.default.removeItem(at: localTunnelDir)
+            Task { await client.disconnect() }
+        }
+
+        let portsRaw = try await client.executeCommand(AgentlessMonitor.listeningPortsProbeCommand)
+        let discoveredPorts = ListeningPortParser.parseOutput(portsRaw)
+        let sshListeningItem = try XCTUnwrap(
+            discoveredPorts.first(where: {
+                $0.port == config.port && QuickPortForwardPlanner.supportsLocalForwarding(proto: $0.proto)
+            }),
+            "Expected remote SSH listening TCP socket in ListeningPortParser output"
+        )
+
+        let forwardPlan = QuickPortForwardPlanner.plan(
+            for: session,
+            item: sshListeningItem,
+            existingTunnels: tunnelManager.tunnels,
+            activeStates: tunnelManager.activeStates
+        )
+        XCTAssertFalse(forwardPlan.isExistingTunnel)
+        XCTAssertEqual(forwardPlan.localBindHost, "127.0.0.1")
+        XCTAssertGreaterThanOrEqual(forwardPlan.localBindPort, 1024)
+        XCTAssertEqual(forwardPlan.remoteTargetPort, config.port)
+        XCTAssertEqual(
+            QuickPortForwardPlanner.formatLocalEndpointBadge(for: forwardPlan.tunnel),
+            "127.0.0.1:\(forwardPlan.localBindPort)"
+        )
+
+        try tunnelManager.addTunnel(forwardPlan.tunnel)
+        try tunnelManager.startTunnel(
+            id: forwardPlan.tunnel.id,
+            session: session,
+            password: config.secretForAuth,
+            privateKeyPath: config.keyPath,
+            sshpassPath: client.sshpassExecutablePath
+        )
+
+        // Re-planning while active must detect and reuse the existing running tunnel without duplicate allocation
+        let reusedPlan = QuickPortForwardPlanner.plan(
+            for: session,
+            item: sshListeningItem,
+            existingTunnels: tunnelManager.tunnels,
+            activeStates: tunnelManager.activeStates
+        )
+        XCTAssertTrue(reusedPlan.isExistingTunnel)
+        XCTAssertEqual(reusedPlan.tunnel.id, forwardPlan.tunnel.id)
+
+        var forwardedBanner = ""
+        let tunnelConnected = try await waitUntil(timeout: .seconds(10), pollInterval: .milliseconds(150)) {
+            guard let fd = self.connectLocalTCP(port: forwardPlan.localBindPort, timeoutSeconds: 2) else {
+                return false
+            }
+            defer { Darwin.close(fd) }
+            var buf = [UInt8](repeating: 0, count: 64)
+            let n = Darwin.read(fd, &buf, buf.count)
+            if n > 0 {
+                forwardedBanner = String(decoding: buf.prefix(n), as: UTF8.self)
+                return forwardedBanner.hasPrefix("SSH-2.0-")
+            }
+            return false
+        }
+        XCTAssertTrue(tunnelConnected, "1-click planned local forward -L must stream real remote SSH-2.0- banner")
+
+        tunnelManager.stopAll()
+        XCTAssertEqual(tunnelManager.state(for: forwardPlan.tunnel.id), .stopped)
+
+        // Confirm zero remote /tmp/aetherterm_live_e2e_* leftovers after full 16-test E2E suite
+        let leftoverRaw = try await client.executeCommand("ls -1d /tmp/aetherterm_live_e2e_* 2>/dev/null | wc -l")
+        XCTAssertEqual(
+            Int(leftoverRaw.trimmingCharacters(in: .whitespacesAndNewlines)),
+            0,
+            "Expected 0 remote /tmp/aetherterm_live_e2e_* leftovers"
+        )
+
         await client.disconnect()
     }
 }

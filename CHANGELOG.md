@@ -2,6 +2,22 @@
 
 本项目的版本记录严格遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 与 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/) 规范。
 
+## [v1.39.1] - 2026-12-26 (Build 2026122604)
+
+### 🐞 问题修复 (Bug Fixes)
+- **紧急修复启动后主线程死循环卡死（96.8% CPU / 569 MB 内存飙升 / 栈溢出）(`ApexTermApp.menuBarInsertionBinding`, `MenuBarQuickConnectModel`)**：
+  - **根因定位**：通过 `sample` 实机堆栈采样与两份 macOS 27.0.1 `.hang` 报告定位，应用启动时 `MenuBarExtra(isInserted: menuBarInsertionBinding)` 触发 `AppDelegate.appGraphDidChange()` → `AppMenuBarExtrasController.updateMenuBarExtras` → `MenuBarExtraController.updateConfiguration` → `NSStatusItem.isVisible` KVO 回调 (`_NSSetBoolValueAndNotify` → `observeValue`)，并将当前未变更的值同步写回 `menuBarInsertionBinding` setter；原实现无条件执行 `settings.menuBarQuickAccessEnabled = newValue`，在视图更新事务内持续触发 `@Published` 的 `objectWillChange`（并因 SwiftUI 产生大量 `os_log` 回溯日志而推高内存占用），再次使 App 场景图失效并重入 `appGraphDidChange()`，形成无限主线程反馈死循环（在 Release 构建中因 ICF 折叠表现为 `AppSettings.ligaturesEnabled.setter` 符号，严重时进一步触发 `SIGSEGV` 栈溢出）。
+  - **修复方案**：在 `MenuBarQuickConnectModel` 新增纯函数幂等护栏 `resolvedMenuBarInsertionWrite` / `applyMenuBarInsertionWrite`，过滤 KVO 同值回声与 UI 测试抑制态误写回；`ApexTermApp.menuBarInsertionBinding` setter 仅在真实用户变更（如 `⌘`-拖拽移除菜单栏图标）时通过 `DispatchQueue.main.async` 异步延迟写回，彻底消除视图更新内发布状态变更与 KVO 死循环。
+
+### 🧪 质量门禁与性能对比 (Verification & Benchmarks)
+- **新增启动卡死专项回归测试 (`V39HangRegressionTests`, `TC-V391-HANG-01 ~ 06`)**：纳入 `RG-22` 发布质量门禁，复现并锁死无护栏 KVO 回声死循环、验证幂等护栏零 `objectWillChange` 发布、真实 `⌘`-拖拽单次持久化、UI 测试抑制态绝不写回或震荡及 `ApexTermApp` 接线完整性。
+- **签名公证二进制实机启动冒烟验收 (`.build/AetherTerm.app` v1.39.1 Build `2026122604`)**：
+  - 带菜单栏快捷面板启用实机运行 8 秒：`t+2s` 7.5% CPU，`t+5s` **0.0% CPU**，`t+8s` **0.0% CPU**，RSS 稳定在 ~148 MB（较 v1.39.0 96.8% CPU / 569 MB 卡死彻底恢复正常）；
+  - `0` 新增 `.hang`/`.ips` 报告、`0` SwiftUI `Publishing changes from within view updates` 警告，`SIGTERM` 瞬时响应退出。
+- **全量自动化测试与 Release 性能基准 (`./scripts/test_vm_acceptance.sh`)**：
+  - 全量 XCTest **1,087 项**（`ApexSSHTests` 896 项 + `ApexCoreTests` 191 项，**0 失败**），`RG-08 ~ RG-22` 全部通过；Swift 6 零警告零错误；
+  - 8 大 Release 性能基准 (`FullPerformanceBenchmarkTests`, 8/8 通过)：RingBuffer `3,965,120 行/秒` (`400.83 MB/秒`)、ANSI 解析 `12,026,678 spans/秒`、Peak RSS `87.61 MB`、16 线程并发 `2,566,574 writes/秒`、64 核指标解析 `375,867 次/秒`、500 主机 SSH 配置 `156,830 hosts/秒`、SFTP 100 任务并发 `1,013 tasks/秒`、按键全链路延迟 `2.73 μs`。
+
 ## [v1.39.0] - 2026-12-26 (Build 2026122603)
 
 ### ✨ 新增特性 (Features)

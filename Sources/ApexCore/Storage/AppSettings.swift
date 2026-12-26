@@ -335,6 +335,33 @@ public final class AppSettings: ObservableObject {
         static let multilinePasteGuardEnabled = "settings.terminal.multilinePasteGuardEnabled"
         static let prodPasteGuardEnabled = "settings.terminal.prodPasteGuardEnabled"
         static let restoreWorkspaceOnLaunch = "settings.workspace.restoreOnLaunch"
+        static let localShellPreset = "settings.localShell.preset"
+        static let customLocalShellPath = "settings.localShell.customPath"
+        static let localStartupDirectoryPolicy = "settings.localShell.startupDirectoryPolicy"
+        static let customLocalStartupDirectory = "settings.localShell.customStartupDirectory"
+        static let menuBarQuickAccessEnabled = "settings.menubar.quickAccessEnabled"
+    }
+
+    private nonisolated static func loadLocalShellProfile(from defaults: UserDefaults) -> LocalShellProfile {
+        let preset = defaults.string(forKey: Keys.localShellPreset)
+            .flatMap(LocalShellPreset.init(rawValue:)) ?? .loginShell
+        let customPath = defaults.string(forKey: Keys.customLocalShellPath) ?? ""
+        let dirPolicy = defaults.string(forKey: Keys.localStartupDirectoryPolicy)
+            .flatMap(LocalStartupDirectoryPolicy.init(rawValue:)) ?? .home
+        let customDir = defaults.string(forKey: Keys.customLocalStartupDirectory) ?? ""
+        return LocalShellProfile(
+            preset: preset,
+            customShellPath: customPath,
+            startupDirectoryPolicy: dirPolicy,
+            customStartupDirectory: customDir
+        )
+    }
+
+    private nonisolated static let localShellProfileSyncLock = OSAllocatedUnfairLock(
+        initialState: AppSettings.loadLocalShellProfile(from: .standard)
+    )
+    public nonisolated static var localShellProfileSync: LocalShellProfile {
+        localShellProfileSyncLock.withLock { $0 }
     }
 
     private nonisolated static let triggerAutoResponseSyncLock = OSAllocatedUnfairLock(initialState: false)
@@ -603,6 +630,57 @@ public final class AppSettings: ObservableObject {
     @Published public var restoreWorkspaceOnLaunch: Bool {
         didSet { defaults.set(restoreWorkspaceOnLaunch, forKey: Keys.restoreWorkspaceOnLaunch) }
     }
+
+    // Local Shell Profile & Menu Bar Quick Access
+    @Published public var localShellPreset: LocalShellPreset {
+        didSet {
+            defaults.set(localShellPreset.rawValue, forKey: Keys.localShellPreset)
+            syncStandardLocalShellProfileIfNeeded()
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        }
+    }
+    @Published public var customLocalShellPath: String {
+        didSet {
+            defaults.set(customLocalShellPath, forKey: Keys.customLocalShellPath)
+            syncStandardLocalShellProfileIfNeeded()
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        }
+    }
+    @Published public var localStartupDirectoryPolicy: LocalStartupDirectoryPolicy {
+        didSet {
+            defaults.set(localStartupDirectoryPolicy.rawValue, forKey: Keys.localStartupDirectoryPolicy)
+            syncStandardLocalShellProfileIfNeeded()
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        }
+    }
+    @Published public var customLocalStartupDirectory: String {
+        didSet {
+            defaults.set(customLocalStartupDirectory, forKey: Keys.customLocalStartupDirectory)
+            syncStandardLocalShellProfileIfNeeded()
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        }
+    }
+    @Published public var menuBarQuickAccessEnabled: Bool {
+        didSet {
+            defaults.set(menuBarQuickAccessEnabled, forKey: Keys.menuBarQuickAccessEnabled)
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        }
+    }
+
+    public var localShellProfile: LocalShellProfile {
+        LocalShellProfile(
+            preset: localShellPreset,
+            customShellPath: customLocalShellPath,
+            startupDirectoryPolicy: localStartupDirectoryPolicy,
+            customStartupDirectory: customLocalStartupDirectory
+        )
+    }
+
+    private func syncStandardLocalShellProfileIfNeeded() {
+        guard defaults === UserDefaults.standard else { return }
+        let snapshot = localShellProfile
+        Self.localShellProfileSyncLock.withLock { $0 = snapshot }
+    }
     
     // MARK: - Font Zoom Helpers
     public func increaseTerminalFontSize(step: Double = 1.0) {
@@ -799,6 +877,33 @@ public final class AppSettings: ObservableObject {
         self.restoreWorkspaceOnLaunch = defaults.object(forKey: Keys.restoreWorkspaceOnLaunch) != nil
             ? defaults.bool(forKey: Keys.restoreWorkspaceOnLaunch)
             : false
+
+        if let rawShellPreset = defaults.string(forKey: Keys.localShellPreset),
+           let shellPreset = LocalShellPreset(rawValue: rawShellPreset) {
+            self.localShellPreset = shellPreset
+        } else {
+            self.localShellPreset = .loginShell
+        }
+        self.customLocalShellPath = defaults.string(forKey: Keys.customLocalShellPath) ?? ""
+        if let rawDirPolicy = defaults.string(forKey: Keys.localStartupDirectoryPolicy),
+           let dirPolicy = LocalStartupDirectoryPolicy(rawValue: rawDirPolicy) {
+            self.localStartupDirectoryPolicy = dirPolicy
+        } else {
+            self.localStartupDirectoryPolicy = .home
+        }
+        self.customLocalStartupDirectory = defaults.string(forKey: Keys.customLocalStartupDirectory) ?? ""
+        self.menuBarQuickAccessEnabled = defaults.object(forKey: Keys.menuBarQuickAccessEnabled) != nil
+            ? defaults.bool(forKey: Keys.menuBarQuickAccessEnabled)
+            : true
+        if isStandardDefaults {
+            let profileSnapshot = LocalShellProfile(
+                preset: self.localShellPreset,
+                customShellPath: self.customLocalShellPath,
+                startupDirectoryPolicy: self.localStartupDirectoryPolicy,
+                customStartupDirectory: self.customLocalStartupDirectory
+            )
+            Self.localShellProfileSyncLock.withLock { $0 = profileSnapshot }
+        }
     }
     
     /// Reset all settings to factory default
@@ -844,6 +949,11 @@ public final class AppSettings: ObservableObject {
         multilinePasteGuardEnabled = true
         prodPasteGuardEnabled = true
         restoreWorkspaceOnLaunch = false
+        localShellPreset = .loginShell
+        customLocalShellPath = ""
+        localStartupDirectoryPolicy = .home
+        customLocalStartupDirectory = ""
+        menuBarQuickAccessEnabled = true
 
         defaults.removeObject(forKey: "externalEdit.preferredEditorBundleID")
         defaults.removeObject(forKey: "externalEdit.autoUploadOnSave")

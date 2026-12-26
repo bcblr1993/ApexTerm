@@ -332,6 +332,19 @@ struct ApexTermApp: App {
     @State private var isNewSessionPresented = false
     @State private var hasAttemptedSnapshotRestore = false
     @State private var hasPerformedTerminationCleanup = false
+
+    private var menuBarInsertionBinding: Binding<Bool> {
+        Binding(
+            get: {
+                MenuBarQuickConnectModel.shouldInsertMenuBarExtra(
+                    menuBarQuickAccessEnabled: settings.menuBarQuickAccessEnabled
+                )
+            },
+            set: { newValue in
+                settings.menuBarQuickAccessEnabled = newValue
+            }
+        )
+    }
     
     var body: some Scene {
         WindowGroup(id: "main") {
@@ -887,6 +900,20 @@ struct ApexTermApp: App {
             }
             .focusedSceneValue(\.isWorkspaceWindow, false)
         }
+
+        MenuBarExtra(
+            "AetherTerm",
+            systemImage: "terminal.fill",
+            isInserted: menuBarInsertionBinding
+        ) {
+            MenuBarQuickConnectView(
+                store: sessionStore,
+                onShowMainWindow: {
+                    showMainWindow()
+                }
+            )
+        }
+        .menuBarExtraStyle(.window)
     }
 
     private func wireLifecycleHandlers() {

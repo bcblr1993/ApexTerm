@@ -34,6 +34,7 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
     public let session: Session
     private var autoShellIntegrationOverride: Bool?
     private var sessionShellIntegrationEnabled: Bool?
+    private var shellProfileOverride: LocalShellProfile?
     public var autoShellIntegration: Bool {
         get {
             stateLock.withLock {
@@ -85,10 +86,21 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
     private var directoryStream = DirectoryChangeStreamParser()
     private var prevNet: AgentlessMonitor.NetTickState?
     
-    public init(session: Session = .local(), autoShellIntegration: Bool? = nil) {
+    public init(
+        session: Session = .local(),
+        autoShellIntegration: Bool? = nil,
+        shellProfile: LocalShellProfile? = nil
+    ) {
         self.session = session
         self.autoShellIntegrationOverride = autoShellIntegration
         self.sessionShellIntegrationEnabled = session.shellIntegrationEnabled
+        self.shellProfileOverride = shellProfile
+    }
+
+    public func setShellProfile(_ profile: LocalShellProfile?) {
+        stateLock.withLock {
+            shellProfileOverride = profile
+        }
     }
 
     public func setShellIntegrationEnabled(_ enabled: Bool?) {
@@ -115,25 +127,23 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
         stateLock.withLock { self.stateChangeHandler = handler }
     }
     
-    /// Detect user's preferred login shell
-    public static func resolveShellPath() -> String {
-        if let envShell = ProcessInfo.processInfo.environment["SHELL"],
-           FileManager.default.isExecutableFile(atPath: envShell) {
-            return envShell
-        }
-        if let pw = getpwuid(getuid()), let shellStr = pw.pointee.pw_shell {
-            let s = String(cString: shellStr)
-            if FileManager.default.isExecutableFile(atPath: s) {
-                return s
-            }
-        }
-        if FileManager.default.isExecutableFile(atPath: "/bin/zsh") {
-            return "/bin/zsh"
-        }
-        if FileManager.default.isExecutableFile(atPath: "/bin/bash") {
-            return "/bin/bash"
-        }
-        return "/bin/sh"
+    /// Resolves the local shell executable path according to the active `LocalShellProfile`,
+    /// safely falling back to the user's system login shell if any custom or optional shell binary is missing.
+    public static func resolveShellPath(for profile: LocalShellProfile = AppSettings.localShellProfileSync) -> String {
+        profile.resolveShell().executablePath
+    }
+
+    /// Resolves the startup working directory for a local terminal session, honoring per-session
+    /// overrides when valid and falling back safely to `$HOME`.
+    public static func resolveWorkingDirectory(
+        session: Session,
+        profile: LocalShellProfile = AppSettings.localShellProfileSync,
+        homeDirectory: String = NSHomeDirectory()
+    ) -> String {
+        profile.resolveWorkingDirectory(
+            sessionOverride: session.initialWorkingDirectory,
+            homeDirectory: homeDirectory
+        ).path
     }
     
     /// Builds the child process environment dictionary for `posix_spawnp`, injecting validated session environment variables.
@@ -141,7 +151,8 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
         base: [String: String] = ProcessInfo.processInfo.environment,
         session: Session,
         homeDirectory: String,
-        workingDirectory: String
+        workingDirectory: String,
+        shellPath: String? = nil
     ) -> [String: String] {
         var envVars = base
         envVars["TERM"] = "xterm-256color"
@@ -150,6 +161,9 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
         envVars["LC_ALL"] = "en_US.UTF-8"
         envVars["HOME"] = homeDirectory
         envVars["PWD"] = workingDirectory
+        if let shellPath, !shellPath.isEmpty {
+            envVars["SHELL"] = shellPath
+        }
         let currentUser = ProcessInfo.processInfo.userName
         if !currentUser.isEmpty {
             envVars["USER"] = currentUser
@@ -474,23 +488,20 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
             ws_ypixel: 0
         )
 
+        let activeProfile = stateLock.withLock { shellProfileOverride } ?? AppSettings.localShellProfileSync
         let homeDir = NSHomeDirectory()
-        let workingDir: String = {
-            if let raw = session.initialWorkingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-                let expanded = (raw as NSString).expandingTildeInPath
-                var isDir: ObjCBool = false
-                if FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir), isDir.boolValue {
-                    return expanded
-                }
-            }
-            return homeDir
-        }()
+        let workingDir = Self.resolveWorkingDirectory(
+            session: session,
+            profile: activeProfile,
+            homeDirectory: homeDir
+        )
 
-        let shellPath = Self.resolveShellPath()
+        let shellPath = Self.resolveShellPath(for: activeProfile)
         let baseEnv = Self.buildSpawnEnvironment(
             session: session,
             homeDirectory: homeDir,
-            workingDirectory: workingDir
+            workingDirectory: workingDir,
+            shellPath: shellPath
         )
         let launchPlan = Self.prepareShellIntegration(
             shellPath: shellPath,

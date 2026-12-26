@@ -165,8 +165,93 @@ private struct GeneralSettingsTab: View {
                         .font(.caption)
                         .foregroundColor(ApexStyle.secondary)
                 }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("在 macOS 菜单栏显示快捷连接面板", isOn: $settings.menuBarQuickAccessEnabled)
+                        .accessibilityIdentifier("settings.general.menuBarQuickAccessToggle")
+                    Text("常驻系统右上角状态栏，一键搜索并连接置顶/最近主机、新建本地终端、启停 SSH 隧道及触发云端同步。")
+                        .font(.caption)
+                        .foregroundColor(ApexStyle.secondary)
+                }
             } header: {
-                Text("工作区启动行为")
+                Text("工作区与菜单栏")
+            }
+
+            Section {
+                Picker("默认本地 Shell", selection: $settings.localShellPreset) {
+                    ForEach(LocalShellPreset.allCases) { preset in
+                        Text(preset.displayName).tag(preset)
+                    }
+                }
+                .accessibilityIdentifier("settings.general.localShellPresetPicker")
+
+                if settings.localShellPreset == .custom {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            TextField("/opt/homebrew/bin/nu", text: $settings.customLocalShellPath)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(.body, design: .monospaced))
+                                .accessibilityIdentifier("settings.general.customLocalShellPathField")
+
+                            ApexActionButton("选择…", icon: "folder", tint: ApexStyle.accent, size: .small) {
+                                pickCustomShellExecutable()
+                            }
+                        }
+                        let resolved = settings.localShellProfile.resolveShell()
+                        if resolved.didFallback {
+                            Text("\(resolved.fallbackReason ?? "自定义路径不可用")（将安全回退至 \(resolved.executablePath)）")
+                                .font(.caption)
+                                .foregroundColor(ApexStyle.warning)
+                        } else {
+                            Text("当前生效可执行程序：\(resolved.executablePath)")
+                                .font(.caption)
+                                .foregroundColor(ApexStyle.secondary)
+                        }
+                    }
+                } else {
+                    let resolved = settings.localShellProfile.resolveShell()
+                    Text(
+                        resolved.didFallback
+                            ? "\(resolved.fallbackReason ?? "未检测到目标 Shell")（已回退至 \(resolved.executablePath)）"
+                            : "当前生效可执行程序：\(resolved.executablePath)"
+                    )
+                    .font(.caption)
+                    .foregroundColor(resolved.didFallback ? ApexStyle.warning : ApexStyle.secondary)
+                }
+
+                Picker("本地终端启动目录", selection: $settings.localStartupDirectoryPolicy) {
+                    ForEach(LocalStartupDirectoryPolicy.allCases) { policy in
+                        Text(policy.displayName).tag(policy)
+                    }
+                }
+                .accessibilityIdentifier("settings.general.localStartupDirectoryPicker")
+
+                if settings.localStartupDirectoryPolicy == .custom {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            TextField("~/Projects", text: $settings.customLocalStartupDirectory)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(.body, design: .monospaced))
+                                .accessibilityIdentifier("settings.general.customLocalStartupDirectoryField")
+
+                            ApexActionButton("选择目录…", icon: "folder", tint: ApexStyle.accent, size: .small) {
+                                pickCustomStartupDirectory()
+                            }
+                        }
+                        let resolvedDir = settings.localShellProfile.resolveWorkingDirectory()
+                        if resolvedDir.didFallback {
+                            Text("\(resolvedDir.fallbackReason ?? "自定义目录不可用")（将安全回退至 \(resolvedDir.path)）")
+                                .font(.caption)
+                                .foregroundColor(ApexStyle.warning)
+                        } else {
+                            Text("当前生效启动目录：\(resolvedDir.path)")
+                                .font(.caption)
+                                .foregroundColor(ApexStyle.secondary)
+                        }
+                    }
+                }
+            } header: {
+                Text("本地终端配置档案")
             }
             
             Section {
@@ -366,6 +451,32 @@ private struct GeneralSettingsTab: View {
             }
         } message: {
             Text("确定要将字体、主题、操作习惯、SFTP 与安全锁偏好恢复为初始默认值吗？已保存的 SSH 会话与密钥不受影响。")
+        }
+    }
+
+    private func pickCustomShellExecutable() {
+        let panel = NSOpenPanel()
+        panel.title = "选择本地 Shell 可执行文件"
+        panel.prompt = "选择"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = URL(fileURLWithPath: "/opt/homebrew/bin", isDirectory: true)
+        if panel.runModal() == .OK, let url = panel.url {
+            settings.customLocalShellPath = url.path
+        }
+    }
+
+    private func pickCustomStartupDirectory() {
+        let panel = NSOpenPanel()
+        panel.title = "选择本地终端默认启动目录"
+        panel.prompt = "选择"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
+        if panel.runModal() == .OK, let url = panel.url {
+            settings.customLocalStartupDirectory = url.path
         }
     }
 }

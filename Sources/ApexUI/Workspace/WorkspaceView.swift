@@ -742,6 +742,7 @@ public struct WorkspaceView: View {
             Self.syncActiveTabs(activeTabs, with: store.sessions)
             DesktopNotificationManager.shared.trackedActiveTabID = currentTab?.id
             syncConnectedSessionsState()
+            consumePendingMenuBarRequestsIfUnlocked()
         }
         .onDisappear {
             let merged = WorkspaceConnectedSessionsRegistry.shared.remove(windowID: workspaceInstanceID)
@@ -935,6 +936,12 @@ public struct WorkspaceView: View {
             guard !AppLockManager.shared.isLocked, windowReference.isKeyWindow else { return }
             let reason = (notif.userInfo?["reason"] as? String) ?? (notif.object as? String) ?? "无效的 URL 请求"
             showHUDToast("URL 连接被安全拦截：\(reason)", isWarning: true)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .aetherTermMenuBarConnectSession)) { notif in
+            handleMenuBarConnectSessionNotification(notif)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .aetherTermMenuBarNewLocalTerminal)) { notif in
+            handleMenuBarNewLocalTerminalNotification(notif)
         }
         .alert("保存当前工作区快照", isPresented: $isShowingSaveSnapshotAlert) {
             TextField("快照名称", text: $snapshotNameText)
@@ -1218,6 +1225,64 @@ public struct WorkspaceView: View {
         ToolbarItem(placement: .primaryAction) {
             WorkspaceSyncStatusToolbarHost()
         }
+    }
+
+    private var isPrimaryOrKeyWorkspaceWindow: Bool {
+        if windowReference.isKeyWindow {
+            return true
+        }
+        guard let win = windowReference.window else {
+            return false
+        }
+        if win === NSApp.mainWindow || win.frameAutosaveName == "ApexTerm.MainWorkspace" {
+            return true
+        }
+        let visibleWorkspaceWindows = NSApp.windows.filter {
+            $0.isVisible && ($0.frameAutosaveName == "ApexTerm.MainWorkspace"
+                || $0.identifier?.rawValue.hasPrefix("main-") == true)
+        }
+        return visibleWorkspaceWindows.first === win
+    }
+
+    private func consumePendingMenuBarRequestsIfUnlocked() {
+        guard !AppLockManager.shared.isLocked else { return }
+        for request in MenuBarQuickConnectDispatcher.shared.consumeAllPendingRequests() {
+            switch request {
+            case .connectSession(let session):
+                let target = store.sessions.first(where: { $0.id == session.id }) ?? session
+                connectToSession(target)
+            case .newLocalTerminal:
+                openLocalTerminal()
+            }
+        }
+    }
+
+    private func handleMenuBarConnectSessionNotification(_ notif: Notification) {
+        guard !AppLockManager.shared.isLocked, isPrimaryOrKeyWorkspaceWindow else { return }
+        if let requestID = notif.userInfo?[MenuBarQuickConnectDispatcher.requestIDUserInfoKey] as? UUID {
+            guard case .connectSession(let queuedSession) = MenuBarQuickConnectDispatcher.shared.consumeRequest(id: requestID) else {
+                return
+            }
+            let target = store.sessions.first(where: { $0.id == queuedSession.id }) ?? queuedSession
+            connectToSession(target)
+            return
+        }
+        if let session = notif.object as? Session {
+            let target = store.sessions.first(where: { $0.id == session.id }) ?? session
+            connectToSession(target)
+        }
+    }
+
+    private func handleMenuBarNewLocalTerminalNotification(_ notif: Notification) {
+        guard !AppLockManager.shared.isLocked, isPrimaryOrKeyWorkspaceWindow else { return }
+        if let requestID = notif.userInfo?[MenuBarQuickConnectDispatcher.requestIDUserInfoKey] as? UUID {
+            guard MenuBarQuickConnectDispatcher.shared.consumeRequest(id: requestID) == .newLocalTerminal else {
+                return
+            }
+            openLocalTerminal()
+            return
+        }
+        openLocalTerminal()
     }
 
     private func dismissModalsOnLock() {

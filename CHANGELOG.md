@@ -2,6 +2,45 @@
 
 本项目的版本记录严格遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 与 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/) 规范。
 
+## [v1.37.0] - 2026-12-26 (Build 2026122601)
+
+### ✨ 新增特性 (Features)
+- **macOS 菜单栏快捷连接面板 (`MenuBarQuickConnectView`, `MenuBarQuickConnectModel`, `MenuBarQuickConnectDispatcher`, `ApexTermApp`, `WorkspaceView`)**：
+  - 新增原生 `MenuBarExtra` 菜单栏快捷入口（支持在「设置 → 通用」中随时开关，并在 XCUITest / `-UITestMode` 下自动抑制避免干扰自动化窗口验收）；
+  - 支持主机会话实时模糊检索（匹配名称、地址、用户名、分组与标签）、置顶与最近连接前 8 台主机一键直连、SSH 端口转发隧道实时状态展示与一键启停、多源云同步状态摘要与一键「立即同步」，以及「新建本地终端」「显示主窗口」「偏好设置…」快捷动作；
+  - 深度集成 `AppLockManager` 应用锁安全门禁：锁定态下自动隐藏全部主机地址、用户名、隧道端点与云端元数据，仅提供一键解锁入口；主窗口与后台唤醒统一通过 `MenuBarQuickConnectDispatcher` 实现单次事件消费，杜绝多窗口重复打开标签页。
+- **本地终端 Shell 配置档案与启动目录策略 (`LocalShellProfile`, `AppSettings`, `LocalTerminalSession`, `SettingsView`)**：
+  - 新增可持久化的本地 Shell 配置档案：支持「系统默认登录 Shell」「Zsh (`/bin/zsh`)」「Bash (`/bin/bash`)」「Fish（自动探测 `/opt/homebrew/bin/fish` / `/usr/local/bin/fish` / `/usr/bin/fish`）」及「自定义可执行路径」五大预设，以及「用户主目录 (`~`)」与「自定义启动目录」两种启动目录策略；
+  - 内置严格安全校验（拦截控制字符/换行符、相对路径、`..` 目录穿越、目录伪装与不可执行文件），当自定义 Shell 或目录缺失/失效时 100% 无缝回退至系统登录 Shell 与 `$HOME`，并在直接分发 `forkpty` 与 App Store 沙盒 `posix_spawnp` 双启动链路中完全对齐。
+- **SFTP 原生空格快速预览与目录差异对比同步 (`SFTPQuickLookController`, `SFTPDirectoryComparator`, `SFTPFolderCompareSheet`, `SFTPView`, `SFTPView+Operations`)**：
+  - 新增 macOS 原生 `QLPreviewPanel` 快速预览：在 SFTP 文件表聚焦时按下 `Space` 键（自动排除重命名、路径栏、过滤搜索框与弹窗输入态）或通过右键菜单「快速预览 (Quick Look)」即可原位预览远程文件；内置文件夹/上级目录 `..`/损坏软链及 `15 MB` 体积护栏，采用按会话隔离的 `0700` 权限临时缓存目录（含文件名穿越净化），并在会话断开或视图关闭时自动彻底清理；
+  - 新增本地与远程目录差异对比及非破坏性选择同步弹窗（`SFTPFolderCompareSheet`）：基于 `O(N+M)` 字典索引比对引擎（`SFTPDirectoryComparator`，默认 `2s` 时间戳容差），精准分类「仅本地」「仅远端」「内容差异（本地较新 / 远端较新 / 大小不同）」「类型冲突」与「一致」，提供「双向较新合并」「本地 → 远端」「远端 → 本地」三种无删除安全预设、差异筛选标签与逐行勾选方向切换，通过 `TransferManager` 批量并发传输且强制隔离跳过类型冲突项。
+
+### ⚡️ 体验优化 (Improvements)
+- **万级远程目录列表零正则 SIMD 极速解析与传输时间戳保真 (`SFTPItem`, `NativeSSHSession`, `TransferManager`)**：
+  - 重构 `SFTPItem.parseDirectoryListing` 与 `permissionMode` 为零正则、零逐行切片分配的单遍 UTF-8 字节流扫描器（结合 `memchr` SIMD 行定位、Hinnant 历法数学转换、按日时区偏移缓存与复用路径拼接缓冲），完整保留前导/连续空格文件名、CRLF、中文、软链箭头与特殊权限位（`suid`/`sgid`/`sticky`），10,000 条 `ls -la` 目录项在 Debug (`-Onone`) 模式下解析耗时仅 `~4 ms`（提速 10× 以上）；
+  - 为 `NativeSSHSession` 的 `scp` 上传/下载链路启用 `-p` 修改时间与权限保留，并在 `TransferManager` 原子落盘替换时同步保持源文件 `modificationDate`，使 SFTP 目录同步后二次对比 100% 精准收敛为「一致」。
+
+### 🐞 问题修复 (Bug Fixes)
+- **测试隔离卫生与并发稳定性加固 (`TestUserDefaultsHygiene`, `TestDefaultsHelper`, `V30TerminalHardeningTests`, `LocalTerminalSessionTests`, `MultiSourceSyncAndReliabilityTests`)**：
+  - 引入纯内存套件级 `InMemoryTestUserDefaults` 并完善 `CFPreferences` 双容器同步清理，彻底消除 macOS `cfprefsd` 后台异步落盘残留的 42 字节空 `.plist` 文件；
+  - 修复高负载并发测试下本地 PTY 登录 Shell 尚未完成 `.zprofile`/`.zshrc` 初始化即写入标准输入被 ZLE `TCSAFLUSH` 丢弃的时序竞态。
+
+### 🧪 质量门禁与性能对比 (Verification & Benchmarks)
+- **全量自动化测试与 Tart VM 真机链路验证 (`./scripts/test_vm_acceptance.sh`)**：
+  - 全量 XCTest **1,042 项**（`ApexSSHTests` 869 项 + `ApexCoreTests` 173 项，**0 失败**），`RG-08 ~ RG-20` 全部发布门禁 100% 通过，含 **Tart VM (`macos27`) 真实 SSH/SFTP/监控集成测试 10/10 全部通过**；
+  - **实机 Ubuntu Linux 全链路 E2E 验证 19/19 全部通过**（`LiveServerComprehensiveE2ETests` `TC-LIVE-01 ~ 14` 14/14 通过，含新增 `TC-LIVE-14` 实机目录对比与选择性双向同步闭环 + `PublicServerIntegrationTests` 5/5 通过，0 失败 0 远端残留；未配置环境变量时 14/14 自动干净 `XCTSkip`）；
+  - Python 门禁脚本测试（`scripts/tests`）**81/81 全部通过**；Swift 6 零警告零错误，`~/Library/Preferences` 零测试 `.plist` 残留。
+- **8 大 Release 性能基准测试 (`FullPerformanceBenchmarkTests`, 8/8 通过)**：
+  - `[Benchmark 1]` RingBuffer 写入吞吐：`3,270,757 行/秒`（`330.64 MB/秒`，单行 `305.7 ns`）
+  - `[Benchmark 2]` ANSI / TrueColor 颜色解析：`10,923,378 spans/秒`（`0.092 μs/span`）
+  - `[Benchmark 3]` 内存水位与驻留集（RSS）：Release 峰值 `87.86 MB`（初始 `46.03 MB`，符合 `≤ 250 MB` 门禁）
+  - `[Benchmark 4]` 16 线程并发写入吞吐：`2,439,214 writes/秒`
+  - `[Benchmark 5]` 64 核 Linux 无代理指标解析：`349,285 次/秒`（`2.86 μs/次`）
+  - `[Benchmark 6]` OpenSSH 500 主机集群解析：`153,513 hosts/秒`
+  - `[Benchmark 7]` SFTP 100 任务并发调度：`1,003 tasks/秒`
+  - `[Benchmark 8]` 终端物理按键直通延迟：`3.05 微秒 (μs)`（`327,826 keys/秒`）
+
 ## [v1.36.0] - 2026-12-25 (Build 2026122501)
 
 ### ✨ 新增特性 (Features)

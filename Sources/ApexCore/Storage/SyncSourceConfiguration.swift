@@ -5,6 +5,7 @@ public enum SyncSourceType: String, Codable, CaseIterable, Sendable, Identifiabl
     case iCloud = "icloud"
     case customSFTP = "custom_sftp"
     case githubRepo = "github_repo"
+    case webdav = "webdav"
 
     public var id: String { rawValue }
 
@@ -13,6 +14,7 @@ public enum SyncSourceType: String, Codable, CaseIterable, Sendable, Identifiabl
         case .iCloud: return "iCloud Drive"
         case .customSFTP: return "自定义 SFTP 服务器"
         case .githubRepo: return "GitHub 仓库"
+        case .webdav: return "WebDAV / 私有云"
         }
     }
 
@@ -21,6 +23,7 @@ public enum SyncSourceType: String, Codable, CaseIterable, Sendable, Identifiabl
         case .iCloud: return "iCloud"
         case .customSFTP: return "SFTP"
         case .githubRepo: return "GitHub"
+        case .webdav: return "WebDAV"
         }
     }
 
@@ -29,6 +32,7 @@ public enum SyncSourceType: String, Codable, CaseIterable, Sendable, Identifiabl
         case .iCloud: return "icloud.fill"
         case .customSFTP: return "server.rack"
         case .githubRepo: return "arrow.triangle.branch"
+        case .webdav: return "externaldrive.badge.icloud"
         }
     }
 
@@ -40,6 +44,8 @@ public enum SyncSourceType: String, Codable, CaseIterable, Sendable, Identifiabl
             return "将脱敏配置原子写入自有 SSH / SFTP 服务器（支持已有主机或自定义端点）"
         case .githubRepo:
             return "通过 GitHub REST API 同步至个人私有仓库（支持 SHA 乐观并发锁）"
+        case .webdav:
+            return "同步至 Nextcloud、坚果云、群晖 NAS 或自建 HTTPS WebDAV（支持 ETag 乐观并发锁）"
         }
     }
 }
@@ -172,6 +178,74 @@ public struct GitHubSyncConfig: Codable, Equatable, Sendable {
     }
 }
 
+/// Authentication mode for RFC 4918 WebDAV synchronization endpoints.
+public enum WebDAVAuthMode: String, Codable, CaseIterable, Sendable, Identifiable {
+    case basic = "basic"
+    case bearer = "bearer"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .basic: return "账号与应用密码 (Basic)"
+        case .bearer: return "Bearer 访问令牌"
+        }
+    }
+}
+
+/// Non-secret configuration for the WebDAV sync backend.
+/// Passwords, app-passwords, and bearer tokens are strictly stored in Keychain via `SyncCredentialStore`.
+public struct WebDAVSyncConfig: Codable, Equatable, Sendable {
+    public static let defaultRemoteFilePath = "AetherTerm/cloud_vault.json"
+    public static let defaultPasswordKeychainRef = "sync.webdav.password"
+    public static let defaultTokenKeychainRef = "sync.webdav.token"
+
+    public var baseURLString: String
+    public var remoteFilePath: String
+    public var authMode: WebDAVAuthMode
+    public var username: String
+    public var writeBackupCopy: Bool
+    public var keychainPasswordRef: String
+    public var keychainTokenRef: String
+
+    /// Active Keychain reference corresponding to the selected `authMode`.
+    public var activeKeychainRef: String {
+        switch authMode {
+        case .basic: return keychainPasswordRef
+        case .bearer: return keychainTokenRef
+        }
+    }
+
+    public init(
+        baseURLString: String = "",
+        remoteFilePath: String = WebDAVSyncConfig.defaultRemoteFilePath,
+        authMode: WebDAVAuthMode = .basic,
+        username: String = "",
+        writeBackupCopy: Bool = true,
+        keychainPasswordRef: String = WebDAVSyncConfig.defaultPasswordKeychainRef,
+        keychainTokenRef: String = WebDAVSyncConfig.defaultTokenKeychainRef
+    ) {
+        self.baseURLString = baseURLString
+        self.remoteFilePath = remoteFilePath
+        self.authMode = authMode
+        self.username = username
+        self.writeBackupCopy = writeBackupCopy
+        self.keychainPasswordRef = keychainPasswordRef
+        self.keychainTokenRef = keychainTokenRef
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.baseURLString = try container.decodeIfPresent(String.self, forKey: .baseURLString) ?? ""
+        self.remoteFilePath = try container.decodeIfPresent(String.self, forKey: .remoteFilePath) ?? Self.defaultRemoteFilePath
+        self.authMode = try container.decodeIfPresent(WebDAVAuthMode.self, forKey: .authMode) ?? .basic
+        self.username = try container.decodeIfPresent(String.self, forKey: .username) ?? ""
+        self.writeBackupCopy = try container.decodeIfPresent(Bool.self, forKey: .writeBackupCopy) ?? true
+        self.keychainPasswordRef = try container.decodeIfPresent(String.self, forKey: .keychainPasswordRef) ?? Self.defaultPasswordKeychainRef
+        self.keychainTokenRef = try container.decodeIfPresent(String.self, forKey: .keychainTokenRef) ?? Self.defaultTokenKeychainRef
+    }
+}
+
 /// Result of testing connectivity and write access to the configured sync backend.
 public struct SyncConnectionTestResult: Equatable, Sendable {
     public let isSuccess: Bool
@@ -234,6 +308,7 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
     private static let debounceSecondsKey = "sync.source.debounceSeconds"
     private static let sftpConfigKey = "sync.source.sftp.config"
     private static let githubConfigKey = "sync.source.github.config"
+    private static let webdavConfigKey = "sync.source.webdav.config"
 
     public var sourceType: SyncSourceType
     public var syncInterval: SyncIntervalOption
@@ -241,6 +316,7 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
     public var debounceSeconds: TimeInterval
     public var sftp: SFTPSyncConfig
     public var github: GitHubSyncConfig
+    public var webdav: WebDAVSyncConfig
 
     public init(
         sourceType: SyncSourceType = .iCloud,
@@ -248,7 +324,8 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
         pushOnChangeEnabled: Bool = true,
         debounceSeconds: TimeInterval = 4.0,
         sftp: SFTPSyncConfig = SFTPSyncConfig(),
-        github: GitHubSyncConfig = GitHubSyncConfig()
+        github: GitHubSyncConfig = GitHubSyncConfig(),
+        webdav: WebDAVSyncConfig = WebDAVSyncConfig()
     ) {
         self.sourceType = sourceType
         self.syncInterval = syncInterval
@@ -256,6 +333,7 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
         self.debounceSeconds = max(0.05, min(60.0, debounceSeconds))
         self.sftp = sftp
         self.github = github
+        self.webdav = webdav
     }
 
     public var activeSourceDisplayName: String {
@@ -273,6 +351,12 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
                 return "GitHub · \(coords.fullName)"
             }
             return SyncSourceType.githubRepo.displayName
+        case .webdav:
+            if let baseURL = try? WebDAVSyncBackend.validateBaseURL(webdav.baseURLString),
+               let host = baseURL.host, !host.isEmpty {
+                return "WebDAV · \(host)"
+            }
+            return SyncSourceType.webdav.displayName
         }
     }
 
@@ -308,13 +392,21 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
         } else {
             github = GitHubSyncConfig()
         }
+        let webdav: WebDAVSyncConfig
+        if let data = defaults.data(forKey: webdavConfigKey),
+           let decoded = try? JSONDecoder().decode(WebDAVSyncConfig.self, from: data) {
+            webdav = decoded
+        } else {
+            webdav = WebDAVSyncConfig()
+        }
         return SyncSourceConfiguration(
             sourceType: sourceType,
             syncInterval: syncInterval,
             pushOnChangeEnabled: pushOnChange,
             debounceSeconds: debounce,
             sftp: sftp,
-            github: github
+            github: github,
+            webdav: webdav
         )
     }
 
@@ -329,6 +421,9 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
         if let githubData = try? JSONEncoder().encode(github) {
             defaults.set(githubData, forKey: Self.githubConfigKey)
         }
+        if let webdavData = try? JSONEncoder().encode(webdav) {
+            defaults.set(webdavData, forKey: Self.webdavConfigKey)
+        }
     }
 
     public static func reset(in defaults: UserDefaults = .standard) {
@@ -338,16 +433,34 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
         defaults.removeObject(forKey: debounceSecondsKey)
         defaults.removeObject(forKey: sftpConfigKey)
         defaults.removeObject(forKey: githubConfigKey)
+        defaults.removeObject(forKey: webdavConfigKey)
     }
 }
 
 // MARK: - Sync Credential Store Abstraction (Keychain-backed in production, in-memory for tests)
 
-/// Secure credential store protocol for sync backends (GitHub PAT, SFTP password/passphrase).
+/// Secure credential store protocol for sync backends (GitHub PAT, SFTP password/passphrase, WebDAV password/token).
 public protocol SyncCredentialStore: Sendable {
     func saveSecret(_ secret: String, forKey key: String) throws
     func readSecret(forKey key: String) throws -> String?
     func deleteSecret(forKey key: String) throws
+}
+
+public extension SyncCredentialStore {
+    /// Saves the WebDAV Basic password/app-password or Bearer token in Keychain under `config.activeKeychainRef`.
+    func saveWebDAVSecret(_ secret: String, for config: WebDAVSyncConfig = WebDAVSyncConfig()) throws {
+        try saveSecret(secret, forKey: config.activeKeychainRef)
+    }
+
+    /// Reads the WebDAV Basic password/app-password or Bearer token from Keychain under `config.activeKeychainRef`.
+    func readWebDAVSecret(for config: WebDAVSyncConfig = WebDAVSyncConfig()) throws -> String? {
+        try readSecret(forKey: config.activeKeychainRef)
+    }
+
+    /// Deletes the WebDAV Basic password/app-password or Bearer token from Keychain under `config.activeKeychainRef`.
+    func deleteWebDAVSecret(for config: WebDAVSyncConfig = WebDAVSyncConfig()) throws {
+        try deleteSecret(forKey: config.activeKeychainRef)
+    }
 }
 
 /// Production Keychain-backed credential store delegating strictly to `KeychainStore.shared`.

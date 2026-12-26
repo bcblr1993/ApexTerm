@@ -1200,6 +1200,7 @@ final class MultiSourceSyncAndReliabilityTests: XCTestCase {
             let icloudBackend = ControlledCloudBackend()
             let githubBackend = ControlledCloudBackend()
             let sftpBackend = ControlledCloudBackend()
+            let webdavBackend = ControlledCloudBackend()
 
             let store = SessionStore(baseDirectory: tempDir.appendingPathComponent("MultiSourceStore"))
             store.addSession(Session(name: "Core-API", host: "10.20.0.1", username: "ops"))
@@ -1213,6 +1214,7 @@ final class MultiSourceSyncAndReliabilityTests: XCTestCase {
                     case .iCloud: return icloudBackend
                     case .githubRepo: return githubBackend
                     case .customSFTP: return sftpBackend
+                    case .webdav: return webdavBackend
                     }
                 }
             )

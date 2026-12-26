@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 import ApexCore
 
-/// Self-contained macOS Settings view for multi-source cloud sync (iCloud Drive / Custom SFTP / GitHub Repo).
+/// Self-contained macOS Settings view for multi-source cloud sync (iCloud Drive / Custom SFTP / GitHub Repo / WebDAV).
 /// Can be embedded directly as a standalone tab body (`CloudSyncSettingsView`) or plugged into an existing
 /// grouped `Form` via `CloudSyncSettingsContent`.
 public struct CloudSyncSettingsView: View {
@@ -36,6 +36,8 @@ public struct CloudSyncSettingsContent: View {
     @State private var hasStoredGitHubToken: Bool = false
     @State private var sftpSecretInput: String = ""
     @State private var hasStoredSFTPSecret: Bool = false
+    @State private var webdavSecretInput: String = ""
+    @State private var hasStoredWebDAVSecret: Bool = false
 
     @State private var isTestingConnection = false
     @State private var connectionTestResult: SyncConnectionTestResult?
@@ -275,6 +277,9 @@ public struct CloudSyncSettingsContent: View {
 
         case .githubRepo:
             githubFields
+
+        case .webdav:
+            webdavFields
         }
     }
 
@@ -424,6 +429,116 @@ public struct CloudSyncSettingsContent: View {
         }
     }
 
+    private var webdavFields: some View {
+        VStack(alignment: .leading, spacing: ApexStyle.s2) {
+            TextField(
+                "WebDAV 服务地址 (如 https://dav.jianguoyun.com/dav/)",
+                text: $draftConfig.webdav.baseURLString
+            )
+            .textFieldStyle(.roundedBorder)
+            .font(.system(.body, design: .monospaced))
+            .onChange(of: draftConfig.webdav.baseURLString) { _, _ in applyDraftConfiguration() }
+
+            HStack(spacing: ApexStyle.s2) {
+                Text("常用模板:")
+                    .font(.caption)
+                    .foregroundStyle(ApexStyle.secondary)
+
+                Button("坚果云") {
+                    draftConfig.webdav.baseURLString = "https://dav.jianguoyun.com/dav/"
+                    draftConfig.webdav.authMode = .basic
+                    refreshStoredCredentialFlags()
+                    applyDraftConfiguration()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                Button("Nextcloud / ownCloud") {
+                    let userPlaceholder = draftConfig.webdav.username.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let userSegment = userPlaceholder.isEmpty ? "ops" : userPlaceholder
+                    draftConfig.webdav.baseURLString = "https://dav.example.com/remote.php/dav/files/\(userSegment)/"
+                    applyDraftConfiguration()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                Button("群晖 / 自建 HTTPS") {
+                    draftConfig.webdav.baseURLString = "https://dav.example.com:5006/webdav/"
+                    applyDraftConfiguration()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+
+            HStack(spacing: ApexStyle.s2) {
+                Picker("认证方式", selection: $draftConfig.webdav.authMode) {
+                    ForEach(WebDAVAuthMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .frame(width: 240)
+                .onChange(of: draftConfig.webdav.authMode) { _, _ in
+                    webdavSecretInput = ""
+                    refreshStoredCredentialFlags()
+                    applyDraftConfiguration()
+                }
+
+                if draftConfig.webdav.authMode == .basic {
+                    TextField("WebDAV 用户名 / 邮箱", text: $draftConfig.webdav.username)
+                        .textFieldStyle(.roundedBorder)
+                        .onChange(of: draftConfig.webdav.username) { _, _ in applyDraftConfiguration() }
+                }
+            }
+
+            let isBasic = draftConfig.webdav.authMode == .basic
+            let refKey = draftConfig.webdav.activeKeychainRef
+            HStack(spacing: ApexStyle.s2) {
+                SecureField(
+                    hasStoredWebDAVSecret
+                        ? (isBasic ? "应用密码已存于钥匙串（输入新值可覆盖）" : "Bearer 令牌已存于钥匙串（输入新值可覆盖）")
+                        : (isBasic ? "应用专用密码 / WebDAV 密码（仅存钥匙串）" : "WebDAV Bearer 访问令牌（仅存钥匙串）"),
+                    text: $webdavSecretInput
+                )
+                .textFieldStyle(.roundedBorder)
+
+                ApexActionButton(isBasic ? "保存密码" : "保存令牌", icon: "key.fill", tint: ApexStyle.accent, size: .small) {
+                    saveCredential(secret: webdavSecretInput, key: refKey) {
+                        webdavSecretInput = ""
+                        refreshStoredCredentialFlags()
+                    }
+                }
+                .disabled(webdavSecretInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                if hasStoredWebDAVSecret {
+                    ApexActionButton("清除", icon: "trash", tint: ApexStyle.error, size: .small) {
+                        deleteCredential(key: refKey) {
+                            refreshStoredCredentialFlags()
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: ApexStyle.s2) {
+                TextField(
+                    "远端相对文件路径 (默认 AetherTerm/cloud_vault.json)",
+                    text: $draftConfig.webdav.remoteFilePath
+                )
+                .textFieldStyle(.roundedBorder)
+                .font(.system(.body, design: .monospaced))
+                .onChange(of: draftConfig.webdav.remoteFilePath) { _, _ in applyDraftConfiguration() }
+
+                Toggle("更新前写入 .bak 备份", isOn: $draftConfig.webdav.writeBackupCopy)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                    .onChange(of: draftConfig.webdav.writeBackupCopy) { _, _ in applyDraftConfiguration() }
+            }
+
+            Text("远端强制要求 HTTPS 传输，凭据仅存于 macOS 钥匙串；支持幂等 MKCOL 自动建目录与 ETag (If-Match / HTTP 412) 并发乐观锁。坚果云与开启 2FA 的 Nextcloud 请填写应用专用密码。")
+                .font(.caption)
+                .foregroundStyle(ApexStyle.secondary)
+        }
+    }
+
     // MARK: - Status & Feedback Subviews
 
     private var statusSummaryBar: some View {
@@ -547,6 +662,9 @@ public struct CloudSyncSettingsContent: View {
             : draftConfig.sftp.keychainPasswordRef
         let sftpSec = (try? credentialStore.readSecret(forKey: sftpRef)) ?? ""
         hasStoredSFTPSecret = !sftpSec.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        let webdavSec = (try? credentialStore.readWebDAVSecret(for: draftConfig.webdav)) ?? ""
+        hasStoredWebDAVSecret = !webdavSec.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func saveCredential(secret: String, key: String, onSuccess: () -> Void) {

@@ -4,7 +4,7 @@ import CryptoKit
 import Darwin
 import os
 
-/// Central manager orchestrating multi-device synchronization via iCloud Drive, SFTP, or GitHub
+/// Central manager orchestrating multi-device synchronization via iCloud Drive, SFTP, GitHub, or WebDAV
 @MainActor
 public final class iCloudSyncManager: ObservableObject {
     public static let shared = iCloudSyncManager()
@@ -289,6 +289,8 @@ public final class iCloudSyncManager: ObservableObject {
             return UbiquityCloudStorageBackend()
         case .githubRepo:
             return GitHubSyncBackend(config: config.github, credentialStore: credentialStore)
+        case .webdav:
+            return WebDAVSyncBackend(config: config.webdav, credentialStore: credentialStore)
         case .customSFTP:
             let cache = sessionSnapshotCache
             return SFTPSyncBackend(

@@ -507,6 +507,20 @@ struct ApexTermApp: App {
                 }
                 .keyboardShortcut("0", modifiers: .command)
                 .disabled(lockManager.isLocked || settings.fontSize == AppSettings.defaultTerminalFontSize)
+
+                Divider()
+
+                Button("上一条命令提示符") {
+                    dispatchPromptJump(.previous)
+                }
+                .keyboardShortcut(.upArrow, modifiers: .command)
+                .disabled(lockManager.isLocked || isWorkspaceWindow != true || !activeTabs.contains(where: { $0.id == selectedTabId }))
+
+                Button("下一条命令提示符") {
+                    dispatchPromptJump(.next)
+                }
+                .keyboardShortcut(.downArrow, modifiers: .command)
+                .disabled(lockManager.isLocked || isWorkspaceWindow != true || !activeTabs.contains(where: { $0.id == selectedTabId }))
             }
 
             CommandGroup(after: .windowArrangement) {
@@ -1090,5 +1104,36 @@ struct ApexTermApp: App {
     
     private func runSnippet(_ snippet: Snippet) {
         NotificationCenter.default.post(name: WorkspaceView.executeSnippetNotification, object: snippet)
+    }
+
+    private func dispatchPromptJump(_ direction: PromptJumpDirection) {
+        if let textView = NSApp.keyWindow?.firstResponder as? NSTextView, textView.isEditable {
+            switch direction {
+            case .previous:
+                textView.moveToBeginningOfDocument(nil)
+            case .next:
+                textView.moveToEndOfDocument(nil)
+            }
+            return
+        }
+        let hasEligibleKeyWindow = NSApp.keyWindow != nil
+            && NSApp.keyWindow?.sheetParent == nil
+            && NSApp.keyWindow?.attachedSheet == nil
+        let current = activeTabs.first(where: { $0.id == selectedTabId })
+        let pane = current?.activePane ?? current?.panes.first
+        var userInfo: [AnyHashable: Any] = [:]
+        if let tabID = current?.id {
+            userInfo["tabId"] = tabID
+        }
+        if let paneID = pane?.id {
+            userInfo["paneId"] = paneID
+        }
+        _ = PromptJumpDispatcher.postIfEligible(
+            direction: direction,
+            isLocked: lockManager.isLocked,
+            isWorkspaceWindow: isWorkspaceWindow == true,
+            hasEligibleKeyWindow: hasEligibleKeyWindow && current != nil,
+            userInfo: userInfo.isEmpty ? nil : userInfo
+        )
     }
 }

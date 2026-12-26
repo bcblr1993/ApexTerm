@@ -55,6 +55,20 @@ public final class TerminalPaneItem: Identifiable, ObservableObject {
     public let sshClient: SSHSessionProtocol
     public let ringBuffer = TerminalRingBuffer(maxLines: AppSettings.shared.scrollbackMaxLines)
     @Published public var title: String
+    @Published public var dynamicTerminalTitle: String? = nil {
+        didSet {
+            let normalized = TerminalDynamicTitleFormatter.resolvedDisplayTitle(
+                rawDynamicTitle: dynamicTerminalTitle,
+                sessionTitle: session.name,
+                customTabTitle: nil,
+                paneTitle: title,
+                isEnabled: true
+            )
+            if normalized != dynamicTerminalTitle {
+                dynamicTerminalTitle = normalized
+            }
+        }
+    }
     @Published public var hasEverConnected: Bool = false
     @Published public var isAutoReconnecting: Bool = false
     @Published public var autoReconnectAttempt: Int = 0
@@ -102,6 +116,19 @@ public final class TerminalPaneItem: Identifiable, ObservableObject {
     public var onWriteClipboard: (String) -> Void = { text in
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    public func effectiveDynamicTerminalTitle(
+        customTabTitle: String? = nil,
+        isEnabled: Bool = AppSettings.shared.showDynamicTerminalTitle
+    ) -> String? {
+        TerminalDynamicTitleFormatter.resolvedDisplayTitle(
+            rawDynamicTitle: dynamicTerminalTitle,
+            sessionTitle: session.name,
+            customTabTitle: customTabTitle,
+            paneTitle: title,
+            isEnabled: isEnabled
+        )
     }
 
     public func startZmodemUpload(files: [URL]) throws {
@@ -334,6 +361,8 @@ public final class TerminalPaneItem: Identifiable, ObservableObject {
         ringBuffer.isTriggerAutoResponseEnabled = nil
         ringBuffer.shellIntegration.onCommandCompleted = nil
         pendingOSC52Request = nil
+        dynamicTerminalTitle = nil
+        CommandBlockBookmarkStore.shared.clearScope(id)
         dropTransferNotice = nil
         dropTransferIsError = false
         zmodemProgress = nil

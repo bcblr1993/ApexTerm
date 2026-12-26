@@ -304,6 +304,7 @@ public final class AppSettings: ObservableObject {
         static let ligaturesEnabled = "settings.terminal.ligaturesEnabled"
         static let lineHeightMultiple = "settings.terminal.lineHeightMultiple"
         static let environmentWatermarkEnabled = "settings.terminal.environmentWatermarkEnabled"
+        static let showDynamicTerminalTitle = "settings.terminal.showDynamicTitle"
         static let cursorShape = "settings.terminal.cursorShape"
         static let isCursorBlinkEnabled = "settings.terminal.cursorBlink"
         // Global appearance starts white even if an older terminal-only preset was saved.
@@ -450,6 +451,12 @@ public final class AppSettings: ObservableObject {
     @Published public var environmentWatermarkEnabled: Bool {
         didSet {
             defaults.set(environmentWatermarkEnabled, forKey: Keys.environmentWatermarkEnabled)
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        }
+    }
+    @Published public var showDynamicTerminalTitle: Bool {
+        didSet {
+            defaults.set(showDynamicTerminalTitle, forKey: Keys.showDynamicTerminalTitle)
             NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
         }
     }
@@ -732,6 +739,9 @@ public final class AppSettings: ObservableObject {
         self.environmentWatermarkEnabled = defaults.object(forKey: Keys.environmentWatermarkEnabled) != nil
             ? defaults.bool(forKey: Keys.environmentWatermarkEnabled)
             : true
+        self.showDynamicTerminalTitle = defaults.object(forKey: Keys.showDynamicTerminalTitle) != nil
+            ? defaults.bool(forKey: Keys.showDynamicTerminalTitle)
+            : true
         
         if let rawShape = defaults.string(forKey: Keys.cursorShape), let shape = TerminalCursorShape(rawValue: rawShape) {
             self.cursorShape = shape
@@ -918,6 +928,7 @@ public final class AppSettings: ObservableObject {
         ligaturesEnabled = false
         lineHeightMultiple = 1.0
         environmentWatermarkEnabled = true
+        showDynamicTerminalTitle = true
         cursorShape = .bar
         isCursorBlinkEnabled = true
         themePreset = .nativeLight

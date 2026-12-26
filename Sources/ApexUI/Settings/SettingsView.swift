@@ -666,6 +666,13 @@ private struct AppearanceSettingsTab: View {
                         .font(.caption)
                         .foregroundStyle(ApexStyle.secondary)
                 }
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle("显示终端动态标题 (OSC 0/2)", isOn: $settings.showDynamicTerminalTitle)
+                        .accessibilityIdentifier("settings.appearance.dynamicTerminalTitleToggle")
+                    Text("在底部状态栏与分屏窗格标题旁展示远端 Shell 或程序通过 OSC 0 / OSC 2 更新的实时标题。")
+                        .font(.caption)
+                        .foregroundStyle(ApexStyle.secondary)
+                }
                 Picker("全局主题", selection: $settings.themePreset) {
                     ForEach(TerminalThemePreset.selectablePresets + (TerminalThemePreset.selectablePresets.contains(settings.themePreset) ? [] : [settings.themePreset])) { preset in
                         HStack {

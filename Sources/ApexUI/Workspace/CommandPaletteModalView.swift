@@ -1,6 +1,9 @@
 import SwiftUI
+import AppKit
 import ApexCore
 import ApexTerminal
+
+extension CommandExecutionRecord: CommandBlockInspectable {}
 
 public enum CommandPaletteHistoryAction: Sendable {
     case rerun(CommandExecutionRecord)
@@ -12,13 +15,19 @@ public enum CommandPaletteHistoryAction: Sendable {
 public struct CommandPaletteModalView: View {
     @ObservedObject private var themeSettings = AppSettings.shared
     @ObservedObject private var snapshotStore = WorkspaceSnapshotStore.shared
+    @ObservedObject private var bookmarkStore = CommandBlockBookmarkStore.shared
     @ObservedObject public var store: SessionStore
     @Binding public var isPresented: Bool
     public let onSelectAction: (CommandPaletteAction) -> Void
     public let commandHistory: [CommandExecutionRecord]
+    public let paneScopeID: UUID?
+    public let hostLabel: String
+    public let outputPreviewProvider: ((CommandExecutionRecord) -> String?)?
     public let onCommandHistoryAction: ((CommandPaletteHistoryAction) -> Void)?
+    public let onCopyMarkdownReport: ((CommandExecutionRecord) -> Void)?
     
     @State private var searchQuery: String = ""
+    @State private var historyStatusFilter: CommandBlockStatusFilter = .all
     @State private var selectedIndex: Int = 0
     @FocusState private var isInputFocused: Bool
     
@@ -26,14 +35,22 @@ public struct CommandPaletteModalView: View {
         store: SessionStore,
         isPresented: Binding<Bool>,
         commandHistory: [CommandExecutionRecord] = [],
+        paneScopeID: UUID? = nil,
+        hostLabel: String = "本地终端",
+        outputPreviewProvider: ((CommandExecutionRecord) -> String?)? = nil,
         onSelectAction: @escaping (CommandPaletteAction) -> Void,
-        onCommandHistoryAction: ((CommandPaletteHistoryAction) -> Void)? = nil
+        onCommandHistoryAction: ((CommandPaletteHistoryAction) -> Void)? = nil,
+        onCopyMarkdownReport: ((CommandExecutionRecord) -> Void)? = nil
     ) {
         self.store = store
         self._isPresented = isPresented
         self.commandHistory = commandHistory
+        self.paneScopeID = paneScopeID
+        self.hostLabel = hostLabel
+        self.outputPreviewProvider = outputPreviewProvider
         self.onSelectAction = onSelectAction
         self.onCommandHistoryAction = onCommandHistoryAction
+        self.onCopyMarkdownReport = onCopyMarkdownReport
     }
     
     private var allItems: [CommandPaletteItem] {
@@ -164,7 +181,14 @@ public struct CommandPaletteModalView: View {
 
     private var filteredHistoryRecords: [CommandExecutionRecord] {
         guard isHistoryMode else { return [] }
-        return Self.filterCommandHistory(commandHistory, query: searchQuery, maxResults: 50)
+        return bookmarkStore.model.filter(
+            commandHistory,
+            statusFilter: historyStatusFilter,
+            query: searchQuery,
+            scopeID: paneScopeID,
+            outputPreviewProvider: outputPreviewProvider,
+            maxResults: 50
+        )
     }
 
     private var currentResultCount: Int {
@@ -174,39 +198,32 @@ public struct CommandPaletteModalView: View {
     /// Filters OSC 133 command execution records when the Command Palette query starts with `!`.
     public static func filterCommandHistory(
         _ records: [CommandExecutionRecord],
+        statusFilter: CommandBlockStatusFilter = .all,
         query: String,
+        bookmarkedIDs: Set<UUID> = [],
+        starredCommands: Set<String> = [],
+        outputPreviewProvider: ((CommandExecutionRecord) -> String?)? = nil,
         maxResults: Int = 50
     ) -> [CommandExecutionRecord] {
-        guard maxResults > 0 else { return [] }
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let stripped = trimmed.hasPrefix("!") ? String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
-        let tokens = stripped
-            .split(whereSeparator: \.isWhitespace)
-            .map { String($0).lowercased() }
-            .filter { !$0.isEmpty }
+        CommandBlockInspectorModel.filter(
+            records,
+            statusFilter: statusFilter,
+            query: query,
+            bookmarkedIDs: bookmarkedIDs,
+            starredCommands: starredCommands,
+            outputPreviewProvider: outputPreviewProvider,
+            maxResults: maxResults
+        )
+    }
 
-        if tokens.isEmpty {
-            return Array(records.prefix(maxResults))
-        }
-
-        var matched: [CommandExecutionRecord] = []
-        matched.reserveCapacity(min(records.count, maxResults))
-        for rec in records {
-            let cmd = (rec.commandText ?? "").lowercased()
-            let dir = (rec.workingDirectory ?? "").lowercased()
-            let statusStr: String
-            if let code = rec.exitCode {
-                statusStr = code == 0 ? "ok success 0" : "exit \(code) fail failed error 失败"
-            } else {
-                statusStr = ""
-            }
-            let haystack = "\(cmd) \(dir) \(statusStr)"
-            if tokens.allSatisfy({ haystack.contains($0) }) {
-                matched.append(rec)
-                if matched.count >= maxResults { break }
-            }
-        }
-        return matched
+    private func filterCount(for filter: CommandBlockStatusFilter) -> Int {
+        bookmarkStore.model.count(
+            commandHistory,
+            statusFilter: filter,
+            query: searchQuery,
+            scopeID: paneScopeID,
+            outputPreviewProvider: outputPreviewProvider
+        )
     }
     
     public var body: some View {
@@ -216,7 +233,7 @@ public struct CommandPaletteModalView: View {
             let horizontalInset: CGFloat = availableWidth < 460 ? ApexStyle.s3 : ApexStyle.s4
             let modalWidth = min(620, max(260, availableWidth - horizontalInset * 2))
             let isCompactFooter = modalWidth < 500
-            let headerReserve: CGFloat = 50
+            let headerReserve: CGFloat = isHistoryMode ? 86 : 50
             let footerReserve: CGFloat = isCompactFooter ? 60 : 38
             let maxListHeight = max(100, min(340, availableHeight - headerReserve - footerReserve))
 
@@ -233,8 +250,11 @@ public struct CommandPaletteModalView: View {
                         .textFieldStyle(.plain)
                         .focused($isInputFocused)
                         .accessibilityLabel("命令面板搜索框")
-                        .onChange(of: searchQuery) { _, _ in
+                        .onChange(of: searchQuery) { _, newValue in
                             selectedIndex = 0
+                            if !newValue.trimmingCharacters(in: .whitespaces).hasPrefix("!") && historyStatusFilter != .all {
+                                historyStatusFilter = .all
+                            }
                         }
                         .onSubmit {
                             executeCurrentSelection()
@@ -259,16 +279,21 @@ public struct CommandPaletteModalView: View {
                 .padding(.vertical, 12)
                 
                 Divider()
+
+                if isHistoryMode {
+                    historyFilterBar
+                    Divider()
+                }
                 
                 // Search Results List
                 if isHistoryMode {
                     if filteredHistoryRecords.isEmpty {
                         VStack(spacing: ApexStyle.s2) {
                             Spacer()
-                            Image(systemName: "clock.arrow.circlepath")
+                            Image(systemName: historyEmptyStateIcon)
                                 .font(.system(size: 30))
                                 .foregroundColor(ApexStyle.secondary.opacity(0.6))
-                            Text(commandHistory.isEmpty ? "当前窗格暂无 OSC 133 命令执行记录" : "未找到匹配的命令历史")
+                            Text(historyEmptyStateTitle)
                                 .font(.subheadline)
                                 .foregroundColor(ApexStyle.secondary)
                             if commandHistory.isEmpty {
@@ -284,15 +309,27 @@ public struct CommandPaletteModalView: View {
                             ScrollView {
                                 LazyVStack(spacing: 2) {
                                     ForEach(Array(filteredHistoryRecords.enumerated()), id: \.element.id) { index, record in
+                                        let isBookmarked = bookmarkStore.isBookmarked(record, scopeID: paneScopeID)
                                         HistoryRecordRowView(
                                             record: record,
                                             isSelected: index == selectedIndex,
+                                            isBookmarked: isBookmarked,
                                             onRerun: {
                                                 selectedIndex = index
                                                 triggerHistoryAction(.rerun(record), dismissAfter: true)
                                             },
+                                            onToggleBookmark: {
+                                                _ = bookmarkStore.toggleBookmark(
+                                                    for: record,
+                                                    scopeID: paneScopeID,
+                                                    persistCommand: true
+                                                )
+                                            },
                                             onCopyOutput: {
                                                 triggerHistoryAction(.copyOutput(record), dismissAfter: true)
+                                            },
+                                            onCopyMarkdown: {
+                                                copyIncidentMarkdownReport(for: record)
                                             },
                                             onSaveSnippet: {
                                                 triggerHistoryAction(.saveAsSnippet(record), dismissAfter: true)
@@ -400,6 +437,90 @@ public struct CommandPaletteModalView: View {
         )
     }
 
+    private var historyEmptyStateIcon: String {
+        switch historyStatusFilter {
+        case .all: return "clock.arrow.circlepath"
+        case .failedOnly: return "checkmark.shield"
+        case .bookmarked: return "star.slash"
+        }
+    }
+
+    private var historyEmptyStateTitle: String {
+        if commandHistory.isEmpty {
+            return "当前窗格暂无 OSC 133 命令执行记录"
+        }
+        switch historyStatusFilter {
+        case .all:
+            return "未找到匹配的命令历史"
+        case .failedOnly:
+            return "暂无失败命令记录"
+        case .bookmarked:
+            return "暂无已收藏的命令块"
+        }
+    }
+
+    private var historyFilterBar: some View {
+        HStack(spacing: 6) {
+            ForEach(CommandBlockStatusFilter.allCases) { filter in
+                let isSelected = historyStatusFilter == filter
+                let pillTint: Color = {
+                    switch filter {
+                    case .all: return ApexStyle.accent
+                    case .failedOnly: return ApexStyle.error
+                    case .bookmarked: return ApexStyle.warning
+                    }
+                }()
+                let count = filterCount(for: filter)
+
+                Button {
+                    historyStatusFilter = filter
+                    selectedIndex = 0
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: filter.iconName)
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(filter.displayName)
+                            .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                        Text("\(count)")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 0.5)
+                            .background(
+                                Capsule().fill(isSelected ? pillTint.opacity(0.22) : ApexStyle.primary.opacity(0.06))
+                            )
+                    }
+                    .foregroundColor(isSelected ? pillTint : ApexStyle.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule().fill(isSelected ? pillTint.opacity(0.14) : ApexStyle.subtleSurface)
+                    )
+                    .overlay(
+                        Capsule().stroke(
+                            isSelected ? pillTint.opacity(0.45) : ApexStyle.border.opacity(0.6),
+                            lineWidth: 0.75
+                        )
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("命令历史筛选：\(filter.displayName)，\(count) 条")
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                .accessibilityIdentifier("commandPalette.historyFilter.\(filter.rawValue)")
+            }
+
+            Spacer(minLength: 4)
+
+            Text("支持命令 / 目录 / 输出关键字检索")
+                .font(.caption2)
+                .foregroundColor(ApexStyle.secondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, ApexStyle.s4)
+        .padding(.vertical, 7)
+        .background(ApexStyle.subtleSurface.opacity(0.45))
+    }
+
     @ViewBuilder
     private func footerBar(isCompact: Bool) -> some View {
         let navHints = HStack(spacing: ApexStyle.s3) {
@@ -481,13 +602,37 @@ public struct CommandPaletteModalView: View {
         }
         onCommandHistoryAction?(action)
     }
+
+    private func copyIncidentMarkdownReport(for record: CommandExecutionRecord) {
+        isPresented = false
+        if let onCopyMarkdownReport {
+            onCopyMarkdownReport(record)
+            return
+        }
+        let output = outputPreviewProvider?(record)
+        let report = CommandBlockInspectorModel.formatMarkdownReport(
+            for: record,
+            hostLabel: hostLabel,
+            output: output,
+            redactSecrets: themeSettings.redactSecrets
+        )
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(report, forType: .string)
+        NotificationCenter.default.post(
+            name: NSNotification.Name("ShowStatusToast"),
+            object: "已复制排障 Markdown 报告"
+        )
+    }
 }
 
 private struct HistoryRecordRowView: View {
     let record: CommandExecutionRecord
     let isSelected: Bool
+    let isBookmarked: Bool
     let onRerun: () -> Void
+    let onToggleBookmark: () -> Void
     let onCopyOutput: () -> Void
+    let onCopyMarkdown: () -> Void
     let onSaveSnippet: () -> Void
     @State private var isHovered: Bool = false
 
@@ -545,6 +690,13 @@ private struct HistoryRecordRowView: View {
                                 .padding(.vertical, 1)
                                 .background(statusColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 3))
                                 .foregroundColor(statusColor)
+
+                            if isBookmarked {
+                                Image(systemName: "star.fill")
+                                    .font(.system(size: 9))
+                                    .foregroundColor(ApexStyle.warning)
+                                    .accessibilityHidden(true)
+                            }
                         }
 
                         HStack(spacing: 8) {
@@ -570,6 +722,17 @@ private struct HistoryRecordRowView: View {
             .disabled(!hasCommandText)
 
             HStack(spacing: 4) {
+                ApexIconButton(
+                    icon: isBookmarked ? "star.fill" : "star",
+                    label: isBookmarked ? "取消收藏此命令块" : "收藏此命令块",
+                    size: 22,
+                    iconSize: 10,
+                    isSelected: isBookmarked,
+                    tint: isBookmarked ? ApexStyle.warning : ApexStyle.secondary,
+                    action: onToggleBookmark
+                )
+                .help(isBookmarked ? "取消收藏此命令块" : "收藏此命令块")
+
                 if hasCommandText {
                     ApexIconButton(
                         icon: "play.fill",
@@ -588,6 +751,16 @@ private struct HistoryRecordRowView: View {
                     iconSize: 10,
                     action: onCopyOutput
                 )
+
+                ApexIconButton(
+                    icon: "doc.text.magnifyingglass",
+                    label: "复制排障 Markdown",
+                    size: 22,
+                    iconSize: 10,
+                    tint: record.isFailed ? ApexStyle.error : ApexStyle.accent,
+                    action: onCopyMarkdown
+                )
+                .help("复制排障 Markdown")
 
                 if hasCommandText {
                     ApexIconButton(
@@ -616,7 +789,7 @@ private struct HistoryRecordRowView: View {
         .animation(ApexStyle.hoverTransition, value: isHovered)
         .onHover { isHovered = $0 }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("命令历史：\(commandDisplay)，\(statusBadgeText)，耗时 \(record.formattedDuration)")
+        .accessibilityLabel("命令历史：\(commandDisplay)，\(statusBadgeText)\(isBookmarked ? "，已收藏" : "")，耗时 \(record.formattedDuration)")
     }
 }
 

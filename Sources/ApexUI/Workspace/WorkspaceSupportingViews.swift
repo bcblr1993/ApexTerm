@@ -1506,3 +1506,42 @@ struct StatusBarLatencyPillView: View {
         }
     }
 }
+
+/// Compact, truncated secondary badge displaying the remote terminal's `OSC 0 / OSC 2` dynamic title
+/// when enabled in `AppSettings` and distinct from the session/tab/pane title.
+struct DynamicTerminalTitleBadgeView: View {
+    @ObservedObject private var settings = AppSettings.shared
+    @ObservedObject var pane: TerminalPaneItem
+    var customTabTitle: String? = nil
+    var compact: Bool = false
+
+    var body: some View {
+        if let resolved = pane.effectiveDynamicTerminalTitle(
+            customTabTitle: customTabTitle,
+            isEnabled: settings.showDynamicTerminalTitle
+        ) {
+            HStack(spacing: 4) {
+                Image(systemName: "terminal")
+                    .font(.system(size: compact ? 8.5 : 9.5, weight: .medium))
+                    .foregroundColor(ApexStyle.secondary)
+                    .accessibilityHidden(true)
+                Text(resolved)
+                    .font(.system(size: compact ? 10 : 10.5, weight: .medium, design: .monospaced))
+                    .foregroundColor(ApexStyle.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: compact ? 140 : 190, alignment: .leading)
+            }
+            .padding(.horizontal, compact ? 5 : 6)
+            .frame(height: compact ? 17 : 18)
+            .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: ApexStyle.badgeRadius))
+            .overlay(
+                RoundedRectangle(cornerRadius: ApexStyle.badgeRadius)
+                    .stroke(ApexStyle.border.opacity(0.55), lineWidth: 0.6)
+            )
+            .help("终端动态标题 (OSC 0/2)：\(resolved)")
+            .accessibilityLabel("终端动态标题 \(resolved)")
+            .accessibilityIdentifier("terminal.dynamicTitleBadge")
+        }
+    }
+}

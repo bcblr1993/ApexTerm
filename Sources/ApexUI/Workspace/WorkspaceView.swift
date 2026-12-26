@@ -1075,19 +1075,41 @@ public struct WorkspaceView: View {
                             isCommandPalettePresented = false
                         }
                     
+                    let activePane = currentTab?.activePane ?? currentTab?.panes.first
                     let activeHistory = Array(
-                        (currentTab?.activePane ?? currentTab?.panes.first)?
-                            .ringBuffer.shellIntegration.allRecords().reversed() ?? []
+                        activePane?.ringBuffer.shellIntegration.allRecords().reversed() ?? []
                     )
+                    let activeHostLabel: String = {
+                        guard let tab = currentTab else { return "本地终端" }
+                        let s = resolvedSession(for: tab)
+                        return s.isLocal ? "本机 Shell (\(s.username))" : "\(s.username)@\(s.host):\(s.port)"
+                    }()
                     CommandPaletteModalView(
                         store: store,
                         isPresented: $isCommandPalettePresented,
                         commandHistory: activeHistory,
+                        paneScopeID: activePane?.id,
+                        hostLabel: activeHostLabel,
+                        outputPreviewProvider: { rec in
+                            activePane?.ringBuffer.extractOSC133CommandOutput(for: rec)
+                        },
                         onSelectAction: { action in
                             handleCommandPaletteAction(action)
                         },
                         onCommandHistoryAction: { historyAction in
                             handleCommandPaletteHistoryAction(historyAction)
+                        },
+                        onCopyMarkdownReport: { rec in
+                            let rawOutput = activePane?.ringBuffer.extractOSC133CommandOutput(for: rec)
+                            let report = CommandBlockInspectorModel.formatMarkdownReport(
+                                for: rec,
+                                hostLabel: activeHostLabel,
+                                output: rawOutput,
+                                redactSecrets: themeSettings.redactSecrets
+                            )
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(report, forType: .string)
+                            showHUDToast("已复制排障 Markdown 报告")
                         }
                     )
                     .padding(.top, workspaceContentSize.height > 0 && workspaceContentSize.height < 420 ? 12 : 36)
@@ -1970,6 +1992,11 @@ private struct PaneContainerView: View {
                                 .foregroundColor(isFocused ? ApexStyle.primary : ApexStyle.secondary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
+                            DynamicTerminalTitleBadgeView(
+                                pane: pane,
+                                customTabTitle: tab.customTitle,
+                                compact: true
+                            )
                             Spacer(minLength: 4)
                         }
                         .contentShape(Rectangle())
@@ -2476,6 +2503,13 @@ private struct WorkspaceBottomStatusBar: View {
                 ConnectionStatusView(tab: tab, pane: pane)
                     .frame(minWidth: 64, alignment: .leading)
                 StatusBarLatencyPillView(pane: pane, isRemoteSSH: !tab.session.isLocal)
+                if barWidth >= 500 {
+                    DynamicTerminalTitleBadgeView(
+                        pane: pane,
+                        customTabTitle: tab.customTitle,
+                        compact: barWidth < 680
+                    )
+                }
             }
             
             Text("UTF-8")

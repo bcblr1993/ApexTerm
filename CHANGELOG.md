@@ -2,6 +2,20 @@
 
 本项目的版本记录严格遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 与 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/) 规范。
 
+## [v1.39.3] - 2026-12-27 (Build 2026122702)
+
+### ✨ 新增特性 (Features)
+- **顶部监控胶囊自定义显示指标 (`MetricCapsuleConfig`, `AppSettings`, `MetricCapsuleView`)**：
+  - 支持在标题栏监控胶囊自定义显示 **CPU / 内存 / 磁盘 / 网络** 任意组合（默认 `CPU`，至少保留 1 项，按规范顺序单行紧凑展示并支持 `B/s` ~ `G/s` 速率格式化）；
+  - 胶囊状态指示灯自动取所有已选指标中的最高告警级别；提供胶囊右键快捷菜单与监控面板顶部 `slider.horizontal.3` 配置菜单，支持单指标开关及快捷预设一键切换，持久化至 `AppSettings.metricCapsuleFields` 并支持恢复默认。
+- **系统监控面板一键复制服务器 IP (`MetricCapsuleDisplayFormatter`, `MetricCapsuleView`, `WorkspaceView`, `WorkspaceSupportingViews`)**：
+  - 在系统监控悬浮弹窗与右侧停靠面板顶部新增等宽服务器端点胶囊（IPv4/IPv6/域名，非默认 22 端口自动附带端口展示；本地终端自动隐藏）；
+  - 点击一键复制按钮（`doc.on.doc`）立即将纯净服务器 IP/主机地址写入系统剪贴板，并展示 1.5 秒绿色 `✓ 已复制` 反馈。
+
+### 🧪 质量门禁与性能对比 (Verification & Benchmarks)
+- **新增监控胶囊自定义与一键复制 IP 回归测试 (`V39MetricCapsuleAndIPTests`, `TC-V393-MON-01 ~ 02`)**：5 项 TDD 测试（纯内存 `UserDefaults`、零 `.plist` 残留、仅 RFC 5737 文档 IP）纳入 `RG-22` 发布质量门禁。
+- **全量自动化测试与发布门禁**：全量 XCTest **1,094 项**（`ApexSSHTests` 896 项 + `ApexCoreTests` 198 项，0 失败）、`RG-07 ~ RG-22` 与 8 大 Release 性能基准 (`FullPerformanceBenchmarkTests`, 8/8 通过) 全部 100% 绿色通过；Swift 6 严格并发模式零警告。
+
 ## [v1.39.2] - 2026-12-27 (Build 2026122701)
 
 ### 🐞 问题修复 (Bug Fixes)

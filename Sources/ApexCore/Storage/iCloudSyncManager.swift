@@ -133,6 +133,8 @@ public final class iCloudSyncManager: ObservableObject {
     private let backendFactory: (@Sendable (SyncSourceConfiguration) -> CloudStorageBackend)?
     private var dynamicBackend: CloudStorageBackend
     private let sessionSnapshotCache = OSAllocatedUnfairLock<[UUID: Session]>(initialState: [:])
+    private let applyingRemoteChangesLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private var lastCommittedLocalDigest: String? = nil
     private var autoSyncTask: Task<Void, Never>? = nil
     private var debouncedSyncTask: Task<Void, Never>? = nil
     private var successPulseTask: Task<Void, Never>? = nil
@@ -223,6 +225,7 @@ public final class iCloudSyncManager: ObservableObject {
         self.activeSourceDisplayName = computeActiveSourceDisplayName(for: loadedConfig)
 
         loadBaselineState()
+        self.lastCommittedLocalDigest = currentLocalSyncableDigest()
         observeStoreChanges()
         reconfigureAutoSyncTimer()
     }
@@ -337,41 +340,59 @@ public final class iCloudSyncManager: ObservableObject {
         debouncedSyncTask = nil
     }
 
+    private func withApplyingRemoteChanges(_ body: () -> Void) {
+        isApplyingRemoteChanges = true
+        applyingRemoteChangesLock.withLock { $0 = true }
+        defer {
+            applyingRemoteChangesLock.withLock { $0 = false }
+            isApplyingRemoteChanges = false
+        }
+        body()
+    }
+
     private func observeStoreChanges() {
-        let handleChange: @MainActor (String) -> Void = { [weak self] reason in
-            guard let self else { return }
-            self.refreshSessionSnapshotCache()
-            guard !self.isApplyingRemoteChanges,
-                  self.isAutoSyncEnabled,
-                  self.pushOnChangeEnabled else {
-                return
+        let applyingLock = applyingRemoteChangesLock
+        let enqueueIfLocalChange: @Sendable (String) -> Void = { [weak self] reason in
+            // Layer 1: Synchronously drop self-emitted objectWillChange events while applying
+            // remote changes BEFORE deferring to a new @MainActor Task hop.
+            guard !applyingLock.withLock({ $0 }) else { return }
+            Task { @MainActor [weak self] in
+                self?.handleObservedStoreChange(reason: reason)
             }
-            self.scheduleDebouncedSync(reason: reason)
         }
 
         sessionStore.objectWillChange
-            .sink { _ in
-                Task { @MainActor in handleChange("session_store") }
-            }
+            .sink { _ in enqueueIfLocalChange("session_store") }
             .store(in: &cancellables)
 
         tunnelManager.objectWillChange
-            .sink { _ in
-                Task { @MainActor in handleChange("tunnel_manager") }
-            }
+            .sink { _ in enqueueIfLocalChange("tunnel_manager") }
             .store(in: &cancellables)
 
         bookmarkManager.objectWillChange
-            .sink { _ in
-                Task { @MainActor in handleChange("bookmark_manager") }
-            }
+            .sink { _ in enqueueIfLocalChange("bookmark_manager") }
             .store(in: &cancellables)
 
         batchTemplateStore.objectWillChange
-            .sink { _ in
-                Task { @MainActor in handleChange("batch_templates") }
-            }
+            .sink { _ in enqueueIfLocalChange("batch_templates") }
             .store(in: &cancellables)
+    }
+
+    private func handleObservedStoreChange(reason: String) {
+        refreshSessionSnapshotCache()
+        guard !isApplyingRemoteChanges,
+              !applyingRemoteChangesLock.withLock({ $0 }),
+              isAutoSyncEnabled,
+              pushOnChangeEnabled else {
+            return
+        }
+        // Layer 2a: Skip debounced push if zero syncable entities actually changed
+        // (e.g., runtime tunnelStatuses/logs or no-op store rewrites).
+        let currentDigest = currentLocalSyncableDigest()
+        if let lastDigest = lastCommittedLocalDigest, currentDigest == lastDigest {
+            return
+        }
+        scheduleDebouncedSync(reason: reason)
     }
     
     public nonisolated static var resolvedAppVersion: String {
@@ -384,6 +405,8 @@ public final class iCloudSyncManager: ObservableObject {
     /// raw private keys, or sensitive environment/proxy secrets ever leave the device.
     public nonisolated static func sanitizeSessionForCloud(_ session: Session) -> Session {
         var s = session
+        let trimmedFolder = s.folder?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        s.folder = trimmedFolder.isEmpty ? "常用会话" : trimmedFolder
         switch s.authMethod {
         case .password(let keychainRef):
             let safeRef = keychainRef.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -784,15 +807,32 @@ public final class iCloudSyncManager: ObservableObject {
         syncStatus = .syncing(step: "正在从云端下载并恢复本地...")
         
         // Replace local stores without triggering change-push feedback loop
-        isApplyingRemoteChanges = true
-        defer { isApplyingRemoteChanges = false }
-        sessionStore.replaceAllSessions(remotePayload.sessions)
-        sessionStore.replaceAllSnippets(remotePayload.snippets)
-        sessionStore.replaceAllTriggers(remotePayload.triggers)
-        bookmarkManager.replaceCustomBookmarks(remotePayload.bookmarks)
-        tunnelManager.replaceAllTunnels(remotePayload.tunnels)
-        batchTemplateStore.replaceCustomTemplates(remotePayload.batchCommandTemplates)
-        sessionStore.replaceAllFolderRecords(remotePayload.folders ?? [])
+        let targetFolders = remotePayload.folders ?? []
+        let targetCustomBookmarks = remotePayload.bookmarks.filter { !$0.isPreset }
+        let currentCustomBookmarks = bookmarkManager.customBookmarks.filter { !$0.isPreset }
+        withApplyingRemoteChanges {
+            if sessionStore.sessions != remotePayload.sessions {
+                sessionStore.replaceAllSessions(remotePayload.sessions)
+            }
+            if sessionStore.snippets != remotePayload.snippets {
+                sessionStore.replaceAllSnippets(remotePayload.snippets)
+            }
+            if sessionStore.triggers != remotePayload.triggers {
+                sessionStore.replaceAllTriggers(remotePayload.triggers)
+            }
+            if currentCustomBookmarks != targetCustomBookmarks {
+                bookmarkManager.replaceCustomBookmarks(remotePayload.bookmarks)
+            }
+            if tunnelManager.tunnels != remotePayload.tunnels {
+                tunnelManager.replaceAllTunnels(remotePayload.tunnels)
+            }
+            if batchTemplateStore.customTemplates != remotePayload.batchCommandTemplates {
+                batchTemplateStore.replaceCustomTemplates(remotePayload.batchCommandTemplates)
+            }
+            if sessionStore.folderRecords != targetFolders {
+                sessionStore.replaceAllFolderRecords(targetFolders)
+            }
+        }
 
         commitSyncedBaseline(
             payload: remotePayload,
@@ -835,10 +875,14 @@ public final class iCloudSyncManager: ObservableObject {
         let preWriteFolderIDs = Set(sessionStore.folderRecords.map(\.id))
         let preWriteBookmarkPaths = Set(bookmarkManager.customBookmarks.filter { !$0.isPreset }.map(\.path))
 
-        // Write combined sanitized payload to cloud FIRST; mutate local stores & baseline ONLY after cloud write succeeds.
+        // Layer 2b: Only write sanitized payload to cloud when merged syncable content differs from remote.
+        // Mutate local stores & baseline ONLY after cloud write succeeds (or is skipped as identical).
         let sanitized = Self.sanitizeForCloud(payload: outcome.mergedPayload)
-        let data = try encoder.encode(sanitized)
-        try await backend.writePayloadDataAsync(data)
+        let needsRemoteWrite = syncableRemotePayloadDigest(sanitized) != syncableRemotePayloadDigest(remotePayload)
+        if needsRemoteWrite {
+            let data = try encoder.encode(sanitized)
+            try await backend.writePayloadDataAsync(data)
+        }
 
         // Reconcile any mid-flight local additions/edits that occurred while awaiting remote write
         var finalSessions = outcome.mergedPayload.sessions
@@ -858,6 +902,7 @@ public final class iCloudSyncManager: ObservableObject {
                 hadMidFlightChanges = true
             }
         }
+        finalSessions = SessionStore.sanitizeJumpServerReferences(in: finalSessions)
         finalSessions.sort { $0.name < $1.name }
 
         var finalSnippets = outcome.mergedPayload.snippets
@@ -908,16 +953,31 @@ public final class iCloudSyncManager: ObservableObject {
             }
         }
 
-        // Apply merged results to local stores without triggering change-push feedback loop
-        isApplyingRemoteChanges = true
-        sessionStore.replaceAllSessions(finalSessions)
-        sessionStore.replaceAllSnippets(finalSnippets)
-        sessionStore.replaceAllTriggers(finalTriggers)
-        bookmarkManager.replaceCustomBookmarks(finalBookmarks)
-        tunnelManager.replaceAllTunnels(finalTunnels)
-        batchTemplateStore.replaceCustomTemplates(finalTemplates)
-        sessionStore.replaceAllFolderRecords(finalFolders)
-        isApplyingRemoteChanges = false
+        // Apply merged results to local stores only when changed, without triggering change-push feedback loop
+        let currentCustomBookmarks = bookmarkManager.customBookmarks.filter { !$0.isPreset }
+        withApplyingRemoteChanges {
+            if sessionStore.sessions != finalSessions {
+                sessionStore.replaceAllSessions(finalSessions)
+            }
+            if sessionStore.snippets != finalSnippets {
+                sessionStore.replaceAllSnippets(finalSnippets)
+            }
+            if sessionStore.triggers != finalTriggers {
+                sessionStore.replaceAllTriggers(finalTriggers)
+            }
+            if currentCustomBookmarks != finalBookmarks {
+                bookmarkManager.replaceCustomBookmarks(finalBookmarks)
+            }
+            if tunnelManager.tunnels != finalTunnels {
+                tunnelManager.replaceAllTunnels(finalTunnels)
+            }
+            if batchTemplateStore.customTemplates != finalTemplates {
+                batchTemplateStore.replaceCustomTemplates(finalTemplates)
+            }
+            if sessionStore.folderRecords != finalFolders {
+                sessionStore.replaceAllFolderRecords(finalFolders)
+            }
+        }
 
         // Commit baseline for the payload that actually landed on the remote
         commitSyncedBaseline(
@@ -1718,7 +1778,66 @@ public final class iCloudSyncManager: ObservableObject {
         for tpl in payload.batchCommandTemplates where !tpl.isBuiltIn { hashes[tpl.id] = itemDigest(tpl) }
         for folder in payload.folders ?? [] { hashes[folder.id] = itemDigest(folder) }
         baselineState.itemHashes = hashes
+        lastCommittedLocalDigest = currentLocalSyncableDigest()
         saveBaselineState()
+    }
+
+    private struct LocalSyncableContentSnapshot: Encodable {
+        let sessions: [Session]
+        let snippets: [Snippet]
+        let triggers: [Trigger]
+        let bookmarks: [SFTPBookmark]
+        let tunnels: [SSHTunnel]
+        let batchCommandTemplates: [BatchCommandTemplate]
+        let folders: [SessionFolder]
+    }
+
+    private struct RemoteSyncablePayloadSnapshot: Encodable {
+        let version: Int
+        let sessions: [Session]
+        let snippets: [Snippet]
+        let triggers: [Trigger]
+        let bookmarks: [SFTPBookmark]
+        let tunnels: [SSHTunnel]
+        let batchCommandTemplates: [BatchCommandTemplate]
+        let folders: [SessionFolder]
+        let deletedTombstones: [UUID: Date]
+        let itemUpdatedAt: [UUID: Date]
+        let deletedBookmarkPaths: [String: Date]
+    }
+
+    private func currentLocalSyncableDigest() -> String {
+        let snapshot = LocalSyncableContentSnapshot(
+            sessions: sessionStore.sessions
+                .map { Self.sanitizeSessionForCloud($0) }
+                .sorted { $0.id.uuidString < $1.id.uuidString },
+            snippets: sessionStore.snippets.sorted { $0.id.uuidString < $1.id.uuidString },
+            triggers: sessionStore.triggers.sorted { $0.id.uuidString < $1.id.uuidString },
+            bookmarks: bookmarkManager.customBookmarks
+                .filter { !$0.isPreset }
+                .sorted { $0.path < $1.path },
+            tunnels: tunnelManager.tunnels.sorted { $0.id.uuidString < $1.id.uuidString },
+            batchCommandTemplates: batchTemplateStore.customTemplates.sorted { $0.id.uuidString < $1.id.uuidString },
+            folders: sessionStore.folderRecords.sorted { $0.id.uuidString < $1.id.uuidString }
+        )
+        return itemDigest(snapshot)
+    }
+
+    private func syncableRemotePayloadDigest(_ payload: iCloudSyncPayload) -> String {
+        let snapshot = RemoteSyncablePayloadSnapshot(
+            version: payload.version,
+            sessions: payload.sessions,
+            snippets: payload.snippets,
+            triggers: payload.triggers,
+            bookmarks: payload.bookmarks,
+            tunnels: payload.tunnels,
+            batchCommandTemplates: payload.batchCommandTemplates,
+            folders: payload.folders ?? [],
+            deletedTombstones: payload.deletedTombstones ?? [:],
+            itemUpdatedAt: payload.itemUpdatedAt ?? [:],
+            deletedBookmarkPaths: payload.deletedBookmarkPaths ?? [:]
+        )
+        return itemDigest(snapshot)
     }
 
     private nonisolated static func isSHA256HexDigest(_ value: String) -> Bool {

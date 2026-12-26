@@ -1311,4 +1311,129 @@ final class MultiSourceSyncAndReliabilityTests: XCTestCase {
             XCTAssertEqual(try creds.readSecret(forKey: config.sftp.keychainPasswordRef), secretSFTPPass)
         }
     }
+
+    // MARK: - TC-25: Smart Merge Does Not Trigger Debounced Feedback Loop (v1.39.2 P0 Regression)
+
+    @MainActor
+    func testDebouncedSyncDoesNotFeedbackLoopAfterSmartMerge() async throws {
+        try await withIsolatedDefaults { defaults, _ in
+            let remoteSession = Session(name: "Remote-Prod", host: "198.51.100.10", username: "ops")
+            let remoteTunnel = SSHTunnel(
+                name: "Remote-PG",
+                type: .local,
+                sessionId: remoteSession.id,
+                bindHost: "127.0.0.1",
+                bindPort: 15432,
+                targetHost: "127.0.0.1",
+                targetPort: 5432
+            )
+            let enc = JSONEncoder()
+            enc.dateEncodingStrategy = .iso8601
+            let remoteData = try enc.encode(iCloudSyncPayload(
+                sessions: [remoteSession],
+                tunnels: [remoteTunnel]
+            ))
+
+            let backend = ControlledCloudBackend(initialData: remoteData)
+            let store = SessionStore(baseDirectory: tempDir.appendingPathComponent("LoopStore"))
+            let bm = SFTPBookmarkManager(defaults: defaults)
+            let tun = SSHTunnelManager(baseDirectory: tempDir.appendingPathComponent("LoopTunnels"))
+            let tpl = BatchCommandTemplateStore(defaults: defaults, storageKey: "loop_templates")
+
+            // Local has one additional session so smart merge both uploads AND pulls remote items
+            store.addSession(Session(name: "Local-Dev", host: "10.0.0.5", username: "dev"))
+
+            let manager = iCloudSyncManager(
+                storageBackend: backend,
+                sessionStore: store,
+                bookmarkManager: bm,
+                tunnelManager: tun,
+                batchTemplateStore: tpl,
+                conflictStrategy: .smartMerge,
+                userDefaults: defaults,
+                debounceIntervalOverride: 0.08
+            )
+            manager.isAutoSyncEnabled = true
+            manager.pushOnChangeEnabled = true
+
+            // Trigger smart merge (mutates SessionStore + SSHTunnelManager, firing real objectWillChange)
+            _ = try await manager.syncNow()
+
+            XCTAssertEqual(Set(store.sessions.map(\.name)), Set(["Local-Dev", "Remote-Prod"]))
+            XCTAssertEqual(tun.tunnels.map(\.name), ["Remote-PG"])
+
+            let writesAfterMerge = backend.writeCount
+            let readsAfterMerge = backend.readCount
+            XCTAssertEqual(writesAfterMerge, 1)
+
+            // Wait > 4x debounce interval (0.35s > 4 * 0.08s): must NOT re-trigger sync in a feedback loop
+            try await Task.sleep(nanoseconds: 350_000_000)
+
+            XCTAssertFalse(manager.hasPendingDebouncedSync, "Smart merge applying remote items must not schedule a debounced sync")
+            XCTAssertEqual(backend.writeCount, writesAfterMerge, "Smart merge must not enter a debounced sync feedback loop")
+            XCTAssertEqual(backend.readCount, readsAfterMerge, "No follow-up sync reads should occur after smart merge settles")
+
+            // A subsequent explicit smart merge when local and remote are already identical must NOT re-write remote vault
+            _ = try await manager.syncNow()
+            XCTAssertEqual(backend.writeCount, writesAfterMerge, "Identical local and remote payloads must skip redundant remote write")
+        }
+    }
+
+    // MARK: - TC-26: Unrelated Runtime @Published Changes & No-Op Writes Do Not Trigger Remote Writes
+
+    @MainActor
+    func testUnrelatedRuntimeChangeAndIdenticalPayloadDoNotTriggerRedundantWrites() async throws {
+        try await withIsolatedDefaults { defaults, _ in
+            let backend = ControlledCloudBackend()
+            let store = SessionStore(baseDirectory: tempDir.appendingPathComponent("NoOpStore"))
+            let bm = SFTPBookmarkManager(defaults: defaults)
+            let tun = SSHTunnelManager(baseDirectory: tempDir.appendingPathComponent("NoOpTunnels"))
+            let tpl = BatchCommandTemplateStore(defaults: defaults, storageKey: "noop_templates")
+
+            let session = Session(name: "Stable-Host", host: "10.10.0.1", username: "ops")
+            store.addSession(session)
+            try tun.addTunnel(SSHTunnel(
+                name: "Stable-Tunnel",
+                type: .local,
+                sessionId: session.id,
+                bindHost: "127.0.0.1",
+                bindPort: 18080,
+                targetHost: "127.0.0.1",
+                targetPort: 8080
+            ))
+
+            let manager = iCloudSyncManager(
+                storageBackend: backend,
+                sessionStore: store,
+                bookmarkManager: bm,
+                tunnelManager: tun,
+                batchTemplateStore: tpl,
+                conflictStrategy: .smartMerge,
+                userDefaults: defaults,
+                debounceIntervalOverride: 0.06
+            )
+            manager.isAutoSyncEnabled = true
+            manager.pushOnChangeEnabled = true
+
+            // Initial sync writes the baseline vault once
+            _ = try await manager.syncNow()
+            XCTAssertEqual(backend.writeCount, 1)
+
+            // 1. Fire unrelated runtime objectWillChange on tunnelManager (e.g. tunnelStatuses / logs)
+            tun.objectWillChange.send()
+            // 2. Re-apply identical sessions list (no-op write firing sessionStore.objectWillChange)
+            store.replaceAllSessions(store.sessions)
+
+            try await Task.sleep(nanoseconds: 180_000_000)
+
+            XCTAssertFalse(manager.hasPendingDebouncedSync)
+            XCTAssertEqual(backend.writeCount, 1, "Unrelated runtime @Published events or no-op rewrites must not trigger remote sync")
+
+            // 3. A genuine local edit MUST still trigger debounced auto-push
+            store.addSession(Session(name: "New-Genuine-Host", host: "10.10.0.2", username: "ops"))
+            try await Task.sleep(nanoseconds: 180_000_000)
+
+            XCTAssertEqual(backend.writeCount, 2, "Genuine syncable edit must still auto-push promptly")
+        }
+    }
 }

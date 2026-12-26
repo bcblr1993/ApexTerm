@@ -1587,23 +1587,29 @@ final class LiveServerComprehensiveE2ETests: XCTestCase {
         let redactedReport = report.formatMarkdownReport(redacted: true)
         XCTAssertTrue(redactedReport.contains("# AetherTerm SSH 连接诊断报告"))
         XCTAssertTrue(redactedReport.contains("<REDACTED_USER>@<REDACTED_HOST>:\(config.port)"))
+        let strippedRedactedReport = redactedReport
+            .replacingOccurrences(of: "<REDACTED_USER>", with: "")
+            .replacingOccurrences(of: "<REDACTED_HOST>", with: "")
+            .replacingOccurrences(of: "<REDACTED_IPV6>", with: "")
+            .replacingOccurrences(of: "<REDACTED_IP>", with: "")
+            .replacingOccurrences(of: "<REDACTED>", with: "")
         XCTAssertFalse(
-            redactedReport.localizedCaseInsensitiveContains(config.host),
+            strippedRedactedReport.localizedCaseInsensitiveContains(config.host),
             "Redacted diagnostic Markdown must scrub raw server host"
         )
         for resolvedIP in report.resolvedAddresses where !resolvedIP.isEmpty {
             XCTAssertFalse(
-                redactedReport.localizedCaseInsensitiveContains(resolvedIP),
+                strippedRedactedReport.localizedCaseInsensitiveContains(resolvedIP),
                 "Redacted diagnostic Markdown must scrub every resolved server IP"
             )
         }
         XCTAssertFalse(
-            redactedReport.localizedCaseInsensitiveContains("\(config.user)@"),
+            strippedRedactedReport.localizedCaseInsensitiveContains("\(config.user)@"),
             "Redacted diagnostic Markdown must scrub user@ endpoint prefix"
         )
         if config.user.count >= 3 && config.user.lowercased() != "ssh" {
             XCTAssertFalse(
-                redactedReport.localizedCaseInsensitiveContains(config.user),
+                strippedRedactedReport.localizedCaseInsensitiveContains(config.user),
                 "Redacted diagnostic Markdown must scrub raw username"
             )
         }

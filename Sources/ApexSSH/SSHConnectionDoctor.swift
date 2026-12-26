@@ -403,11 +403,13 @@ public struct SSHConnectionDoctorReport: Sendable, Equatable {
         }
         let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanUser.isEmpty {
-            result = result.replacingOccurrences(of: "\(cleanUser)@", with: "<REDACTED_USER>@")
-            result = result.replacingOccurrences(of: "'\(cleanUser)'", with: "'<REDACTED_USER>'")
+            let userPlaceholder = "\u{0000}AETHER_REDACTED_USER\u{0000}"
+            result = result.replacingOccurrences(of: "\(cleanUser)@", with: "\(userPlaceholder)@", options: .caseInsensitive)
+            result = result.replacingOccurrences(of: "'\(cleanUser)'", with: "'\(userPlaceholder)'", options: .caseInsensitive)
             if cleanUser.count >= 3 && cleanUser.lowercased() != "ssh" {
-                result = result.replacingOccurrences(of: cleanUser, with: "<REDACTED_USER>")
+                result = result.replacingOccurrences(of: cleanUser, with: userPlaceholder, options: .caseInsensitive)
             }
+            result = result.replacingOccurrences(of: userPlaceholder, with: "<REDACTED_USER>")
         }
 
         // 3. Replace any remaining IPv4 and IPv6 literals
@@ -866,7 +868,7 @@ public struct LiveSSHDoctorProbeDriver: SSHDoctorProbeDriver, Sendable {
                 let startNs = DispatchTime.now().uptimeNanoseconds
                 let rc = Darwin.connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen)
                 if rc == 0 {
-                    let rtt = Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000)
+                    let rtt = max(1, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
                     return (fd, rtt)
                 }
                 if errno == EINPROGRESS {
@@ -897,7 +899,7 @@ public struct LiveSSHDoctorProbeDriver: SSHDoctorProbeDriver, Sendable {
                         waitedMs += Int(slice)
                     }
                     if connected {
-                        let rtt = Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000)
+                        let rtt = max(1, Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000))
                         return (fd, rtt)
                     }
                     if waitedMs >= budgetMs {

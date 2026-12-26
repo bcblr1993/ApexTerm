@@ -562,6 +562,39 @@ final class V39PortForwardAndDoctorTests: XCTestCase {
         XCTAssertTrue(rawMD.contains("superops"))
         XCTAssertTrue(rawMD.contains("198.51.100.99"))
 
+        // Case-insensitive username scrubbing (e.g. username "ubuntu" in "Ubuntu-3ubuntu13.5" banner, and "user" vs <REDACTED_USER>)
+        let ubuntuSession = Session(
+            name: "UbuntuNode",
+            host: "198.51.100.77",
+            port: 22,
+            username: "ubuntu",
+            authMethod: .agent
+        )
+        var ubuntuDriver = MockSSHDoctorProbeDriver()
+        ubuntuDriver.bannerResult = .banner("SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5\r\n", durationMs: 7)
+        let ubuntuReport = await SSHConnectionDoctor(driver: ubuntuDriver).diagnose(session: ubuntuSession)
+        let ubuntuRedacted = ubuntuReport.formatMarkdownReport(redacted: true)
+            .replacingOccurrences(of: "<REDACTED_USER>", with: "")
+            .replacingOccurrences(of: "<REDACTED_HOST>", with: "")
+            .replacingOccurrences(of: "<REDACTED_IP>", with: "")
+        XCTAssertFalse(ubuntuRedacted.localizedCaseInsensitiveContains("ubuntu"))
+
+        let userSession = Session(
+            name: "GenericNode",
+            host: "198.51.100.78",
+            port: 22,
+            username: "user",
+            authMethod: .agent
+        )
+        let userReport = await SSHConnectionDoctor(driver: ubuntuDriver).diagnose(session: userSession)
+        let userRedacted = userReport.formatMarkdownReport(redacted: true)
+        XCTAssertTrue(userRedacted.contains("<REDACTED_USER>@<REDACTED_HOST>:22"))
+        XCTAssertFalse(
+            userRedacted
+                .replacingOccurrences(of: "<REDACTED_USER>", with: "")
+                .localizedCaseInsensitiveContains("user")
+        )
+
         // Cancellation test: slow stage cancelled midway finishes promptly without hanging
         var slowDriver = MockSSHDoctorProbeDriver()
         slowDriver.artificialDelayNanoseconds = 3_000_000_000

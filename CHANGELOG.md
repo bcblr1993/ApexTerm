@@ -2,6 +2,36 @@
 
 本项目的版本记录严格遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 与 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/) 规范。
 
+## [v1.39.4] - 2026-12-27 (Build 2026122703)
+
+### 🐞 问题修复 (Bug Fixes)
+- **安全加固：全面消除运行期 `sshpass -p` 明文命令行参数暴露 (`NativeSSHSession`, `RemoteLogTailStreamer`, `TransferManager`)**：
+  - 将所有运行时 `sshpass` 调用统一迁移至环境变量通道（`sshpass -e` + `SSHPASS`），`ps -ef` 进程列表中不再出现任何明文密码槽位；同时在 App Store 沙盒执行路径中清理子进程 `SSHPASS` 环境变量并保持对历史测试命令的兼容解析。
+- **修复运行期临时文件与后台子进程泄漏及退出清理 (`NativeSSHSession`, `SSHTunnelManager`, `SSHControlMasterPool`, `UpdateManager`, `SSHConnectionDoctor`, `LocalTerminalSession`, `ApexTermApp`)**：
+  - 修复启动前残留的 `apx-conn-*.log`、`apx-tun-*` 及更新临时目录累积问题：应用启动时自动清扫过期残留，隧道建立成功后立即擦除口令临时文件与日志，应用退出时同步回收所有 ControlMaster 复用守护进程与活动隧道（`closeAll(synchronous: true)` / `stopAll(synchronous: true)`），防止遗留孤儿 `ssh` 进程；
+  - 修复 `SSHConnectionDoctor` 在任务取消路径下的 `Pipe` 文件描述符与 `readabilityHandler` 泄漏，以及 `LocalTerminalSession` / `NativeSSHSession` 在锁外更新 `@Published lastLatencyMs`、证书 `FileAccessLease` 异常路径关闭、ZMODEM 退出重置与本地指标采集取消传播。
+- **修复远端静态硬件信息探测死代码 (`NativeSSHSession.probeStaticHostInfoOnce`)**：
+  - 修复因 `guard let try?` 在 `nil` 证书租约时提前返回导致远端 CPU 型号、内存规格与磁盘类型信息永远无法采集的缺陷，系统监控面板现可完整展示远端服务器硬件型号与存储类型。
+- **修复 SFTP 云同步引擎捆绑路径及同步期间本地编辑丢失 (`SFTPSyncBackend`, `iCloudSyncManager`)**：
+  - 修复 `SFTPSyncBackend` 解析 `sshpass` 二进制未优先检查 `Contents/MacOS/sshpass` 的路径偏差，并补充进程取消处理与 stderr 管道关闭；
+  - 修复 `iCloudSyncManager` 在远端合并写回期间仅保留新增项、未保留并发发生的本地修改与删除操作（涵盖快捷片段、触发器、隧道、批量模板、分组与书签）的数据丢失风险。
+- **彻底清除 macOS 27 SwiftUI `AppKitProgressView` 约束报错与无效 SF Symbol 故障 (`ApexStyle`, `MetricCapsuleView`, `WorkspaceView`, `ProcessInspectorView`, `ConnectionDoctorSheet`, `KubernetesOpsView`, `ContainerAndLogsSheets`, `SSHTunnelModalView`, `SFTPFileInspectorSheet`, `SFTPView`, `KnownHostsSettingsView`, `AboutView`, `TransferDrawer`)**：
+  - 将全部 15 处触发 macOS 27 `AppKitProgressView has an maximum length that doesn't satisfy min <= max` 故障的系统 `ProgressView` 替换为原生纯 SwiftUI `ApexMiniSpinner` / `ApexIndeterminateProgressBar`；
+  - 修复 `ApexThemeModifier.body` 中同步写全局配色状态及 `TerminalViewBridge.updateNSView` 同步重排导致的 SwiftUI 重绘抖动，合并设置观察者重绘、修复退回主屏后的增量重绘边界 (`RingBuffer`)；
+  - 修复全量 SF Symbol 静态与实机审计发现的两处无效系统图标名（`link.slash` 与 `number.shield`）导致的运行期 Fault。
+- **全量交互按钮与表单竞态修复 (`SFTPFolderCompareSheet`, `ProcessInspectorView`, `ConnectionDoctorSheet`, `KubernetesOpsView`, `SSHTunnelModalView`, `SFTPView`, `LocalDualPaneView`, `QuickCommandBarView`, `BroadcastBar`, `SessionEditModal`, `CloudSyncSettingsView`, `TriggerManagerSheet`, `AuditLogViewerSheet`, `WorkspaceView`)**：
+  - 修复目录对比同步关闭窗口后完成回调与远端自动刷新被提前释放的问题；
+  - 修复端口一键转发对本地会话先入库后报错、双击重复启动隧道、诊断进度旧任务回写、取消任务误清 `isLoading`、断开态 SFTP 按钮仍可点、广播栏回车与按钮校验不一致、保存会话按钮防连点、已删 SFTP 同步源 Picker 缺回退标签及进程列表 7 位 Linux PID 带千分位逗号折行显示问题。
+
+### 🧪 质量门禁与性能对比 (Verification & Benchmarks)
+- **新增全面质量审计回归测试 (`V39QualityAuditRegressionTests`, `TC-QA-01 ~ 10`)**：10 项 TDD 回归用例纳入 `RG-22` 发布门禁，覆盖 `sshpass -e` 无明文命令行、过期 `apx-conn`/`apx-tun` 自动清理、SFTP 同步 `sshpass` 解析、并发同步本地编辑/删除保留、本地会话端口转发拒绝、目录对比同步回调存活、广播栏提交校验与 RingBuffer 退屏重绘边界。
+- **全量自动化测试与 Release 性能基准 (`./scripts/test_vm_acceptance.sh`)**：
+  - 全量 XCTest **1,104 项**（`ApexSSHTests` 906 项 + `ApexCoreTests` 198 项，**0 失败**），`RG-08 ~ RG-22` 全部通过；Swift 6 严格并发模式 **0 警告**；
+  - 8 大 Release 性能基准 (`FullPerformanceBenchmarkTests`, 8/8 通过)：RingBuffer `3,995,051 行/秒 (403.86 MB/秒)`、ANSI 解析 `12,722,542 spans/秒 (0.079 μs)`、Peak RSS `87.61 MB`、16 线程并发 `2,882,126 writes/秒`、64 核指标解析 `371,465 次/秒 (2.69 μs)`、500 主机 SSH 配置 `165,384 hosts/秒`、SFTP 100 任务并发 `1,035 tasks/秒`、按键全链路延迟 `2.48 μs`。
+- **实机签名二进制全按钮 GUI + 真实 Linux 服务器端到端验收**：
+  - 全链路覆盖侧边栏筛选、新建会话、同步状态胶囊、本地终端、真实 Linux 服务器 SSH/SFTP/硬件与进程/容器/监听端口/Kubernetes/Systemd 全页签监视、顶部监控悬浮/停靠与一键复制 IP、端口转发、命令面板、快捷命令栏、多终端广播栏、垂直分屏、SFTP 路径联动/双栏对比/目录差异同步/传输记录、批量运维、设置全 6 标签与 4 云同步源、关于与快捷键面板；
+  - 实机统一日志核验：`0` SwiftUI `Publishing changes from within view updates`、`0` `AppKitProgressView` 故障、`0` `large attribute value` 告警、`0` 崩溃/卡死，退出后 `0` 残留临时文件与 `0` 孤儿进程。
+
 ## [v1.39.3] - 2026-12-27 (Build 2026122702)
 
 ### ✨ 新增特性 (Features)

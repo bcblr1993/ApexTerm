@@ -2,6 +2,48 @@
 
 本项目的版本记录严格遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 与 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/) 规范。
 
+## [v1.38.0] - 2026-12-26 (Build 2026122602)
+
+### ✨ 新增特性 (Features)
+- **VT220 / xterm 核心协议全矩阵补齐 (`TerminalRingBuffer`, `NativeTerminalView`)**：
+  - **`DEC ?1004` 焦点事件报告 (Focus In / Focus Out)**：完整支持 `\e[?1004h/l` 私有模式与 `\e[I` / `\e[O` 编码，在 `NativeTerminalView` 第一响应者切换及 `NSWindow` 激活/失焦通知间实现状态去重防抖与多分屏窗格严格隔离（仅活动聚焦窗格单次上报，支持 Neovim / Helix / tmux 自动文件重载与状态栏刷新）；
+  - **`DEC ?7` (`DECAWM`) 自动换行控制与 `DEC ?6` (`DECOM`) 原点模式**：在普通屏与备用屏双缓冲区完整支持 `?7l` 右边界原地覆写（含双宽 CJK 字符半覆盖安全清理与挂起换行取消），以及 `?6h` 配合 `DECSTBM` 滚动区的自动归位 `(scrollTop, 0)`、`CUP`/`HVP`/`VPA` 相对行寻址与滚动区上下界严格钳制；新增 `DECSTR` (`CSI ! p`) 软复位与 `RIS` (`ESC c`) 全状态复位；
+  - **零堆分配可编程水平制表位 (`TabStopBitset`: `HTS` / `TBC` / `CHT` / `CBT`)**：采用内联 `UInt64×8`（512 列零堆分配位图 + `>512` 列自动溢出扩展）实现 `ESC H` (`HTS`)、`CSI 0 g` / `CSI 3 g` (`TBC`)、`CSI Ps I` (`CHT`)、`CSI Ps Z` (`CBT`) 与 `\t` 自定义制表位跳转及超宽视口扩容保留。
+- **iTerm2 风格 `OSC 133` 命令提示符快捷巡航 (`NativeTerminalView`, `ApexTermApp`, `PromptJumpDispatcher`)**：
+  - 新增 `⌘↑` / `⌘↓`（及「终端」菜单「上一条命令提示符 / 下一条命令提示符」）在 `OSC 133` 历史命令提示符行间一键上下跳转，并附带行首瞬态高亮指示条；
+  - 在备用屏幕（`vim` / `htop` / `less`）、应用锁锁定态及搜索/重命名输入框焦点下自动安全直通或旁路，绝不向远端 PTY 误发控制字节或干扰多窗口会话。
+- **`OSC 0 / OSC 2` 动态终端标题实时感知展示 (`TerminalRingBuffer`, `TerminalDynamicTitleFormatter`, `TerminalPaneItem`, `DynamicTerminalTitleBadgeView`, `SettingsView`)**：
+  - `TerminalRingBuffer` 新增无锁 `windowTitle` 追踪与 `onWindowTitleChanged` 实时回调（支持 BEL/ST 任意字节分片解析、C0/C1 控制符与 Unicode Bidi 双向覆盖欺骗剥离及长度上限保护），自动绑定至 `TerminalPaneItem.dynamicTerminalTitle`；
+  - 底部状态栏与分屏窗格顶栏动态呈现远端 Shell / Vim / tmux 当前标题徽章，与会话或自定义标签同名时自动智能抑制避免视觉冗余，并在「设置 → 外观与终端」中提供「显示终端动态标题 (OSC 0/2)」独立开关。
+- **命令块失败筛选、星标收藏与一键排障 Markdown 脱敏导出 (`CommandBlockInspectorModel`, `CommandBlockBookmarkStore`, `CommandPaletteModalView`, `WorkspaceView`)**：
+  - 全局命令面板（`⌘P` → `!` 命令历史模式）新增 `全部 / 仅失败 / 已收藏` 状态筛选胶囊（实时计数）、跨命令文本 + 工作目录 + `OSC 133` 命令输出预览的多关键词联合检索，以及按窗格隔离或持久化的常用排障命令星标收藏；
+  - 新增「复制排障 Markdown」一键导出：自动生成包含主机、工作目录、时间戳、耗时、退出码与自适应防逃逸 `console` 代码块的结构化故障记录，并默认联动 `SessionLogRedactor` 自动脱敏输出中的 Bearer Token、密码与私钥凭据。
+
+### ⚡️ 体验优化 (Improvements)
+- **内联位图制表位与无锁回调交付流水线 (`TerminalRingBuffer`, `TerminalViewBridge`)**：
+  - 将水平制表位查询压缩为单次位运算（`trailingZeroBitCount` / 前驱掩码扫描），并将 `onWindowTitleChanged` 纳入 `StreamCallbackDelivery` 锁外批量派发通道，在新增四大 VT220 协议特性的同时保持 **4.08M 行/秒** 写入吞吐与 **2.57 μs** 按键直通延迟。
+- **模块通知常量单点收敛 (`CommandBlockInspectorModel`, `TerminalViewBridge`)**：
+  - 统一收敛 `ApexCore` 与 `ApexTerminal` 的提示符跳转通知定义，保持 Swift 6 严格并发模式下全工程 **0 编译警告**。
+
+### 🐞 问题修复 (Bug Fixes)
+- **实机 PTY `OSC 133` 多行软换行输出拼接与状态复位加固 (`TerminalRingBuffer`, `LiveServerComprehensiveE2ETests`)**：
+  - 加固 `DECSTR` (`CSI ! p`) 与 `RIS` (`ESC c`) 对 `?1004`、`?6`、`?7`、`windowTitle` 及制表位状态机的原子复位一致性，确保异常退出全屏 TUI 程序后终端输入与换行状态 100% 干净还原。
+
+### 🧪 质量门禁与性能对比 (Verification & Benchmarks)
+- **全量自动化测试与 Tart VM 真机链路验证 (`./scripts/test_vm_acceptance.sh`)**：
+  - 全量 XCTest **1,059 项**（`ApexSSHTests` 878 项 + `ApexCoreTests` 181 项，**0 失败**），`RG-08 ~ RG-21` 全部发布门禁 100% 通过（新增 `RG-21`：`V38VTCompletenessAndPromptNavTests` + `V38TerminalTitleAndOutputFilterTests`）；
+  - **实机 Ubuntu Linux 全链路 E2E 验证 20/20 全部通过**（`LiveServerComprehensiveE2ETests` `TC-LIVE-01 ~ 15` 15/15 通过，含新增 `TC-LIVE-15` 实机 PTY `OSC 2` 动态标题、`DEC ?1004`/`?7`/`?6`、可编程制表位与 `OSC 133` 命令块排障报告脱敏闭环 + `PublicServerIntegrationTests` 5/5 通过，0 失败 0 远端残留；未配置环境变量时 15/15 自动干净 `XCTSkip`）；
+  - Python 门禁脚本测试（`scripts/tests`）**81/81 全部通过**；Swift 6 零警告零错误，`~/Library/Preferences` 零测试 `.plist` 残留。
+- **8 大 Release 性能基准测试 (`FullPerformanceBenchmarkTests`, 8/8 通过)**：
+  - `[Benchmark 1]` RingBuffer 写入吞吐：`4,080,122 行/秒`（`412.46 MB/秒`，单行 `245.1 ns`）
+  - `[Benchmark 2]` ANSI / TrueColor 颜色解析：`11,473,954 spans/秒`（`0.087 μs/span`）
+  - `[Benchmark 3]` 内存水位与驻留集（RSS）：Release 峰值 `87.52 MB`（初始 `46.22 MB`，符合 `≤ 250 MB` 门禁）
+  - `[Benchmark 4]` 16 线程并发写入吞吐：`2,691,109 writes/秒`
+  - `[Benchmark 5]` 64 核 Linux 无代理指标解析：`358,488 次/秒`（`2.79 μs/次`）
+  - `[Benchmark 6]` OpenSSH 500 主机集群解析：`158,251 hosts/秒`
+  - `[Benchmark 7]` SFTP 100 任务并发调度：`1,108 tasks/秒`
+  - `[Benchmark 8]` 终端物理按键直通延迟：`2.57 微秒 (μs)`（`389,331 keys/秒`）
+
 ## [v1.37.0] - 2026-12-26 (Build 2026122601)
 
 ### ✨ 新增特性 (Features)

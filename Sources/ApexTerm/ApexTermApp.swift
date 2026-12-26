@@ -341,7 +341,20 @@ struct ApexTermApp: App {
                 )
             },
             set: { newValue in
-                settings.menuBarQuickAccessEnabled = newValue
+                guard let resolved = MenuBarQuickConnectModel.resolvedMenuBarInsertionWrite(
+                    proposed: newValue,
+                    menuBarQuickAccessEnabled: settings.menuBarQuickAccessEnabled
+                ) else {
+                    return
+                }
+                // Defer out of SwiftUI's AppGraph / NSStatusItem KVO transaction so genuine user
+                // changes (e.g. ⌘-dragging the status item out of the menu bar) never publish
+                // changes from within a view update.
+                DispatchQueue.main.async {
+                    if settings.menuBarQuickAccessEnabled != resolved {
+                        settings.menuBarQuickAccessEnabled = resolved
+                    }
+                }
             }
         )
     }

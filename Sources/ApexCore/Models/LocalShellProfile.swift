@@ -468,6 +468,53 @@ public enum MenuBarQuickConnectModel {
         return true
     }
 
+    /// Resolves a write-back coming from the system-driven `MenuBarExtra(isInserted:)` binding.
+    ///
+    /// SwiftUI's `MenuBarExtraController` re-applies `NSStatusItem.isVisible` on every app scene-graph
+    /// update, and the resulting KVO notification calls the binding setter with the *current* value.
+    /// An unconditional `@Published` write there re-invalidates the scene graph and re-triggers the
+    /// update, producing the v1.39.0 launch hang (infinite main-thread loop). This resolver returns
+    /// `nil` (do not write) for such echoes and while the status item is force-suppressed by UI-test
+    /// policy, and returns the new preference value only for a genuine user change
+    /// (e.g. ⌘-dragging the status item out of the menu bar).
+    public static func resolvedMenuBarInsertionWrite(
+        proposed: Bool,
+        menuBarQuickAccessEnabled: Bool,
+        arguments: [String] = CommandLine.arguments,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool? {
+        let effective = shouldInsertMenuBarExtra(
+            menuBarQuickAccessEnabled: menuBarQuickAccessEnabled,
+            arguments: arguments,
+            environment: environment
+        )
+        // Suppressed by UI-test policy: never persist the forced state into the user's preference.
+        guard effective == menuBarQuickAccessEnabled else { return nil }
+        // KVO echo of the unchanged insertion state: no-op, no publish.
+        guard proposed != menuBarQuickAccessEnabled else { return nil }
+        return proposed
+    }
+
+    /// Applies `resolvedMenuBarInsertionWrite` and invokes `write` only for genuine changes.
+    /// Returns `true` when a write was performed.
+    @discardableResult
+    public static func applyMenuBarInsertionWrite(
+        proposed: Bool,
+        menuBarQuickAccessEnabled: Bool,
+        arguments: [String] = CommandLine.arguments,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        write: (Bool) -> Void
+    ) -> Bool {
+        guard let value = resolvedMenuBarInsertionWrite(
+            proposed: proposed,
+            menuBarQuickAccessEnabled: menuBarQuickAccessEnabled,
+            arguments: arguments,
+            environment: environment
+        ) else { return false }
+        write(value)
+        return true
+    }
+
     /// Filters and ranks remote SSH hosts for the Menu Bar Quick Connect popover:
     /// Pinned (`isPinned`) hosts first, followed by most recently connected hosts and hosts in top folders,
     /// capped at `maxCount` (default 8) with instant case-insensitive search filtering.

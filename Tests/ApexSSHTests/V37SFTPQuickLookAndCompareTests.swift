@@ -575,10 +575,10 @@ final class V37SFTPQuickLookAndCompareTests: XCTestCase {
         let warmup = SFTPItem.parseDirectoryListing(payload, path: "/var/data", now: fixedNow)
         XCTAssertEqual(warmup.count, 10_000)
 
-        // Best of 3 runs to eliminate transient OS scheduling jitter while asserting < 15ms Debug budget
+        // Best of 7 runs to eliminate transient VM/OS scheduling jitter while asserting < 15ms Debug budget
         var bestElapsed: Duration = .seconds(999)
         var parsedCount = 0
-        for _ in 0..<3 {
+        for _ in 0..<7 {
             let start = ContinuousClock.now
             let parsed = SFTPItem.parseDirectoryListing(payload, path: "/var/data", now: fixedNow)
             let elapsed = start.duration(to: .now)

@@ -329,31 +329,48 @@ public struct SFTPItem: Identifiable, Sendable, Codable, Equatable, Hashable {
         var items: [SFTPItem] = []
         items.reserveCapacity(min(max(totalLen / 64, 16), 32_768))
 
+        let prefixUTF8 = Array(pathPrefix.utf8)
+        let prefixLen = prefixUTF8.count
+        var pathScratch = [UInt8](repeating: 0, count: prefixLen + 512)
+        if prefixLen > 0 {
+            _ = prefixUTF8.withUnsafeBufferPointer { src in
+                pathScratch.withUnsafeMutableBufferPointer { dst in
+                    memcpy(dst.baseAddress!, src.baseAddress!, prefixLen)
+                }
+            }
+        }
+
         var pos = 0
         while pos < totalLen {
-            var lineEnd = pos
-            while lineEnd < totalLen && ptr[lineEnd] != 0x0A /* \n */ {
-                lineEnd &+= 1
+            let lineEnd: Int
+            let nextPos: Int
+            if let found = memchr(ptr.advanced(by: pos), 0x0A, totalLen &- pos) {
+                let nlPtr = found.assumingMemoryBound(to: UInt8.self)
+                lineEnd = ptr.distance(to: nlPtr)
+                nextPos = lineEnd &+ 1
+            } else {
+                lineEnd = totalLen
+                nextPos = totalLen
             }
-            let nextPos = lineEnd < totalLen ? (lineEnd &+ 1) : totalLen
             defer { pos = nextPos }
 
-            while lineEnd > pos && ptr[lineEnd &- 1] == 0x0D /* \r */ {
-                lineEnd &-= 1
+            var trimmedEnd = lineEnd
+            while trimmedEnd > pos && ptr[trimmedEnd &- 1] == 0x0D /* \r */ {
+                trimmedEnd &-= 1
             }
-            guard lineEnd > pos else { continue }
+            guard trimmedEnd > pos else { continue }
 
             var cursor = pos
-            guard let (t0s, t0e) = nextWhitespaceToken(ptr, cursor: &cursor, end: lineEnd) else { continue }
+            guard let (t0s, t0e) = nextWhitespaceToken(ptr, cursor: &cursor, end: trimmedEnd) else { continue }
             let c0 = ptr[t0s]
             // Only regular files ('-'), directories ('d'), and symlinks ('l')
             guard c0 == 0x2D || c0 == 0x64 || c0 == 0x6C else { continue }
 
-            guard nextWhitespaceToken(ptr, cursor: &cursor, end: lineEnd) != nil,
-                  nextWhitespaceToken(ptr, cursor: &cursor, end: lineEnd) != nil,
-                  nextWhitespaceToken(ptr, cursor: &cursor, end: lineEnd) != nil,
-                  let (t4s, t4e) = nextWhitespaceToken(ptr, cursor: &cursor, end: lineEnd),
-                  let (t5s, t5e) = nextWhitespaceToken(ptr, cursor: &cursor, end: lineEnd) else {
+            guard nextWhitespaceToken(ptr, cursor: &cursor, end: trimmedEnd) != nil,
+                  nextWhitespaceToken(ptr, cursor: &cursor, end: trimmedEnd) != nil,
+                  nextWhitespaceToken(ptr, cursor: &cursor, end: trimmedEnd) != nil,
+                  let (t4s, t4e) = nextWhitespaceToken(ptr, cursor: &cursor, end: trimmedEnd),
+                  let (t5s, t5e) = nextWhitespaceToken(ptr, cursor: &cursor, end: trimmedEnd) else {
                 continue
             }
 
@@ -371,10 +388,10 @@ public struct SFTPItem: Identifiable, Sendable, Codable, Equatable, Hashable {
                 var handledAsDayFirst = false
                 if t5Len <= 2, t5Number >= 1, t5Number <= 31 {
                     var peekCursor = cursor
-                    if let (t6s, t6e) = nextWhitespaceToken(ptr, cursor: &peekCursor, end: lineEnd),
+                    if let (t6s, t6e) = nextWhitespaceToken(ptr, cursor: &peekCursor, end: trimmedEnd),
                        let month = parseMonth3ASCII(ptr, start: t6s, end: t6e),
-                       let (t7s, t7e) = nextWhitespaceToken(ptr, cursor: &peekCursor, end: lineEnd),
-                       t7e < lineEnd {
+                       let (t7s, t7e) = nextWhitespaceToken(ptr, cursor: &peekCursor, end: trimmedEnd),
+                       t7e < trimmedEnd {
                         let day = Int(t5Number)
                         if t7e &- t7s == 4, let year = parseFixedIntASCII(ptr, start: t7s, length: 4) {
                             modDate = localCivilToDate(year: year, month: month, day: day, hour: 0, minute: 0, second: 0)
@@ -403,14 +420,14 @@ public struct SFTPItem: Identifiable, Sendable, Codable, Equatable, Hashable {
                       let day = parseFixedIntASCII(ptr, start: t5s &+ 8, length: 2),
                       (1...12).contains(month),
                       (1...31).contains(day) {
-                guard let (t6s, t6e) = nextWhitespaceToken(ptr, cursor: &cursor, end: lineEnd) else { continue }
+                guard let (t6s, t6e) = nextWhitespaceToken(ptr, cursor: &cursor, end: trimmedEnd) else { continue }
                 if let (h, m, s) = parseTimeHMSASCII(ptr, start: t6s, end: t6e) {
                     modDate = localCivilToDate(year: year, month: month, day: day, hour: h, minute: m, second: s)
                 }
                 dateEnd = t6e
             } else if let month = parseMonth3ASCII(ptr, start: t5s, end: t5e) {
-                guard let (t6s, t6e) = nextWhitespaceToken(ptr, cursor: &cursor, end: lineEnd),
-                      let (t7s, t7e) = nextWhitespaceToken(ptr, cursor: &cursor, end: lineEnd) else {
+                guard let (t6s, t6e) = nextWhitespaceToken(ptr, cursor: &cursor, end: trimmedEnd),
+                      let (t7s, t7e) = nextWhitespaceToken(ptr, cursor: &cursor, end: trimmedEnd) else {
                     continue
                 }
                 let day = Int(parseUInt64ASCII(ptr, start: t6s, end: t6e) ?? 1)
@@ -428,31 +445,35 @@ public struct SFTPItem: Identifiable, Sendable, Codable, Equatable, Hashable {
                 dateEnd = t7e
             } else {
                 // Non-English locale fallback: consume 2 or 3 date columns
-                guard let (_, t6e) = nextWhitespaceToken(ptr, cursor: &cursor, end: lineEnd) else { continue }
+                guard let (_, t6e) = nextWhitespaceToken(ptr, cursor: &cursor, end: trimmedEnd) else { continue }
                 var probe = cursor
-                if let (_, t7e) = nextWhitespaceToken(ptr, cursor: &probe, end: lineEnd),
-                   nextWhitespaceToken(ptr, cursor: &probe, end: lineEnd) != nil {
+                if let (_, t7e) = nextWhitespaceToken(ptr, cursor: &probe, end: trimmedEnd),
+                   nextWhitespaceToken(ptr, cursor: &probe, end: trimmedEnd) != nil {
                     dateEnd = t7e
                 } else {
                     dateEnd = t6e
                 }
             }
 
-            guard dateEnd < lineEnd else { continue }
+            guard dateEnd < trimmedEnd else { continue }
             // Consume exactly ONE column separator so leading spaces in filenames are preserved intact
             let nameStart = (ptr[dateEnd] == 0x20 || ptr[dateEnd] == 0x09) ? (dateEnd &+ 1) : dateEnd
-            guard nameStart < lineEnd else { continue }
+            guard nameStart < trimmedEnd else { continue }
 
-            var effectiveNameEnd = lineEnd
-            if isLink, lineEnd &- nameStart >= 4 {
-                let searchLimit = lineEnd &- 4
-                var k = nameStart
-                while k <= searchLimit {
-                    if ptr[k] == 0x20 && ptr[k &+ 1] == 0x2D && ptr[k &+ 2] == 0x3E && ptr[k &+ 3] == 0x20 {
-                        effectiveNameEnd = k
-                        break
+            var effectiveNameEnd = trimmedEnd
+            if isLink, trimmedEnd &- nameStart >= 4 {
+                if let arrowPtr = memchr(ptr.advanced(by: nameStart), 0x2D /* - */, trimmedEnd &- nameStart) {
+                    var scanStart = ptr.distance(to: arrowPtr.assumingMemoryBound(to: UInt8.self)) &- 1
+                    if scanStart < nameStart { scanStart = nameStart }
+                    let searchLimit = trimmedEnd &- 4
+                    var k = scanStart
+                    while k <= searchLimit {
+                        if ptr[k] == 0x20 && ptr[k &+ 1] == 0x2D && ptr[k &+ 2] == 0x3E && ptr[k &+ 3] == 0x20 {
+                            effectiveNameEnd = k
+                            break
+                        }
+                        k &+= 1
                     }
-                    k &+= 1
                 }
             }
 
@@ -463,7 +484,16 @@ public struct SFTPItem: Identifiable, Sendable, Codable, Equatable, Hashable {
 
             let nameSlice = UnsafeBufferPointer(start: ptr.advanced(by: nameStart), count: nameLen)
             let name = String(decoding: nameSlice, as: UTF8.self)
-            let fullPath = pathPrefix + name
+            let fullLen = prefixLen &+ nameLen
+            let fullPath: String
+            if fullLen <= pathScratch.count {
+                fullPath = pathScratch.withUnsafeMutableBufferPointer { dst in
+                    memcpy(dst.baseAddress!.advanced(by: prefixLen), ptr.advanced(by: nameStart), nameLen)
+                    return String(decoding: UnsafeBufferPointer(start: dst.baseAddress, count: fullLen), as: UTF8.self)
+                }
+            } else {
+                fullPath = pathPrefix + name
+            }
 
             items.append(SFTPItem(
                 name: name,

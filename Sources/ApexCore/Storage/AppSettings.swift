@@ -341,6 +341,7 @@ public final class AppSettings: ObservableObject {
         static let localStartupDirectoryPolicy = "settings.localShell.startupDirectoryPolicy"
         static let customLocalStartupDirectory = "settings.localShell.customStartupDirectory"
         static let menuBarQuickAccessEnabled = "settings.menubar.quickAccessEnabled"
+        static let metricCapsuleFields = "settings.monitor.metricCapsuleFields"
     }
 
     private nonisolated static func loadLocalShellProfile(from defaults: UserDefaults) -> LocalShellProfile {
@@ -673,6 +674,32 @@ public final class AppSettings: ObservableObject {
             NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
         }
     }
+    @Published public var metricCapsuleFields: [MetricCapsuleField] {
+        didSet {
+            let normalized = MetricCapsuleField.normalized(metricCapsuleFields)
+            if normalized != metricCapsuleFields {
+                metricCapsuleFields = normalized
+                return
+            }
+            defaults.set(normalized.map(\.rawValue), forKey: Keys.metricCapsuleFields)
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        }
+    }
+
+    public func toggleMetricCapsuleField(_ field: MetricCapsuleField) {
+        if metricCapsuleFields.contains(field) {
+            guard metricCapsuleFields.count > 1 else { return }
+            metricCapsuleFields = MetricCapsuleField.normalized(metricCapsuleFields.filter { $0 != field })
+        } else {
+            metricCapsuleFields = MetricCapsuleField.normalized(metricCapsuleFields + [field])
+        }
+    }
+
+    public func setMetricCapsuleFields(_ fields: [MetricCapsuleField]) {
+        let normalized = MetricCapsuleField.normalized(fields)
+        guard normalized != metricCapsuleFields else { return }
+        metricCapsuleFields = normalized
+    }
 
     public var localShellProfile: LocalShellProfile {
         LocalShellProfile(
@@ -905,6 +932,12 @@ public final class AppSettings: ObservableObject {
         self.menuBarQuickAccessEnabled = defaults.object(forKey: Keys.menuBarQuickAccessEnabled) != nil
             ? defaults.bool(forKey: Keys.menuBarQuickAccessEnabled)
             : true
+        if let rawCapsuleFields = defaults.object(forKey: Keys.metricCapsuleFields) as? [String] {
+            let parsedFields = rawCapsuleFields.compactMap(MetricCapsuleField.init(rawValue:))
+            self.metricCapsuleFields = MetricCapsuleField.normalized(parsedFields)
+        } else {
+            self.metricCapsuleFields = [.cpu]
+        }
         if isStandardDefaults {
             let profileSnapshot = LocalShellProfile(
                 preset: self.localShellPreset,
@@ -965,6 +998,7 @@ public final class AppSettings: ObservableObject {
         localStartupDirectoryPolicy = .home
         customLocalStartupDirectory = ""
         menuBarQuickAccessEnabled = true
+        metricCapsuleFields = [.cpu]
 
         defaults.removeObject(forKey: "externalEdit.preferredEditorBundleID")
         defaults.removeObject(forKey: "externalEdit.autoUploadOnSave")

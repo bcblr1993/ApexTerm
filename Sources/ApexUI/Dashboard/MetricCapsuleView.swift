@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import Charts
 import ApexCore
 
@@ -14,6 +15,8 @@ public struct MetricCapsuleView: View {
     private let connectionActive: Bool
     private let connectionConnecting: Bool
     private let isPinned: Bool
+    private let serverHost: String?
+    private let serverPort: Int
     private let onToggleDetail: (() -> Void)?
 
     /// Pass `isDetailPresented` when the capsule lives in a toolbar: the host then presents the
@@ -27,6 +30,8 @@ public struct MetricCapsuleView: View {
         connectionConnecting: Bool = false,
         isDetailPresented: Binding<Bool>? = nil,
         isPinned: Bool = false,
+        serverHost: String? = nil,
+        serverPort: Int = 22,
         onToggleDetail: (() -> Void)? = nil
     ) {
         self.historyStore = historyStore
@@ -36,6 +41,8 @@ public struct MetricCapsuleView: View {
         self.connectionConnecting = connectionConnecting
         self.externalShowingDetail = isDetailPresented
         self.isPinned = isPinned
+        self.serverHost = serverHost
+        self.serverPort = serverPort
         self.onToggleDetail = onToggleDetail
     }
 
@@ -91,14 +98,18 @@ public struct MetricCapsuleView: View {
                         .font(.system(size: 11, weight: .medium))
                         .lineLimit(1)
                         .foregroundStyle(ApexStyle.secondary)
-                } else if compact {
+                } else if compact, let snapshot = latest {
+                    let selectedFields = themeSettings.metricCapsuleFields
+                    let summary = MetricCapsuleDisplayFormatter.formatSummary(snapshot: snapshot, fields: selectedFields)
+                    let alertLevel = MetricCapsuleDisplayFormatter.highestAlertLevel(snapshot: snapshot, fields: selectedFields)
                     Image(systemName: "waveform.path.ecg")
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(cpuColor)
-                    Text(String(format: "CPU %.0f%%", latest?.cpuUsagePercent ?? 0))
+                        .foregroundStyle(alertColor(for: alertLevel))
+                    Text(summary)
                         .font(.system(size: 11, weight: .medium))
                         .monospacedDigit()
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundColor(ApexStyle.primary)
                 } else {
                     // CPU indicator
@@ -188,16 +199,34 @@ public struct MetricCapsuleView: View {
         }
         .buttonStyle(.plain)
         .onHover { isCapsuleHovered = $0 }
+        .contextMenu {
+            MetricCapsuleFieldMenuContent(settings: themeSettings)
+        }
         .accessibilityIdentifier("metrics.summary")
         .accessibilityAddTraits(isPinned ? .isSelected : [])
-        .help(isPinned ? "已钉住性能监控面板，点击收起" : (isStale ? "超过 30 秒未收到新指标，详情为最后一次采样" : "查看服务器性能"))
+        .help(isPinned ? "已钉住性能监控面板，点击收起" : (isStale ? "超过 30 秒未收到新指标，详情为最后一次采样" : "查看服务器性能（右键可自定义显示指标）"))
         .modifier(InlineDetailPopover(isEnabled: externalShowingDetail == nil, isPresented: $localShowingDetail) {
-            MetricDetailView(historyStore: historyStore, monitoringEnabled: monitoringEnabled, connectionActive: connectionActive, connectionConnecting: connectionConnecting)
+            MetricDetailView(
+                historyStore: historyStore,
+                monitoringEnabled: monitoringEnabled,
+                connectionActive: connectionActive,
+                connectionConnecting: connectionConnecting,
+                serverHost: serverHost,
+                serverPort: serverPort
+            )
         })
     }
 
     private var latest: ServerMetricsSnapshot? {
         monitoringEnabled ? historyStore.latest : nil
+    }
+
+    private func alertColor(for level: MetricCapsuleAlertLevel) -> Color {
+        switch level {
+        case .normal: return ApexStyle.success
+        case .warning: return ApexStyle.warning
+        case .critical: return ApexStyle.error
+        }
     }
 
     private var cpuColor: Color {
@@ -313,6 +342,43 @@ private struct ApexMetricProgressBar: View {
     }
 }
 
+/// Shared menu items for customizing which metrics appear in the collapsed top-toolbar capsule.
+private struct MetricCapsuleFieldMenuContent: View {
+    @ObservedObject var settings: AppSettings
+
+    var body: some View {
+        Section("顶部胶囊显示指标") {
+            ForEach(MetricCapsuleField.allCases) { field in
+                let isSelected = settings.metricCapsuleFields.contains(field)
+                let isOnlySelected = isSelected && settings.metricCapsuleFields.count <= 1
+                Toggle(isOn: Binding(
+                    get: { settings.metricCapsuleFields.contains(field) },
+                    set: { _ in settings.toggleMetricCapsuleField(field) }
+                )) {
+                    Label(field.displayName, systemImage: field.symbolName)
+                }
+                .disabled(isOnlySelected)
+            }
+        }
+
+        Divider()
+
+        Section("快捷预设") {
+            ForEach(MetricCapsulePreset.allPresets) { preset in
+                Button {
+                    settings.setMetricCapsuleFields(preset.fields)
+                } label: {
+                    if settings.metricCapsuleFields == preset.fields {
+                        Label(preset.title, systemImage: "checkmark")
+                    } else {
+                        Text(preset.title)
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Native metric details are rendered only while the popover is visible.
 public struct MetricDetailView: View {
     @ObservedObject private var themeSettings = AppSettings.shared
@@ -323,9 +389,15 @@ public struct MetricDetailView: View {
     let connectionConnecting: Bool
     let isPinned: Bool
     let sessionLabel: String?
+    let serverHost: String?
+    let serverPort: Int
     var onTogglePin: (() -> Void)?
     /// Hosts that present the detail outside a popover supply their own close action.
     var onDismiss: (() -> Void)?
+    @State private var copiedServerAddress = false
+    @State private var isCapsuleMenuHovered = false
+    @State private var isIPCopyHovered = false
+    @State private var copyFeedbackTask: Task<Void, Never>?
 
     public init(
         historyStore: ObservableMetricsHistory,
@@ -334,6 +406,8 @@ public struct MetricDetailView: View {
         connectionConnecting: Bool,
         isPinned: Bool = false,
         sessionLabel: String? = nil,
+        serverHost: String? = nil,
+        serverPort: Int = 22,
         onTogglePin: (() -> Void)? = nil,
         onDismiss: (() -> Void)? = nil
     ) {
@@ -343,17 +417,25 @@ public struct MetricDetailView: View {
         self.connectionConnecting = connectionConnecting
         self.isPinned = isPinned
         self.sessionLabel = sessionLabel
+        self.serverHost = serverHost
+        self.serverPort = serverPort
         self.onTogglePin = onTogglePin
         self.onDismiss = onDismiss
     }
 
     public var body: some View {
-        if monitoringEnabled && connectionActive && latest != nil {
-            TimelineView(.periodic(from: .now, by: 10)) { context in
-                details(at: context.date)
+        Group {
+            if monitoringEnabled && connectionActive && latest != nil {
+                TimelineView(.periodic(from: .now, by: 10)) { context in
+                    details(at: context.date)
+                }
+            } else {
+                details(at: Date())
             }
-        } else {
-            details(at: Date())
+        }
+        .onDisappear {
+            copyFeedbackTask?.cancel()
+            copyFeedbackTask = nil
         }
     }
 
@@ -389,6 +471,8 @@ public struct MetricDetailView: View {
 
                 Spacer(minLength: 4)
 
+                capsuleCustomizationMenuButton
+
                 if let onTogglePin {
                     ApexIconButton(
                         icon: isPinned ? "pin.fill" : "pin",
@@ -421,6 +505,11 @@ public struct MetricDetailView: View {
                     metadataSubheaderSingleLine
                     metadataSubheaderCompact
                 }
+            }
+
+            if let endpointDisplay = MetricCapsuleDisplayFormatter.formatEndpointDisplay(host: serverHost, port: serverPort),
+               let copyableAddress = MetricCapsuleDisplayFormatter.copyableAddress(host: serverHost) {
+                serverEndpointCopyRow(endpointDisplay: endpointDisplay, copyableAddress: copyableAddress)
             }
 
             ViewThatFits(in: .horizontal) {
@@ -802,6 +891,132 @@ public struct MetricDetailView: View {
                 .truncationMode(.tail)
         }
         .accessibilityIdentifier("metrics.detail.sessionLabel")
+    }
+
+    private var capsuleCustomizationMenuButton: some View {
+        Menu {
+            MetricCapsuleFieldMenuContent(settings: themeSettings)
+        } label: {
+            ZStack {
+                RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
+                    .fill(isCapsuleMenuHovered ? ApexStyle.primary.opacity(0.08) : Color.clear)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
+                            .stroke(isCapsuleMenuHovered ? ApexStyle.border.opacity(0.4) : Color.clear, lineWidth: 0.75)
+                    )
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(isCapsuleMenuHovered ? ApexStyle.primary : ApexStyle.secondary)
+            }
+            .frame(width: 22, height: 22)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .onHover { hovering in
+            withAnimation(ApexStyle.hoverTransition) {
+                isCapsuleMenuHovered = hovering
+            }
+        }
+        .help("自定义胶囊显示指标")
+        .accessibilityLabel("自定义胶囊显示指标")
+        .accessibilityIdentifier("metrics.detail.capsuleFieldsMenu")
+    }
+
+    private func serverEndpointCopyRow(endpointDisplay: String, copyableAddress: String) -> some View {
+        HStack(spacing: 6) {
+            Button {
+                copyServerAddress(copyableAddress)
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "network")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(copiedServerAddress ? ApexStyle.success : ApexStyle.accent)
+                    Text(endpointDisplay)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundColor(ApexStyle.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background(
+                    (copiedServerAddress
+                        ? ApexStyle.success.opacity(0.10)
+                        : (isIPCopyHovered ? ApexStyle.accent.opacity(0.09) : ApexStyle.primary.opacity(0.05))),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule()
+                        .stroke(
+                            copiedServerAddress
+                                ? ApexStyle.success.opacity(0.45)
+                                : (isIPCopyHovered ? ApexStyle.accent.opacity(0.45) : ApexStyle.border.opacity(0.45)),
+                            lineWidth: 0.6
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                withAnimation(ApexStyle.hoverTransition) {
+                    isIPCopyHovered = hovering
+                }
+            }
+            .help("点击复制服务器地址：\(copyableAddress)")
+            .accessibilityIdentifier("metrics.detail.serverEndpoint")
+
+            Button {
+                copyServerAddress(copyableAddress)
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: copiedServerAddress ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 9.5, weight: .semibold))
+                    if copiedServerAddress {
+                        Text("已复制")
+                            .font(.system(size: 10, weight: .medium))
+                            .lineLimit(1)
+                    }
+                }
+                .foregroundColor(copiedServerAddress ? ApexStyle.success : ApexStyle.secondary)
+                .padding(.horizontal, copiedServerAddress ? 6 : 5)
+                .padding(.vertical, 2.5)
+                .background(
+                    copiedServerAddress ? ApexStyle.success.opacity(0.12) : ApexStyle.primary.opacity(0.045),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule()
+                        .stroke(
+                            copiedServerAddress ? ApexStyle.success.opacity(0.4) : ApexStyle.border.opacity(0.4),
+                            lineWidth: 0.6
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .help("一键复制服务器 IP / 地址")
+            .accessibilityLabel(copiedServerAddress ? "已复制服务器地址" : "复制服务器地址")
+            .accessibilityIdentifier("metrics.detail.copyServerIPButton")
+
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func copyServerAddress(_ address: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(address, forType: .string)
+        copyFeedbackTask?.cancel()
+        withAnimation(ApexStyle.springSnappy) {
+            copiedServerAddress = true
+        }
+        copyFeedbackTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1500))
+            guard !Task.isCancelled else { return }
+            withAnimation(ApexStyle.springSnappy) {
+                copiedServerAddress = false
+            }
+        }
     }
 
     @ViewBuilder

@@ -125,6 +125,8 @@ struct WorkspaceMetricsToolbarHost: View {
                 pane: primaryPane,
                 historyStore: tab.metricsHistory,
                 monitoringEnabled: tab.session.agentlessMonitorEnabled,
+                serverHost: tab.session.isLocal ? nil : tab.session.host,
+                serverPort: tab.session.port,
                 presentation: presentation
             )
         }
@@ -160,6 +162,8 @@ struct WorkspaceMetricsView: View {
     @ObservedObject var pane: TerminalPaneItem
     let historyStore: ObservableMetricsHistory
     let monitoringEnabled: Bool
+    let serverHost: String?
+    let serverPort: Int
     @ObservedObject var presentation: MetricsDetailPresentation
 
     var body: some View {
@@ -171,6 +175,8 @@ struct WorkspaceMetricsView: View {
             connectionConnecting: isConnecting,
             isDetailPresented: $presentation.isPresented,
             isPinned: presentation.isPinned,
+            serverHost: serverHost,
+            serverPort: serverPort,
             onToggleDetail: {
                 presentation.toggleFromToolbar()
             }
@@ -384,6 +390,8 @@ private struct DockedMetricsPanelContent: View {
                 connectionConnecting: isConnecting,
                 isPinned: true,
                 sessionLabel: tab.displayTitle,
+                serverHost: tab.session.isLocal ? nil : tab.session.host,
+                serverPort: tab.session.port,
                 onTogglePin: {
                     withAnimation(ApexStyle.springSnappy) {
                         presentation.togglePin()

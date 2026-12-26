@@ -1621,6 +1621,8 @@ struct MetricsDetailOverlay: View {
                 connectionConnecting: isConnecting,
                 isPinned: false,
                 sessionLabel: tab.displayTitle,
+                serverHost: tab.session.isLocal ? nil : tab.session.host,
+                serverPort: tab.session.port,
                 onTogglePin: {
                     withAnimation(ApexStyle.springSnappy) {
                         presentation.togglePin()

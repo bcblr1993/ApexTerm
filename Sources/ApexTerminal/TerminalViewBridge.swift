@@ -902,6 +902,13 @@ public final class NativeTerminalScrollView: NSScrollView {
     }
 }
 
+public extension Notification.Name {
+    @_disfavoredOverload
+    static var aetherTermJumpPreviousPrompt: Notification.Name { Notification.Name("aetherTermJumpPreviousPrompt") }
+    @_disfavoredOverload
+    static var aetherTermJumpNextPrompt: Notification.Name { Notification.Name("aetherTermJumpNextPrompt") }
+}
+
 /// Native Terminal View with full macOS Chinese IME (拼音/五笔) support and incremental 120Hz rendering
 @MainActor
 public final class NativeTerminalView: NSTextView {
@@ -985,6 +992,9 @@ public final class NativeTerminalView: NSTextView {
                 syncWatchdogTask = nil
                 findResyncTask?.cancel()
                 findResyncTask = nil
+                promptHighlightClearTask?.cancel()
+                promptHighlightClearTask = nil
+                highlightedPromptLine = nil
                 pendingDimensions = nil
                 lastReportedDimensions = nil
                 lastPromptNavigationLine = nil
@@ -1061,6 +1071,9 @@ public final class NativeTerminalView: NSTextView {
     private var resizeDebounceTask: Task<Void, Never>? = nil
     private var syncWatchdogTask: Task<Void, Never>? = nil
     private var findResyncTask: Task<Void, Never>? = nil
+    private var promptHighlightClearTask: Task<Void, Never>? = nil
+    public private(set) var highlightedPromptLine: Int? = nil
+    public static let promptHighlightDuration: Duration = .milliseconds(900)
     private var pendingDimensions: (cols: Int, rows: Int)?
     private var lastPromptNavigationLine: Int? = nil
     private var lastAppliedVisualSettings: AppliedVisualSettings? = nil
@@ -1255,6 +1268,8 @@ public final class NativeTerminalView: NSTextView {
     private var cursorBlinkTimer: Timer?
     private var settingsObserver: NSObjectProtocol?
     private var isFocused: Bool = false
+    private var isWindowKeyForFocus: Bool = true
+    private var effectiveFocusReportingState: Bool = false
     private var lastRenderedCursorRect: NSRect? = nil
     
     // High-performance styling cache for zero-allocation 120Hz rendering
@@ -1514,36 +1529,79 @@ public final class NativeTerminalView: NSTextView {
         return Int(lastCommittedIndex)
     }
 
+    private func triggerTransientPromptGutterHighlight(atLine lineIndex: Int) {
+        promptHighlightClearTask?.cancel()
+        highlightedPromptLine = lineIndex
+        let gutterDirty = NSRect(x: 0, y: visibleRect.minY, width: 16, height: max(bounds.height, visibleRect.height))
+        setNeedsDisplay(gutterDirty)
+        let duration = Self.promptHighlightDuration
+        promptHighlightClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: duration)
+            guard !Task.isCancelled, let self else { return }
+            self.promptHighlightClearTask = nil
+            if self.highlightedPromptLine == lineIndex {
+                self.highlightedPromptLine = nil
+                let clearDirty = NSRect(x: 0, y: self.visibleRect.minY, width: 16, height: max(self.bounds.height, self.visibleRect.height))
+                self.setNeedsDisplay(clearDirty)
+            }
+        }
+    }
+
     @discardableResult
-    public func jumpToPreviousPrompt() -> Bool {
+    public func jumpToPreviousCommandPrompt() -> Bool {
         guard let buffer = ringBuffer, !buffer.isInAlternateScreen else { return false }
         let refLine = currentTopVisibleLineIndex()
         guard let prev = buffer.shellIntegration.previousPromptLine(before: refLine) else {
             return false
         }
-        return scrollToLineIndex(prev)
+        let scrolled = scrollToLineIndex(prev)
+        if scrolled {
+            triggerTransientPromptGutterHighlight(atLine: prev)
+        }
+        return scrolled
     }
 
     @discardableResult
-    public func jumpToNextPrompt() -> Bool {
+    public func jumpToNextCommandPrompt() -> Bool {
         guard let buffer = ringBuffer, !buffer.isInAlternateScreen else { return false }
         let refLine = currentTopVisibleLineIndex()
         if let next = buffer.shellIntegration.nextPromptLine(after: refLine) {
-            return scrollToLineIndex(next)
+            let scrolled = scrollToLineIndex(next)
+            if scrolled {
+                triggerTransientPromptGutterHighlight(atLine: next)
+            }
+            return scrolled
         }
         if !isScrolledToBottom() || lastPromptNavigationLine != nil {
             isPinnedToBottom = true
             scrollToBottom(forceLayout: true)
             lastPromptNavigationLine = nil
+            if let lastPrompt = buffer.shellIntegration.allPromptLines().last {
+                triggerTransientPromptGutterHighlight(atLine: lastPrompt)
+            }
             return true
         }
         return false
     }
 
     @discardableResult
+    public func jumpToPreviousPrompt() -> Bool {
+        jumpToPreviousCommandPrompt()
+    }
+
+    @discardableResult
+    public func jumpToNextPrompt() -> Bool {
+        jumpToNextCommandPrompt()
+    }
+
+    @discardableResult
     public func jumpToCommandRecord(_ record: CommandExecutionRecord) -> Bool {
         guard ringBuffer?.isInAlternateScreen != true else { return false }
-        return scrollToLineIndex(record.promptStartLine)
+        let scrolled = scrollToLineIndex(record.promptStartLine)
+        if scrolled {
+            triggerTransientPromptGutterHighlight(atLine: record.promptStartLine)
+        }
+        return scrolled
     }
 
     @discardableResult
@@ -1553,7 +1611,11 @@ public final class NativeTerminalView: NSTextView {
         guard let failed = buffer.shellIntegration.previousFailedRecord(before: refLine) else {
             return false
         }
-        return scrollToLineIndex(failed.promptStartLine)
+        let scrolled = scrollToLineIndex(failed.promptStartLine)
+        if scrolled {
+            triggerTransientPromptGutterHighlight(atLine: failed.promptStartLine)
+        }
+        return scrolled
     }
 
     @discardableResult
@@ -1563,7 +1625,11 @@ public final class NativeTerminalView: NSTextView {
         guard let failed = buffer.shellIntegration.nextFailedRecord(after: refLine) else {
             return false
         }
-        return scrollToLineIndex(failed.promptStartLine)
+        let scrolled = scrollToLineIndex(failed.promptStartLine)
+        if scrolled {
+            triggerTransientPromptGutterHighlight(atLine: failed.promptStartLine)
+        }
+        return scrolled
     }
 
     @discardableResult
@@ -1836,8 +1902,39 @@ public final class NativeTerminalView: NSTextView {
             name: Notification.Name("ApexTermClearTerminalScreen"),
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleJumpPreviousPromptNotification(_:)),
+            name: .aetherTermJumpPreviousPrompt,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleJumpNextPromptNotification(_:)),
+            name: .aetherTermJumpNextPrompt,
+            object: nil
+        )
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(accessibilityOptionsChanged), name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
         startCursorBlink()
+    }
+
+    private func shouldHandleScopedPromptJumpNotification(_ note: Notification) -> Bool {
+        guard !isHiddenOrHasHiddenAncestor, ringBuffer?.isInAlternateScreen != true else { return false }
+        if let target = note.object as? NativeTerminalView {
+            return target === self
+        }
+        guard let win = window, win.firstResponder === self else { return false }
+        return win.isKeyWindow || NSApp?.keyWindow == nil
+    }
+
+    @objc private func handleJumpPreviousPromptNotification(_ note: Notification) {
+        guard shouldHandleScopedPromptJumpNotification(note) else { return }
+        _ = jumpToPreviousCommandPrompt()
+    }
+
+    @objc private func handleJumpNextPromptNotification(_ note: Notification) {
+        guard shouldHandleScopedPromptJumpNotification(note) else { return }
+        _ = jumpToNextCommandPrompt()
     }
 
     @objc private func handleClearTerminalScreenNotification(_ note: Notification) {
@@ -2063,12 +2160,25 @@ public final class NativeTerminalView: NSTextView {
     override public var canBecomeKeyView: Bool { true }
     override public var needsPanelToBecomeKey: Bool { false }
     
+    private func syncEffectiveFocusReportingState() {
+        let nowFocused = isFocused && (window == nil || isWindowKeyForFocus)
+        guard nowFocused != effectiveFocusReportingState else { return }
+        effectiveFocusReportingState = nowFocused
+        if let payload = ringBuffer?.encodeFocusEvent(focused: nowFocused) {
+            onInput?(payload)
+        }
+    }
+
     override public func becomeFirstResponder() -> Bool {
         let ok = super.becomeFirstResponder()
         if ok {
             isFocused = true
+            if let win = window {
+                isWindowKeyForFocus = win.isKeyWindow || NSApp?.keyWindow == nil
+            }
             inputContext?.activate()
             startCursorBlink()
+            syncEffectiveFocusReportingState()
             onFocus?()
         }
         return ok
@@ -2080,6 +2190,7 @@ public final class NativeTerminalView: NSTextView {
             inputContext?.deactivate()
             isFocused = false
             stopCursorBlink()
+            syncEffectiveFocusReportingState()
         }
         return ok
     }
@@ -2089,21 +2200,30 @@ public final class NativeTerminalView: NSTextView {
         NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: nil)
         NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
         if let win = window {
+            isWindowKeyForFocus = win.isKeyWindow || NSApp?.keyWindow == nil
             startCursorBlink()
             NotificationCenter.default.addObserver(self, selector: #selector(windowDidBecomeKey), name: NSWindow.didBecomeKeyNotification, object: win)
             NotificationCenter.default.addObserver(self, selector: #selector(windowDidResignKey), name: NSWindow.didResignKeyNotification, object: win)
+            syncEffectiveFocusReportingState()
             scheduleRefresh()
         } else {
+            isFocused = false
+            isWindowKeyForFocus = false
+            syncEffectiveFocusReportingState()
             stopCursorBlink()
         }
     }
     
     @objc private func windowDidBecomeKey() {
+        isWindowKeyForFocus = true
         startCursorBlink()
+        syncEffectiveFocusReportingState()
     }
     
     @objc private func windowDidResignKey() {
+        isWindowKeyForFocus = false
         stopCursorBlink()
+        syncEffectiveFocusReportingState()
         needsDisplay = true
     }
     
@@ -2116,6 +2236,10 @@ public final class NativeTerminalView: NSTextView {
         syncWatchdogTask = nil
         findResyncTask?.cancel()
         findResyncTask = nil
+        promptHighlightClearTask?.cancel()
+        promptHighlightClearTask = nil
+        highlightedPromptLine = nil
+        effectiveFocusReportingState = false
         pendingDimensions = nil
         lastPromptNavigationLine = nil
         scrollDeltaAccumulator = 0
@@ -2150,6 +2274,7 @@ public final class NativeTerminalView: NSTextView {
         resizeDebounceTask?.cancel()
         syncWatchdogTask?.cancel()
         findResyncTask?.cancel()
+        promptHighlightClearTask?.cancel()
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         if let settingsObserver { NotificationCenter.default.removeObserver(settingsObserver) }
@@ -2292,14 +2417,15 @@ public final class NativeTerminalView: NSTextView {
     }
 
     private func drawCommandGutterIndicators(in dirtyRect: NSRect) {
-        // Gutter dots live at x = 3...6; skip entirely on cursor blinks and body-only redraws.
-        guard dirtyRect.minX <= 10 else { return }
+        // Gutter dots & transient prompt mark highlight live within x = 0...14; skip on body-only redraws.
+        guard dirtyRect.minX <= 16 else { return }
         guard let buffer = ringBuffer, !buffer.isInAlternateScreen,
               let layoutManager = self.layoutManager,
               let textContainer = self.textContainer,
               let storage = self.textStorage, storage.length > 0 else { return }
         let records = buffer.shellIntegration.allRecords()
-        guard !records.isEmpty else { return }
+        let activeHighlightLine = highlightedPromptLine
+        guard !records.isEmpty || activeHighlightLine != nil else { return }
         let visibleCount = max(0, renderedCommittedLineLengths.count - renderedLineHead)
         guard visibleCount > 0 else { return }
         let oldestLine = Int(lastCommittedIndex) - visibleCount
@@ -2316,6 +2442,7 @@ public final class NativeTerminalView: NSTextView {
         let endOffset = min(visibleCount - 1, firstRenderedLineOffset(withEndAtOrAfter: maxVisibleChar))
         let minVisibleLine = oldestLine + startOffset
         let maxVisibleLine = oldestLine + endOffset
+        var drewHighlightedPrompt = false
 
         for record in records where record.promptStartLine >= minVisibleLine && record.promptStartLine <= maxVisibleLine {
             let relOffset = record.promptStartLine - oldestLine
@@ -2331,14 +2458,55 @@ public final class NativeTerminalView: NSTextView {
             } else {
                 indicatorColor = Self.cachedNSColor(hex: "#FFD60A") ?? .systemYellow
             }
+            let isHighlighted = (activeHighlightLine == record.promptStartLine)
+            if isHighlighted {
+                drewHighlightedPrompt = true
+                let haloRect = NSRect(
+                    x: 1.5,
+                    y: textContainerOrigin.y + fragRect.minY + 1,
+                    width: 6.5,
+                    height: max(10, fragRect.height - 2)
+                )
+                indicatorColor.withAlphaComponent(0.28).setFill()
+                NSBezierPath(roundedRect: haloRect, xRadius: 3.0, yRadius: 3.0).fill()
+            }
             let dotRect = NSRect(
-                x: 3,
-                y: textContainerOrigin.y + fragRect.minY + max(2, (fragRect.height - 8) / 2),
-                width: 3,
-                height: min(10, max(6, fragRect.height - 4))
+                x: isHighlighted ? 2.5 : 3,
+                y: textContainerOrigin.y + fragRect.minY + max(2, (fragRect.height - (isHighlighted ? 12 : 8)) / 2),
+                width: isHighlighted ? 4.5 : 3,
+                height: min(isHighlighted ? 14 : 10, max(6, fragRect.height - (isHighlighted ? 2 : 4)))
             )
-            indicatorColor.withAlphaComponent(0.85).setFill()
-            NSBezierPath(roundedRect: dotRect, xRadius: 1.5, yRadius: 1.5).fill()
+            indicatorColor.withAlphaComponent(isHighlighted ? 1.0 : 0.85).setFill()
+            NSBezierPath(roundedRect: dotRect, xRadius: 2.0, yRadius: 2.0).fill()
+        }
+
+        if !drewHighlightedPrompt,
+           let highlightLine = activeHighlightLine,
+           highlightLine >= minVisibleLine && highlightLine <= Int(lastCommittedIndex) {
+            let relOffset = min(max(0, highlightLine - oldestLine), visibleCount - 1)
+            let charOffset = min(max(0, charOffsetForRenderedLine(relativeIndex: relOffset)), max(0, storage.length - 1))
+            let glyphIndex = layoutManager.glyphIndexForCharacter(at: charOffset)
+            if layoutManager.numberOfGlyphs > 0, glyphIndex < layoutManager.numberOfGlyphs {
+                let fragRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
+                let theme = Self.resolvedThemePreset(for: window?.effectiveAppearance ?? effectiveAppearance)
+                let accent = Self.cachedNSColor(hex: theme.palette.accent) ?? .controlAccentColor
+                let haloRect = NSRect(
+                    x: 1.5,
+                    y: textContainerOrigin.y + fragRect.minY + 1,
+                    width: 6.5,
+                    height: max(10, fragRect.height - 2)
+                )
+                accent.withAlphaComponent(0.26).setFill()
+                NSBezierPath(roundedRect: haloRect, xRadius: 3.0, yRadius: 3.0).fill()
+                let barRect = NSRect(
+                    x: 2.5,
+                    y: textContainerOrigin.y + fragRect.minY + max(2, (fragRect.height - 12) / 2),
+                    width: 4.5,
+                    height: min(14, max(6, fragRect.height - 2))
+                )
+                accent.setFill()
+                NSBezierPath(roundedRect: barRect, xRadius: 2.0, yRadius: 2.0).fill()
+            }
         }
     }
     
@@ -3079,11 +3247,11 @@ public final class NativeTerminalView: NSTextView {
                 }
                 if ringBuffer?.isInAlternateScreen != true {
                     if event.keyCode == 126 {
-                        _ = jumpToPreviousPrompt()
+                        _ = jumpToPreviousCommandPrompt()
                         return true
                     }
                     if event.keyCode == 125 {
-                        _ = jumpToNextPrompt()
+                        _ = jumpToNextCommandPrompt()
                         return true
                     }
                 }
@@ -3114,11 +3282,11 @@ public final class NativeTerminalView: NSTextView {
         if event.modifierFlags.contains(.command) {
             if isPromptNavShortcut, ringBuffer?.isInAlternateScreen != true {
                 if event.keyCode == 126 {
-                    _ = jumpToPreviousPrompt()
+                    _ = jumpToPreviousCommandPrompt()
                     return
                 }
                 if event.keyCode == 125 {
-                    _ = jumpToNextPrompt()
+                    _ = jumpToNextCommandPrompt()
                     return
                 }
             }
@@ -3814,6 +3982,9 @@ public final class NativeTerminalView: NSTextView {
         self.activeLineStartLocation = 0
         self.lastCommittedIndex = 0
         self.lastPromptNavigationLine = nil
+        self.promptHighlightClearTask?.cancel()
+        self.promptHighlightClearTask = nil
+        self.highlightedPromptLine = nil
         self.needsDisplay = true
         self.scrollToBottom()
         onInput?(Data([0x0C])) // Send Ctrl+L (FF) to remote shell to redraw prompt at top

@@ -148,6 +148,204 @@ public enum OSCNotificationParser {
     }
 }
 
+/// Zero-heap-allocation inline horizontal tab-stop bitset (`UInt64` x 8 = 512 columns)
+/// with overflow `[UInt64]` fallback for ultra-wide terminals (> 512 columns).
+internal struct TabStopBitset: Sendable, Equatable {
+    private static let defaultWord0: UInt64 = 0x0101_0101_0101_0100 // cols 8, 16, 24, 32, 40, 48, 56
+    private static let defaultWordN: UInt64 = 0x0101_0101_0101_0101 // cols 64*k + 0, 8, 16, 24, 32, 40, 48, 56
+
+    private var w0: UInt64 = 0
+    private var w1: UInt64 = 0
+    private var w2: UInt64 = 0
+    private var w3: UInt64 = 0
+    private var w4: UInt64 = 0
+    private var w5: UInt64 = 0
+    private var w6: UInt64 = 0
+    private var w7: UInt64 = 0
+    private var overflowWords: [UInt64] = []
+    private(set) var configuredColumns: Int = 0
+
+    init(columns: Int = 120) {
+        resetToEvery8(columns: columns)
+    }
+
+    mutating func resetToEvery8(columns: Int) {
+        let cols = max(1, columns)
+        configuredColumns = cols
+        w0 = Self.defaultWord0
+        w1 = Self.defaultWordN
+        w2 = Self.defaultWordN
+        w3 = Self.defaultWordN
+        w4 = Self.defaultWordN
+        w5 = Self.defaultWordN
+        w6 = Self.defaultWordN
+        w7 = Self.defaultWordN
+        if cols <= 512 {
+            if !overflowWords.isEmpty {
+                overflowWords.removeAll(keepingCapacity: false)
+            }
+        } else {
+            let totalWords = (cols + 63) >> 6
+            let extraCount = totalWords - 8
+            overflowWords = [UInt64](repeating: Self.defaultWordN, count: extraCount)
+        }
+        clearBitsFrom(column: cols)
+    }
+
+    mutating func resize(toColumns newColumns: Int) {
+        let newCols = max(1, newColumns)
+        if newCols == configuredColumns { return }
+        if newCols < configuredColumns {
+            configuredColumns = newCols
+            clearBitsFrom(column: newCols)
+            if newCols <= 512 && !overflowWords.isEmpty {
+                overflowWords.removeAll(keepingCapacity: false)
+            }
+            return
+        }
+        let oldCols = configuredColumns
+        configuredColumns = newCols
+        if newCols > 512 {
+            let neededExtra = ((newCols + 63) >> 6) - 8
+            if overflowWords.count < neededExtra {
+                overflowWords.append(contentsOf: repeatElement(UInt64(0), count: neededExtra - overflowWords.count))
+            }
+        }
+        var col = (oldCols <= 0) ? 8 : (((oldCols + 7) / 8) * 8)
+        if col == 0 { col = 8 }
+        while col < newCols {
+            set(at: col)
+            col += 8
+        }
+    }
+
+    @inline(__always)
+    private func word(at index: Int) -> UInt64 {
+        switch index {
+        case 0: return w0
+        case 1: return w1
+        case 2: return w2
+        case 3: return w3
+        case 4: return w4
+        case 5: return w5
+        case 6: return w6
+        case 7: return w7
+        default:
+            let extra = index - 8
+            return (extra >= 0 && extra < overflowWords.count) ? overflowWords[extra] : 0
+        }
+    }
+
+    @inline(__always)
+    private mutating func setWord(_ value: UInt64, at index: Int) {
+        switch index {
+        case 0: w0 = value
+        case 1: w1 = value
+        case 2: w2 = value
+        case 3: w3 = value
+        case 4: w4 = value
+        case 5: w5 = value
+        case 6: w6 = value
+        case 7: w7 = value
+        default:
+            let extra = index - 8
+            guard extra >= 0 else { return }
+            if extra >= overflowWords.count {
+                overflowWords.append(contentsOf: repeatElement(UInt64(0), count: extra - overflowWords.count + 1))
+            }
+            overflowWords[extra] = value
+        }
+    }
+
+    private mutating func clearBitsFrom(column startCol: Int) {
+        let totalWords = 8 + overflowWords.count
+        let firstWord = max(0, startCol >> 6)
+        let bitOffset = startCol & 63
+        if firstWord < totalWords {
+            if bitOffset == 0 {
+                setWord(0, at: firstWord)
+            } else {
+                let keepMask = (UInt64(1) << bitOffset) - 1
+                setWord(word(at: firstWord) & keepMask, at: firstWord)
+            }
+            if firstWord + 1 < totalWords {
+                for idx in (firstWord + 1)..<totalWords {
+                    setWord(0, at: idx)
+                }
+            }
+        }
+    }
+
+    mutating func set(at column: Int) {
+        guard column >= 0 else { return }
+        let wIdx = column >> 6
+        let mask = UInt64(1) << (column & 63)
+        setWord(word(at: wIdx) | mask, at: wIdx)
+    }
+
+    mutating func clear(at column: Int) {
+        guard column >= 0 else { return }
+        let wIdx = column >> 6
+        if wIdx >= 8 + overflowWords.count { return }
+        let mask = ~(UInt64(1) << (column & 63))
+        setWord(word(at: wIdx) & mask, at: wIdx)
+    }
+
+    mutating func clearAll() {
+        w0 = 0; w1 = 0; w2 = 0; w3 = 0; w4 = 0; w5 = 0; w6 = 0; w7 = 0
+        for idx in overflowWords.indices {
+            overflowWords[idx] = 0
+        }
+    }
+
+    func nextStop(after column: Int, limit: Int) -> Int? {
+        let start = max(0, column + 1)
+        guard start < limit else { return nil }
+        let maxWord = min(7 + overflowWords.count, (limit - 1) >> 6)
+        var wIdx = start >> 6
+        guard wIdx <= maxWord else { return nil }
+        let firstMask = ~UInt64(0) << (start & 63)
+        let firstMasked = word(at: wIdx) & firstMask
+        if firstMasked != 0 {
+            let hit = (wIdx << 6) + firstMasked.trailingZeroBitCount
+            return hit < limit ? hit : nil
+        }
+        wIdx += 1
+        while wIdx <= maxWord {
+            let w = word(at: wIdx)
+            if w != 0 {
+                let hit = (wIdx << 6) + w.trailingZeroBitCount
+                return hit < limit ? hit : nil
+            }
+            wIdx += 1
+        }
+        return nil
+    }
+
+    func previousStop(before column: Int, limit: Int) -> Int? {
+        let maxCol = min(column, limit) - 1
+        guard maxCol >= 0 else { return nil }
+        var wIdx = min(7 + overflowWords.count, maxCol >> 6)
+        if wIdx == (maxCol >> 6) {
+            let bOff = maxCol & 63
+            let mask = (bOff == 63) ? ~UInt64(0) : ((UInt64(1) << (bOff + 1)) - 1)
+            let masked = word(at: wIdx) & mask
+            if masked != 0 {
+                return (wIdx << 6) + (63 - masked.leadingZeroBitCount)
+            }
+            wIdx -= 1
+        }
+        while wIdx >= 0 {
+            let w = word(at: wIdx)
+            if w != 0 {
+                return (wIdx << 6) + (63 - w.leadingZeroBitCount)
+            }
+            wIdx -= 1
+        }
+        return nil
+    }
+}
+
 /// High-performance circular line buffer for terminal scrollback history with real-time update notifications
 public final class TerminalRingBuffer: @unchecked Sendable {
     private var historyLimit: Int
@@ -211,12 +409,84 @@ public final class TerminalRingBuffer: @unchecked Sendable {
     private var _isApplicationCursorKeys: Bool = false
     private var _mouseTrackingMode = 0
     private var _isSGRMouseEnabled = false
+    private var _isFocusReportingEnabled: Bool = false
+    private var _isAutoWrapEnabled: Bool = true
+    private var _isOriginModeEnabled: Bool = false
+    private var tabStops = TabStopBitset(columns: 120)
+    private var hasCustomTabStops: Bool = false
+    private var _windowTitle: String? = nil
+    private var _onWindowTitleChanged: (@Sendable (String?) -> Void)? = nil
     private var primaryKittyKeyboard = KittyKeyboardState()
     private var alternateKittyKeyboard = KittyKeyboardState()
     private var _modifyOtherKeysMode: ModifyOtherKeysMode = .disabled
 
+    private static let focusInPayload = Data("\u{1B}[I".utf8)
+    private static let focusOutPayload = Data("\u{1B}[O".utf8)
+    public static let maxWindowTitleLength: Int = 256
+
     public var mouseTrackingMode: Int { lock.lock(); defer { lock.unlock() }; return _mouseTrackingMode }
     public var isSGRMouseEnabled: Bool { lock.lock(); defer { lock.unlock() }; return _isSGRMouseEnabled }
+
+    /// Whether DEC `?1004` Focus In / Focus Out reporting is currently active.
+    public var isFocusReportingEnabled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return _isFocusReportingEnabled
+    }
+
+    /// Encodes a terminal focus transition (`ESC [ I` / `ESC [ O`) when DEC `?1004` is enabled; returns `nil` otherwise.
+    public func encodeFocusEvent(focused: Bool) -> Data? {
+        lock.lock()
+        let enabled = _isFocusReportingEnabled
+        lock.unlock()
+        guard enabled else { return nil }
+        return focused ? Self.focusInPayload : Self.focusOutPayload
+    }
+
+    /// Whether DEC `?7` (`DECAWM` Auto-Wrap Mode) is active (default `true`).
+    public var isAutoWrapEnabled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return _isAutoWrapEnabled
+    }
+
+    /// Whether DEC `?6` (`DECOM` Origin Mode) is active (default `false`).
+    public var isOriginModeEnabled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return _isOriginModeEnabled
+    }
+
+    /// Latest sanitized remote terminal window title set via `OSC 0` or `OSC 2`.
+    public var windowTitle: String? {
+        lock.lock(); defer { lock.unlock() }
+        return _windowTitle
+    }
+
+    /// Callback invoked strictly outside internal locks whenever `windowTitle` changes via `OSC 0`, `OSC 2`, or `RIS`.
+    public var onWindowTitleChanged: (@Sendable (String?) -> Void)? {
+        get { lock.withLock { _onWindowTitleChanged } }
+        set { lock.withLock { _onWindowTitleChanged = newValue } }
+    }
+
+    private static func sanitizeWindowTitle(_ raw: String) -> String? {
+        guard !raw.isEmpty else { return nil }
+        var cleaned = String()
+        cleaned.reserveCapacity(min(raw.count, maxWindowTitleLength))
+        for scalar in raw.unicodeScalars {
+            let v = scalar.value
+            if v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F) {
+                continue
+            }
+            if (v >= 0x202A && v <= 0x202E) || (v >= 0x2066 && v <= 0x2069) {
+                continue
+            }
+            cleaned.unicodeScalars.append(scalar)
+        }
+        let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.count > maxWindowTitleLength {
+            return String(trimmed.prefix(maxWindowTitleLength))
+        }
+        return trimmed
+    }
 
     /// Active screen's Kitty Keyboard Protocol flags (primary vs alternate screen isolated).
     public var kittyKeyboardFlags: KittyKeyboardFlags {
@@ -290,6 +560,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         }
         screenColumns = newCols
         screenRows = newRows
+        tabStops.resize(toColumns: newCols)
         scrollTop = 0
         scrollBottom = max(0, newRows - 1)
         var needsUpdate = false
@@ -797,11 +1068,19 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         let queryResponseHandler: (@Sendable (String) -> Void)?
         let queryResponses: [String]
         let shellCompletions: [@Sendable () -> Void]
+        let windowTitleHandler: (@Sendable (String?) -> Void)?
+        let windowTitleChanges: [String?]
     }
 
     private func deliverStreamCallbacks(_ delivery: StreamCallbackDelivery) {
         for completion in delivery.shellCompletions {
             completion()
+        }
+
+        if let windowTitleHandler = delivery.windowTitleHandler, !delivery.windowTitleChanges.isEmpty {
+            for title in delivery.windowTitleChanges {
+                windowTitleHandler(title)
+            }
         }
 
         if let queryResponseHandler = delivery.queryResponseHandler, !delivery.queryResponses.isEmpty {
@@ -976,7 +1255,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
 
         // Ultra-fast single-byte printable ASCII keystroke path (works both on plain active lines
         // and on ANSI-styled prompts where `isEditingActiveLine == true`).
-        if screen == nil, pendingSequence.isEmpty, text.utf8.count == 1,
+        if _isAutoWrapEnabled, screen == nil, pendingSequence.isEmpty, text.utf8.count == 1,
            let byte = text.utf8.first, byte >= 0x20 && byte < 0x7F,
            (!isEditingActiveLine || cursorCol <= 0 || cursorCol > activeCells.count
             || (activeCells[cursorCol - 1].char.unicodeScalars.first?.value ?? 0) < 0x0600) {
@@ -1039,7 +1318,9 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                 hasResponseHandler: _onTriggerSendResponse != nil,
                 queryResponseHandler: nil,
                 queryResponses: [],
-                shellCompletions: []
+                shellCompletions: [],
+                windowTitleHandler: nil,
+                windowTitleChanges: []
             )
             lock.unlock()
             return (nil, delivery)
@@ -1047,7 +1328,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
 
         // Ordinary ASCII log chunks and single-byte keystrokes can be committed without
         // allocating callback arrays or running the full VT state machine.
-        if screen == nil, pendingSequence.isEmpty, !isEditingActiveLine, currentStyle.isDefault,
+        if _isAutoWrapEnabled, screen == nil, pendingSequence.isEmpty, !isEditingActiveLine, currentStyle.isDefault,
            tryAppendPlainASCIIFastLocked(text) {
             let updateHandler = _onUpdate
             if !hasActionTriggers {
@@ -1080,7 +1361,9 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                 hasResponseHandler: _onTriggerSendResponse != nil,
                 queryResponseHandler: nil,
                 queryResponses: [],
-                shellCompletions: []
+                shellCompletions: [],
+                windowTitleHandler: nil,
+                windowTitleChanges: []
             )
             lock.unlock()
             return (nil, delivery)
@@ -1091,13 +1374,15 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         var linesForTriggers: [String] = []
         var queryResponses: [String] = []
         var deferredShellCompletions: [@Sendable () -> Void] = []
+        var windowTitleChanges: [String?] = []
 
         processStreamStateMachineLocked(
             text,
             osc52Requests: &osc52Requests,
             desktopNotifications: &desktopNotifications,
             queryResponses: &queryResponses,
-            deferredShellCompletions: &deferredShellCompletions
+            deferredShellCompletions: &deferredShellCompletions,
+            windowTitleChanges: &windowTitleChanges
         )
 
         if hasActionTriggers && screen == nil {
@@ -1117,6 +1402,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
             || !linesForTriggers.isEmpty
             || !queryResponses.isEmpty
             || !deferredShellCompletions.isEmpty
+            || !windowTitleChanges.isEmpty
 
         if !hasDeferredWork {
             lock.unlock()
@@ -1135,7 +1421,9 @@ public final class TerminalRingBuffer: @unchecked Sendable {
             hasResponseHandler: _onTriggerSendResponse != nil,
             queryResponseHandler: _onTerminalQueryResponse,
             queryResponses: queryResponses,
-            shellCompletions: deferredShellCompletions
+            shellCompletions: deferredShellCompletions,
+            windowTitleHandler: _onWindowTitleChanged,
+            windowTitleChanges: windowTitleChanges
         )
         lock.unlock()
         return (nil, delivery)
@@ -1146,7 +1434,8 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         osc52Requests: inout [OSC52WriteRequest],
         desktopNotifications: inout [OSCDesktopNotification],
         queryResponses: inout [String],
-        deferredShellCompletions: inout [@Sendable () -> Void]
+        deferredShellCompletions: inout [@Sendable () -> Void],
+        windowTitleChanges: inout [String?]
     ) {
         var fullText = text
         if !pendingSequence.isEmpty {
@@ -1175,12 +1464,29 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                 cursorCol = max(0, cursorCol - 1)
                 i = fullText.index(after: i)
                 continue
-            } else if ch == "\t" { // Tab - advance to multiple of 8
-                if screen != nil { screenColumn = min(screenColumns - 1, (screenColumn / 8 + 1) * 8); i = fullText.index(after: i); continue }
+            } else if ch == "\t" { // Tab - jump to next configured tab stop (or right margin)
+                let cols = max(1, screenColumns)
+                if screen != nil {
+                    screenColumn = tabStops.nextStop(after: screenColumn, limit: cols) ?? max(0, cols - 1)
+                    _screenRevision += 1
+                    i = fullText.index(after: i)
+                    continue
+                }
                 ensureEditingMode()
-                let nextTab = min(max(1, screenColumns), (cursorCol / 8 + 1) * 8)
+                let nextTab: Int
+                if let stop = tabStops.nextStop(after: cursorCol, limit: cols) {
+                    nextTab = stop
+                } else if hasCustomTabStops || !_isAutoWrapEnabled {
+                    nextTab = max(0, cols - 1)
+                } else {
+                    nextTab = cols
+                }
                 while cursorCol < nextTab {
-                    putCell(styledCell(" "))
+                    if cursorCol >= activeCells.count {
+                        putCell(styledCell(" "))
+                    } else {
+                        cursorCol += 1
+                    }
                 }
                 i = fullText.index(after: i)
                 continue
@@ -1201,6 +1507,8 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                     var j = fullText.index(after: next)
                     var csiParam = ""
                     var hasIntermediates = false
+                    var intermediateCount = 0
+                    var firstIntermediate: UInt8 = 0
                     var foundFinal = false
                     while j < fullText.endIndex {
                         let c = fullText[j]
@@ -1211,6 +1519,8 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                             j = fullText.index(after: j)
                         } else if ascii >= 0x20 && ascii <= 0x2F { // Intermediate bytes
                             hasIntermediates = true
+                            intermediateCount += 1
+                            if intermediateCount == 1 { firstIntermediate = ascii }
                             j = fullText.index(after: j)
                         } else if ascii >= 0x40 && ascii <= 0x7E { // Final byte
                             foundFinal = true
@@ -1232,7 +1542,9 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                     }
                     
                     let finalChar = fullText[j]
-                    if csiParam.hasPrefix("?") {
+                    if csiParam.isEmpty && intermediateCount == 1 && firstIntermediate == 0x21 && finalChar == "p" {
+                        softResetTerminalState()
+                    } else if csiParam.hasPrefix("?") {
                         if !handleKittyOrModifyOtherKeysCSI(finalChar: finalChar, param: csiParam, hasIntermediates: hasIntermediates, queryResponses: &queryResponses) {
                             handleDECPrivateMode(finalChar: finalChar, param: csiParam)
                         }
@@ -1268,7 +1580,11 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                     pendingSequence = String(fullText[escapeStart...])
                     break
                 } else if nextChar == "c" {
+                    let hadWindowTitle = (_windowTitle != nil)
                     resetTerminalState()
+                    if hadWindowTitle {
+                        windowTitleChanges.append(nil)
+                    }
                     i = fullText.index(after: next)
                     continue
                 } else if nextChar == "]" { // OSC Sequence
@@ -1324,7 +1640,13 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                         continue
                     }
                     let oscPayload = String(fullText[payloadStart..<payloadEnd])
-                    if oscPayload.hasPrefix("52;") {
+                    if oscPayload.hasPrefix("0;") || oscPayload.hasPrefix("2;") {
+                        let sanitizedTitle = Self.sanitizeWindowTitle(String(oscPayload.dropFirst(2)))
+                        if _windowTitle != sanitizedTitle {
+                            _windowTitle = sanitizedTitle
+                            windowTitleChanges.append(sanitizedTitle)
+                        }
+                    } else if oscPayload.hasPrefix("52;") {
                         if let request = OSC52Parser.parse(payload: String(oscPayload.dropFirst(3))) {
                             osc52Requests.append(request)
                         }
@@ -1369,9 +1691,14 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                     i = fullText.index(after: designator)
                     continue
                 } else {
-                    // 2-byte escape sequence (e.g. ESC M, ESC =, ESC >, ESC 7, ESC 8)
+                    // 2-byte escape sequence (e.g. ESC H, ESC M, ESC =, ESC >, ESC 7, ESC 8)
                     // Consume both bytes so the second byte does not print as garbage
-                    if screen != nil {
+                    if nextChar == "H" {
+                        let currentCol = (screen != nil) ? screenColumn : (isEditingActiveLine ? cursorCol : activeLineCols)
+                        let clampedCol = min(max(0, currentCol), max(0, screenColumns - 1))
+                        tabStops.set(at: clampedCol)
+                        hasCustomTabStops = true
+                    } else if screen != nil {
                         switch nextChar {
                         case "7": savedScreenPosition = (screenRow, screenColumn)
                         case "8":
@@ -1410,7 +1737,8 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                     i = fullText.index(after: i)
                     continue
                 }
-                if isEditingActiveLine {
+                if isEditingActiveLine || !_isAutoWrapEnabled {
+                    if !isEditingActiveLine { ensureEditingMode() }
                     putCell(styledCell(ch))
                 } else if currentStyle != SGRStyle(foreground: nil, index: nil, bold: false) {
                     ensureEditingMode()
@@ -1619,6 +1947,20 @@ public final class TerminalRingBuffer: @unchecked Sendable {
             let safeFastASCII = prevIdx < 0 || prevIdx >= activeCells.count
                 || ((activeCells[prevIdx].char.unicodeScalars.first?.value ?? 0) < 0x0600)
             if safeFastASCII {
+                if !_isAutoWrapEnabled {
+                    let targetCol = min(cursorCol, max(0, cols - 1))
+                    if targetCol == activeCells.count {
+                        activeCells.append(cell)
+                    } else {
+                        while activeCells.count <= targetCol {
+                            activeCells.append(TerminalCell(char: " "))
+                        }
+                        clearGlyph(in: &activeCells, at: targetCol)
+                        activeCells[targetCol] = cell
+                    }
+                    cursorCol = min(targetCol + 1, max(0, cols - 1))
+                    return
+                }
                 if cursorCol >= cols {
                     wrapActiveEditingLine()
                 }
@@ -1638,6 +1980,24 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         var cell = cell
         let merged = appendedGrapheme(cell.char, in: activeCells, column: cursorCol)
         let width = merged.map { $0.newWidth - $0.oldWidth } ?? TerminalCharacterWidth.columns(cell.char)
+        if !_isAutoWrapEnabled {
+            let glyphWidth = TerminalCharacterWidth.columns(cell.char)
+            guard glyphWidth <= cols else { return }
+            if width > 0 && cursorCol + width > cols {
+                if let merged {
+                    cell = activeCells[merged.index]
+                    cell.char = merged.character
+                    clearGlyph(in: &activeCells, at: merged.index)
+                }
+                let targetCol = max(0, cols - max(1, TerminalCharacterWidth.columns(cell.char)))
+                _ = writeCell(cell, into: &activeCells, column: targetCol)
+                cursorCol = max(0, cols - 1)
+                return
+            }
+            cursorCol += writeCell(cell, into: &activeCells, column: cursorCol)
+            cursorCol = min(cursorCol, max(0, cols - 1))
+            return
+        }
         if width > 0 && cursorCol + width > cols && TerminalCharacterWidth.columns(cell.char) <= cols {
             if let merged {
                 cell = activeCells[merged.index]
@@ -1668,6 +2028,22 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         var cell = cell
         let width = merged.map { $0.newWidth - $0.oldWidth } ?? TerminalCharacterWidth.columns(cell.char)
         if width > 0 && screenColumn + width > screenColumns {
+            if !_isAutoWrapEnabled {
+                guard TerminalCharacterWidth.columns(cell.char) <= screenColumns else { return }
+                if let merged {
+                    cell = grid[screenRow][merged.index]
+                    cell.char = merged.character
+                    clearGlyph(in: &grid[screenRow], at: merged.index)
+                }
+                let targetCol = max(0, screenColumns - max(1, TerminalCharacterWidth.columns(cell.char)))
+                var row = grid[screenRow]
+                _ = writeCell(cell, into: &row, column: targetCol)
+                screenColumn = max(0, screenColumns - 1)
+                grid[screenRow] = row
+                screen = grid
+                _screenRevision += 1
+                return
+            }
             if let merged {
                 cell = grid[screenRow][merged.index]
                 cell.char = merged.character
@@ -1681,6 +2057,9 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         guard TerminalCharacterWidth.columns(cell.char) <= screenColumns else { return }
         var row = grid[screenRow]
         screenColumn += writeCell(cell, into: &row, column: screenColumn)
+        if !_isAutoWrapEnabled {
+            screenColumn = min(screenColumn, max(0, screenColumns - 1))
+        }
         grid[screenRow] = row
         screen = grid
         _screenRevision += 1
@@ -1740,6 +2119,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                     screen = nil
                     scrollTop = 0
                     scrollBottom = max(0, screenRows - 1)
+                    _isOriginModeEnabled = false
                     _isCursorHidden = false
                     _isApplicationCursorKeys = false
                     if let saved = savedNormalStyle {
@@ -1761,8 +2141,33 @@ public final class TerminalRingBuffer: @unchecked Sendable {
             case 1000, 1002, 1003:
                 if isSet { _mouseTrackingMode = mode }
                 else if _mouseTrackingMode == mode { _mouseTrackingMode = 0 }
+            case 1004:
+                _isFocusReportingEnabled = isSet
             case 1006:
                 _isSGRMouseEnabled = isSet
+            case 7:
+                _isAutoWrapEnabled = isSet
+                if !isSet {
+                    let maxCol = max(0, screenColumns - 1)
+                    if screen != nil {
+                        screenColumn = min(screenColumn, maxCol)
+                    } else if isEditingActiveLine {
+                        cursorCol = min(cursorCol, maxCol)
+                    } else if activeLineCols >= screenColumns {
+                        ensureEditingMode()
+                        cursorCol = min(cursorCol, maxCol)
+                    }
+                }
+            case 6:
+                _isOriginModeEnabled = isSet
+                if screen != nil {
+                    screenRow = isSet ? scrollTop : 0
+                    screenColumn = 0
+                    _screenRevision += 1
+                } else {
+                    ensureEditingMode()
+                    cursorCol = 0
+                }
             case 1:
                 _isApplicationCursorKeys = isSet
             case 2004:
@@ -1807,17 +2212,65 @@ public final class TerminalRingBuffer: @unchecked Sendable {
             style.apply(param: param)
             currentStyle = style
         case "H", "f":
-            screenRow = min(screenRows - 1, max(0, amount - 1))
+            if _isOriginModeEnabled {
+                screenRow = min(scrollBottom, max(scrollTop, scrollTop + amount - 1))
+            } else {
+                screenRow = min(screenRows - 1, max(0, amount - 1))
+            }
             screenColumn = min(screenColumns - 1, max(0, (values.count > 1 ? max(1, values[1]) : 1) - 1))
             _screenRevision += 1
-        case "A": screenRow = max(0, screenRow - amount); _screenRevision += 1
-        case "B": screenRow = min(screenRows - 1, screenRow + amount); _screenRevision += 1
+        case "A":
+            let minRow = _isOriginModeEnabled ? scrollTop : 0
+            screenRow = max(minRow, screenRow - amount); _screenRevision += 1
+        case "B":
+            let maxRow = _isOriginModeEnabled ? scrollBottom : (screenRows - 1)
+            screenRow = min(maxRow, screenRow + amount); _screenRevision += 1
         case "C": screenColumn = min(screenColumns - 1, screenColumn + amount); _screenRevision += 1
         case "D": screenColumn = max(0, screenColumn - amount); _screenRevision += 1
-        case "E": screenRow = min(screenRows - 1, screenRow + amount); screenColumn = 0; _screenRevision += 1
-        case "F": screenRow = max(0, screenRow - amount); screenColumn = 0; _screenRevision += 1
+        case "E":
+            let maxRow = _isOriginModeEnabled ? scrollBottom : (screenRows - 1)
+            screenRow = min(maxRow, screenRow + amount); screenColumn = 0; _screenRevision += 1
+        case "F":
+            let minRow = _isOriginModeEnabled ? scrollTop : 0
+            screenRow = max(minRow, screenRow - amount); screenColumn = 0; _screenRevision += 1
         case "G": screenColumn = min(screenColumns - 1, max(0, amount - 1)); _screenRevision += 1
-        case "d": screenRow = min(screenRows - 1, max(0, amount - 1)); _screenRevision += 1
+        case "d":
+            if _isOriginModeEnabled {
+                screenRow = min(scrollBottom, max(scrollTop, scrollTop + amount - 1))
+            } else {
+                screenRow = min(screenRows - 1, max(0, amount - 1))
+            }
+            _screenRevision += 1
+        case "g":
+            if param.isEmpty || (first == 0 && values.count == 1) {
+                tabStops.clear(at: min(max(0, screenColumn), max(0, screenColumns - 1)))
+                hasCustomTabStops = true
+            } else if first == 3 && values.count == 1 {
+                tabStops.clearAll()
+                hasCustomTabStops = true
+            }
+        case "I":
+            let steps = min(amount, max(1, screenColumns))
+            for _ in 0..<steps {
+                if let next = tabStops.nextStop(after: screenColumn, limit: screenColumns) {
+                    screenColumn = next
+                } else {
+                    screenColumn = max(0, screenColumns - 1)
+                    break
+                }
+            }
+            _screenRevision += 1
+        case "Z":
+            let steps = min(amount, max(1, screenColumns))
+            for _ in 0..<steps {
+                if let prev = tabStops.previousStop(before: screenColumn, limit: screenColumns) {
+                    screenColumn = prev
+                } else {
+                    screenColumn = 0
+                    break
+                }
+            }
+            _screenRevision += 1
         case "J":
             if first == 2 || first == 3 {
                 for row in grid.indices { eraseScreenCells(&grid[row], from: 0, through: screenColumns) }
@@ -1843,8 +2296,9 @@ public final class TerminalRingBuffer: @unchecked Sendable {
             let bottom = (values.count > 1 && values[1] > 0) ? values[1] : screenRows
             scrollTop = max(0, min(screenRows - 1, top - 1))
             scrollBottom = max(scrollTop, min(screenRows - 1, bottom - 1))
-            screenRow = 0
+            screenRow = _isOriginModeEnabled ? scrollTop : 0
             screenColumn = 0
+            _screenRevision += 1
         case "L":
             if screenRow >= scrollTop && screenRow <= scrollBottom {
                 let limit = min(amount, scrollBottom - screenRow + 1)
@@ -2062,6 +2516,34 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                 }
             } else {
                 cursorCol = 0
+            }
+        case "g": // Tabulation Clear (TBC)
+            if param.isEmpty || param == "0" {
+                tabStops.clear(at: min(max(0, cursorCol), max(0, screenColumns - 1)))
+                hasCustomTabStops = true
+            } else if param == "3" {
+                tabStops.clearAll()
+                hasCustomTabStops = true
+            }
+        case "I": // Cursor Horizontal Forward Tabulation (CHT)
+            let steps = min(max(1, Int(param) ?? 1), max(1, screenColumns))
+            for _ in 0..<steps {
+                if let next = tabStops.nextStop(after: cursorCol, limit: screenColumns) {
+                    cursorCol = next
+                } else {
+                    cursorCol = max(0, screenColumns - 1)
+                    break
+                }
+            }
+        case "Z": // Cursor Backward Tabulation (CBT)
+            let steps = min(max(1, Int(param) ?? 1), max(1, screenColumns))
+            for _ in 0..<steps {
+                if let prev = tabStops.previousStop(before: cursorCol, limit: screenColumns) {
+                    cursorCol = prev
+                } else {
+                    cursorCol = 0
+                    break
+                }
             }
         case "@": // Insert Character (ICH)
             _normalContentRevision += 1
@@ -2337,6 +2819,19 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         }
     }
 
+    private func softResetTerminalState() {
+        _isFocusReportingEnabled = false
+        _isAutoWrapEnabled = true
+        _isOriginModeEnabled = false
+        _isCursorHidden = false
+        _isApplicationCursorKeys = false
+        currentStyle = SGRStyle(foreground: nil, index: nil, bold: false)
+        savedScreenPosition = nil
+        scrollTop = 0
+        scrollBottom = max(0, screenRows - 1)
+        _screenRevision += 1
+    }
+
     private func resetTerminalState() {
         clearOccupiedSlotsLocked()
         head = 0; count = 0; _totalCommittedCount = 0; _minRewoundCommittedCount = nil
@@ -2353,6 +2848,12 @@ public final class TerminalRingBuffer: @unchecked Sendable {
         savedScreenPosition = nil
         _isCursorHidden = false; _isApplicationCursorKeys = false
         _isBracketedPasteEnabled = false; _mouseTrackingMode = 0; _isSGRMouseEnabled = false
+        _isFocusReportingEnabled = false
+        _isAutoWrapEnabled = true
+        _isOriginModeEnabled = false
+        tabStops.resetToEvery8(columns: screenColumns)
+        hasCustomTabStops = false
+        _windowTitle = nil
         primaryKittyKeyboard.reset()
         alternateKittyKeyboard.reset()
         _modifyOtherKeysMode = .disabled

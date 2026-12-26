@@ -2,6 +2,19 @@
 
 本项目的版本记录严格遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 与 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/) 规范。
 
+## [v1.39.2] - 2026-12-27 (Build 2026122701)
+
+### 🐞 问题修复 (Bug Fixes)
+- **紧急修复 iCloud / 多源自动同步 4 秒防抖反馈死循环与空载周期性 CPU/内存飙升 (`iCloudSyncManager`)**：
+  - **根因定位**：`performSmartMerge` 与 `performForceDownload` 在 `@MainActor` 上同步设置 `isApplyingRemoteChanges = true` 并调用 `replaceAllSessions` / `replaceAllTunnels` 等写回本地库后立即重置为 `false`；而 `observeStoreChanges()` 在 `objectWillChange.sink` 中通过 `Task { @MainActor in ... }` 将变更处理推迟至下一个 MainActor 调度周期，此时 `isApplyingRemoteChanges` 已恢复为 `false`，导致每次 Smart Merge 都错误触发新一轮 4 秒防抖同步，并无条件重刷 `cloud_vault.json` 与 7 份本地存储文件，形成永久 4 秒周期读写死循环（空载期间每 4 秒出现 30%–64% CPU 尖峰且 RSS 持续攀升至 ~280 MB）。同时 `SSHTunnelManager` 运行态属性变化或 `folder: nil` 与 `"常用会话"` 规范化差异也会触发无效推送。
+  - **双层防线修复**：
+    1. **第一层（同步锁即刻拦截）**：新增线程安全 `OSAllocatedUnfairLock<Bool>`（`applyingRemoteChangesLock`），在所有 `.sink` 回调中于派发异步 `Task` 之前**同步**校验并丢弃远端应用期间自发出的 `objectWillChange` 事件；
+    2. **第二层（内容摘要去重与幂等跳过）**：引入 `currentLocalSyncableDigest()` 与 `syncableRemotePayloadDigest(_:)` 并在 `sanitizeSessionForCloud` 统一规范默认分组；`handleObservedStoreChange` 对未改变任何同步字段的运行态事件/无差异写回直接忽略；`performSmartMerge` 与 `performForceDownload` 仅在实际存在差异时才写入远端 `cloud_vault.json` 与对应本地存储域。
+
+### 🧪 质量门禁与性能对比 (Verification & Benchmarks)
+- **新增防抖回环与冗余写盘专项回归测试 (`MultiSourceSyncAndReliabilityTests`, `TC-V392-SYNC-01 ~ 02`)**：纳入 `RG-19` 发布门禁，覆盖 Smart Merge 拉取远端会话与隧道后静置 `>4×` 防抖窗口零回环、相同载荷二次同步零远端写盘、`SSHTunnelManager` 运行态 `objectWillChange` 与无差异 `replaceAllSessions` 零推送，以及真实新增会话自动推送保持生效。
+- **全量自动化测试与发布门禁**：全量 XCTest（`ApexSSHTests` 896 项 + `ApexCoreTests` 193 项 = **1,089 项**，0 失败）、`RG-07 ~ RG-22` 与 8 大 Release 性能基准 (`FullPerformanceBenchmarkTests`, 8/8 通过) 全部 100% 绿色通过；Swift 6 严格并发模式零警告。
+
 ## [v1.39.1] - 2026-12-26 (Build 2026122604)
 
 ### 🐞 问题修复 (Bug Fixes)

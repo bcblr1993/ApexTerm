@@ -2,6 +2,37 @@
 
 本项目的版本记录严格遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 与 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/) 规范。
 
+## [v2.0.0] - 2026-12-27 (Build 2026122705)
+
+### ✨ 架构级渲染与交互全面重构 (Major Architecture Overhaul)
+- **全面重构动画与进度指示引擎（全工程零 `.repeatForever`、零 AppKit `ProgressView`）**：
+  - 将 `ApexMiniSpinner` 与 `ApexIndeterminateProgressBar` 彻底重写为纯 SwiftUI `TimelineView(.animation) + Canvas` 确定性绘制组件，并新增纯 SwiftUI `ApexLinearProgressBar`，替换全工程最后 11 处 AppKit `ProgressView`（涵盖 SFTP 登录加载、本地双栏、更新下载、ZMODEM、连接诊断、批量执行、隧道诊断与云同步差异预览）；
+  - 从底层彻底根除 macOS 27 上 `AnimatedRootSizeFeature` 捕获 `repeatForever` 动画导致的弹窗背景对角线遮罩闪烁、顶部工具栏胶囊偏移重叠与 `AppKitProgressView` 约束反转故障。
+- **macOS 26/27 原生工具栏与弹窗深度适配 (`MetricCapsuleView`, `SyncStatusTitlebarPill`, `WorkspaceView`, `ApexThemeModifier`, `UpdateSheetView`)**：
+  - 为顶部工具栏自定义胶囊启用 macOS 26+ `.sharedBackgroundVisibility(.hidden)`，彻底消除系统双层毛玻璃托盘冲突与 `CPU %` 胶囊偏移遮挡左侧「进程监视」图标的问题；
+  - 移除 `MetricCapsuleView` 外层 `TimelineView`，改为按采样时间戳驱动的单次 `.task(id:)` 过期检测，移除 Swift Charts 2 秒弹簧抖动；
+  - 移除 `ApexActionButton`、`MetricCapsuleView`、`SyncStatusTitlebarPill` 等处所有无 `value:` 作用域的 `.animation(_:body:)` 闭包及按钮/标签页竞态双动画；
+  - 为 `ApexStyle` 系统浅/深色模式改用动态 `NSColor(name:dynamicProvider:)`，切换系统外观即时刷新零闪烁；统一 `UpdateSheetView` 最小高度与满幅背景并消除隐藏 `⌘W` 按钮占满背景的问题。
+- **根场景观察解耦与登录/会话配置零闪烁 (`ApexTermApp`, `SessionEditModal`, `TerminalViewBridge`, `SFTPView`)**：
+  - 将 `UpdateManager.shared` 观察隔离至零尺寸 `UpdateSheetPresenterBridge`，启动后台检查更新不再引发主窗口 5 次整树重建；
+  - `SessionEditModal` 改为在 `init` 同步预填全部表单字段，并对异步钥匙串密码回填加装 `isHydratingInitialSecret` 与无动画事务保护，彻底消除打开主机编辑/克隆页的首帧空白闪烁与按钮跳动；
+  - 修复 `TerminalViewBridge` 空缓冲连接态每 550ms 全视图光标闪烁重绘；优化 `SFTPView` 切回窗口 5 秒防抖、取消整表 0.65 透明度闪烁并移除 AppKit `Table` 删除动画抖动；量化 `WorkspaceView` / 状态栏 / SFTP / 传输抽屉 `onGeometryChange` 防逐像素重绘。
+
+### 🐞 全量页面安全与功能缺陷修复 (All-Screens Bug Fixes)
+- **修复本地与远端 Zsh 终端提示符打印字面 `\033]133;B\007` 乱码 (`LocalTerminalSession`, `SessionStartupHelper`)**：将 Zsh `PS1` 钩子由双引号八进制转义改为 ANSI-C `$'\e]133;B\a'`，本地与远端 Zsh 提示符完全洁净且 OSC 133 命令块跟踪正常工作。
+- **补全 5 处应用锁（App Lock）子弹窗自动收起防线 (`SFTPView`, `LocalDualPaneView`, `QuickCommandBarView`, `SettingsView`, `CloudSyncSettingsView`)**：应用上锁时立即关闭快捷编辑器、远端日志追踪、文件属性、目录对比、审计日志、触发器、分享包导出/导入及云同步差异弹窗，杜绝敏感内容残留在锁屏层之上。
+- **修复 `KnownHostsSettingsView`「一键清理冲突项」仅删首条缺陷**：改用 `KnownHostsManager.removeEntries(matchingEndpoint:port:)` 原子批量清除同端点全部冲突指纹。
+- **全量页面交互与布局细节修复**：
+  - 修复本地终端状态栏与进程监视标题误显 `user@localhost:0`（现统一显示 `本机 Shell (user)`）；
+  - 为 `ProcessInspectorView` 补全底部「点击行查看完整命令」可复制详情条并优化监听端口列宽；
+  - 修复 `BatchOperationsSheet` 漂移聚类收起按钮失效及变量弹窗缺滚动容器、`QuickCommandBarView` 删空分类卡空白、`SSHKeyVaultSettingsView` 重开导出弹窗残留口令提示、`SSHTunnelModalView` 清理失败横幅误用绿色、`iCloudConflictDiffSheet` 错误态按钮仍可点、`CloudSyncSettingsView` SFTP 端口千分位逗号、`MenuBarQuickConnectView` 搜索回车直连、`LocalDualPaneView` 窄栏工具按钮裁切及 `TerminalTabItem.reconnectAll()` 未取消自动重连退避等问题。
+
+### 🧪 质量门禁与全量实机验证 (Verification & Benchmarks)
+- **全量自动化测试与性能基准 (`./scripts/test_vm_acceptance.sh`)**：全量 XCTest **1,109 项**（含 `V39QualityAuditRegressionTests` `TC-QA-01 ~ 16`，**0 失败**），`RG-08 ~ RG-22` 全部通过，Swift 6 严格并发模式 **0 警告**，8 大 Release 性能基准 8/8 通过。
+- **macOS 27 实机 12 页面多帧连拍 + 真实 Linux 服务器端到端验证**：
+  - 逐页实机验证欢迎页、更新弹窗、关于、快捷键、主机登录配置页、本地终端（验证无 `\033]133;B\007` 与无 `localhost:0`）、真实 Linux 服务器 SSH/SFTP/实时监控与工具栏、悬浮与停靠监控面板、进程监视全 4 页签、端口转发、命令面板、垂直分屏、批量运维、SFTP 双栏与目录对比及设置全 6 标签；
+  - 统一运行日志核验：`0` `CA commit` 告警、`0` `Publishing changes` 故障、`0` `AppKitProgressView` 故障、`0` 缺失 SF Symbol 故障、`0` 大属性告警。
+
 ## [v1.39.5] - 2026-12-27 (Build 2026122704)
 
 ### 🐞 问题修复 (Bug Fixes)

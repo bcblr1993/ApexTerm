@@ -1276,14 +1276,12 @@ public struct WorkspaceView: View {
                     Label("快捷命令", systemImage: isQuickCommandBarVisible ? "bolt.fill" : "bolt")
                 }
                 .toggleStyle(.button)
-                .controlSize(.small)
                 .help(isQuickCommandBarVisible ? "隐藏底部快捷命令栏 (⌘⇧B)" : "显示底部快捷命令栏 (⌘⇧B)")
 
                 Toggle(isOn: $isSFTPVisible) {
                     Label("文件面板", systemImage: isSFTPVisible ? "folder.fill" : "folder")
                 }
                 .toggleStyle(.button)
-                .controlSize(.small)
                 .help(isSFTPVisible ? "隐藏文件面板 (⌘⌥S)" : "显示文件面板 (⌘⌥S)")
             }
         }
@@ -2468,8 +2466,7 @@ private struct PaneContainerView: View {
                                             .progressViewStyle(.linear)
                                             .frame(minWidth: 160)
                                     } else {
-                                        ProgressView()
-                                            .progressViewStyle(.linear)
+                                        ApexIndeterminateProgressBar(tint: ApexStyle.accent, height: 5)
                                             .frame(minWidth: 160)
                                     }
                                 }

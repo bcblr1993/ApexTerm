@@ -456,12 +456,20 @@ public struct ApexMiniSpinner: View {
             Circle()
                 .trim(from: 0.08, to: 0.78)
                 .stroke(tint, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
-                .rotationEffect(.degrees(isSpinning ? 360 : 0))
+                // Leaf-scoped animation: strictly rotates this Circle without attaching
+                // a repeatForever animation to the enclosing sheet or toolbar transaction.
+                .animation(
+                    (!reduceMotion && isSpinning)
+                        ? .linear(duration: 0.85).repeatForever(autoreverses: false)
+                        : nil
+                ) { content in
+                    content.rotationEffect(.degrees(isSpinning ? 360 : 0))
+                }
         }
         .frame(width: size, height: size)
         .onAppear {
             guard !reduceMotion else { return }
-            withAnimation(.linear(duration: 0.85).repeatForever(autoreverses: false)) {
+            DispatchQueue.main.async {
                 isSpinning = true
             }
         }
@@ -479,7 +487,7 @@ public struct ApexIndeterminateProgressBar: View {
     public let height: CGFloat
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var phase: CGFloat = -0.35
+    @State private var isAnimating = false
 
     public init(tint: Color = ApexStyle.accent, height: CGFloat = 5) {
         self.tint = tint
@@ -490,6 +498,9 @@ public struct ApexIndeterminateProgressBar: View {
         GeometryReader { geo in
             let w = max(0, geo.size.width)
             let barW = max(24, w * 0.34)
+            let targetOffset = reduceMotion
+                ? max(0, (w - barW) * 0.5)
+                : (isAnimating ? 0.72 * w : -0.35 * w)
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(ApexStyle.primary.opacity(0.08))
@@ -500,20 +511,26 @@ public struct ApexIndeterminateProgressBar: View {
                 Capsule()
                     .fill(tint)
                     .frame(width: min(w, barW))
-                    .offset(x: reduceMotion ? max(0, (w - barW) * 0.5) : phase * w)
+                    // Leaf-scoped animation: isolates repeatForever strictly to the bar offset.
+                    .animation(
+                        (!reduceMotion && isAnimating)
+                            ? .easeInOut(duration: 1.15).repeatForever(autoreverses: true)
+                            : nil
+                    ) { content in
+                        content.offset(x: targetOffset)
+                    }
             }
             .clipShape(Capsule())
         }
         .frame(height: height)
         .onAppear {
             guard !reduceMotion else { return }
-            phase = -0.35
-            withAnimation(.easeInOut(duration: 1.15).repeatForever(autoreverses: true)) {
-                phase = 0.72
+            DispatchQueue.main.async {
+                isAnimating = true
             }
         }
         .onDisappear {
-            phase = -0.35
+            isAnimating = false
         }
     }
 }
@@ -629,6 +646,7 @@ private struct ApexThemeModifier: ViewModifier {
             .accentColor(ApexStyle.accent)
             .foregroundStyle(ApexStyle.primary)
             .background(ApexStyle.surface)
+            .presentationBackground(ApexStyle.surface)
             .onAppear { syncSystemColorSchemeIfNeeded(colorScheme) }
             .onChange(of: colorScheme) { _, newScheme in
                 syncSystemColorSchemeIfNeeded(newScheme)

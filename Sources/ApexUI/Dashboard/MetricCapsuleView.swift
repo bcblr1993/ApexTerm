@@ -50,8 +50,10 @@ public struct MetricCapsuleView: View {
         externalShowingDetail ?? $localShowingDetail
     }
 
+    private static let stalenessTimelineAnchor = Date(timeIntervalSinceReferenceDate: 0)
+
     public var body: some View {
-        TimelineView(.periodic(from: .now, by: 10)) { context in
+        TimelineView(.periodic(from: Self.stalenessTimelineAnchor, by: 10)) { context in
             capsule(at: context.date)
         }
     }
@@ -175,27 +177,30 @@ public struct MetricCapsuleView: View {
                     .font(.system(size: isPinned ? 10 : 9, weight: .semibold))
                     .foregroundColor(isPinned ? ApexStyle.accent : ApexStyle.secondary)
             }
-            .padding(.horizontal, compact ? 8 : 10)
-            .padding(.vertical, compact ? 3 : 4)
-            .background(
-                Capsule()
-                    .fill(
-                        isPinned
-                            ? ApexStyle.accent.opacity(isCapsuleHovered ? 0.18 : 0.12)
-                            : (isCapsuleHovered ? ApexStyle.subtleSurface : ApexStyle.subtleSurface.opacity(0.75))
+            .padding(.horizontal, compact ? 9 : 10)
+            .frame(height: compact ? 24 : nil)
+            .padding(.vertical, compact ? 0 : 4)
+            .animation(ApexStyle.hoverTransition) { content in
+                content
+                    .background(
+                        Capsule()
+                            .fill(
+                                isPinned
+                                    ? ApexStyle.accent.opacity(isCapsuleHovered ? 0.18 : 0.12)
+                                    : (isCapsuleHovered ? ApexStyle.subtleSurface : ApexStyle.subtleSurface.opacity(0.75))
+                            )
                     )
-            )
-            .overlay(
-                Capsule()
-                    .stroke(
-                        isPinned
-                            ? ApexStyle.accent.opacity(0.55)
-                            : (isCapsuleHovered ? ApexStyle.accent.opacity(0.5) : ApexStyle.border.opacity(0.6)),
-                        lineWidth: 0.75
+                    .overlay(
+                        Capsule()
+                            .stroke(
+                                isPinned
+                                    ? ApexStyle.accent.opacity(0.55)
+                                    : (isCapsuleHovered ? ApexStyle.accent.opacity(0.5) : ApexStyle.border.opacity(0.6)),
+                                lineWidth: 0.75
+                            )
                     )
-            )
-            .scaleEffect(isCapsuleHovered ? 1.02 : 1.0)
-            .animation(ApexStyle.springSnappy, value: isCapsuleHovered)
+            }
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .onHover { isCapsuleHovered = $0 }
@@ -423,10 +428,12 @@ public struct MetricDetailView: View {
         self.onDismiss = onDismiss
     }
 
+    private static let stalenessTimelineAnchor = Date(timeIntervalSinceReferenceDate: 0)
+
     public var body: some View {
         Group {
             if monitoringEnabled && connectionActive && latest != nil {
-                TimelineView(.periodic(from: .now, by: 10)) { context in
+                TimelineView(.periodic(from: Self.stalenessTimelineAnchor, by: 10)) { context in
                     details(at: context.date)
                 }
             } else {

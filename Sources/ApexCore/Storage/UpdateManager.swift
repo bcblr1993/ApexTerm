@@ -195,10 +195,10 @@ public final class UpdateManager: ObservableObject {
             status = .failed("更新由 App Store 管理，请在 App Store 查看。")
             return
         }
+        if shouldPrompt { isUpdateSheetPresented = true }
         guard !isChecking else { return }
         isChecking = true
         status = .checking
-        if shouldPrompt { isUpdateSheetPresented = true }
         lastCheckedDate = Date()
         
         guard let url = updateManifestURL else {

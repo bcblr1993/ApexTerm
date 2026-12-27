@@ -1,6 +1,7 @@
 import XCTest
 import Foundation
 import Combine
+import SwiftUI
 import os
 @testable import ApexCore
 @testable import ApexSSH
@@ -373,5 +374,100 @@ final class V39QualityAuditRegressionTests: XCTestCase {
         XCTAssertFalse(exitSnap.willRestoreSnapshot)
         XCTAssertTrue(exitSnap.isCleared)
         XCTAssertEqual(exitSnap.deltaLines, ["line1", "line2", "rewritten"])
+    }
+
+    // MARK: - TC-QA-11: Spinners & indeterminate bars never use global withAnimation(.repeatForever)
+
+    @MainActor
+    func testTC11_PureSwiftUISpinnersIsolateRepeatForeverFromGlobalTransactions() throws {
+        let stylePath = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/ApexUI/ApexStyle.swift")
+        let source = try String(contentsOf: stylePath, encoding: .utf8)
+
+        // Calling withAnimation(...repeatForever...) inside .onAppear poisons outer sheet and
+        // NSToolbarItemViewer layout transactions on macOS 27 (AnimatedRootSizeFeature sweep bug).
+        XCTAssertFalse(
+            source.contains("withAnimation(.linear(duration: 0.85).repeatForever"),
+            "ApexMiniSpinner must not use global withAnimation(.repeatForever); use leaf-scoped .animation(_:body:)"
+        )
+        XCTAssertFalse(
+            source.contains("withAnimation(.easeInOut(duration: 1.15).repeatForever"),
+            "ApexIndeterminateProgressBar must not use global withAnimation(.repeatForever); use leaf-scoped .animation(_:body:)"
+        )
+
+        // Verify both views host cleanly inside NSHostingView without AppKitProgressView
+        let spinnerHost = NSHostingView(rootView: ApexMiniSpinner(size: 16, lineWidth: 2, tint: .accentColor))
+        spinnerHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThanOrEqual(spinnerHost.fittingSize.width, 16)
+
+        let barHost = NSHostingView(rootView: ApexIndeterminateProgressBar(tint: .accentColor, height: 5).frame(width: 180))
+        barHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThanOrEqual(barHost.fittingSize.width, 180)
+    }
+
+    // MARK: - TC-QA-12: MetricCapsuleView TimelineView uses constant epoch anchor (never .now)
+
+    func testTC12_MetricCapsuleViewTimelineUsesConstantEpochAnchor() throws {
+        let path = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/ApexUI/Dashboard/MetricCapsuleView.swift")
+        let source = try String(contentsOf: path, encoding: .utf8)
+
+        // Passing `.now` inside `body` recreates PeriodicTimelineSchedule on every render,
+        // causing an infinite 57% CPU NSToolbarItemViewer relayout storm on macOS 27.
+        XCTAssertFalse(
+            source.contains(".periodic(from: .now"),
+            "TimelineView(.periodic) inside body must use a constant epoch anchor, never .now"
+        )
+    }
+
+    // MARK: - TC-QA-13: ApexThemeModifier fills native macOS 27 sheets edge-to-edge & UpdateSheetView has no AppKit indeterminate ProgressView
+
+    @MainActor
+    func testTC13_ThemePresentationBackgroundAndUpdateSheetLayoutIntegrity() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let styleSource = try String(contentsOf: root.appendingPathComponent("Sources/ApexUI/ApexStyle.swift"), encoding: .utf8)
+        XCTAssertTrue(
+            styleSource.contains(".presentationBackground(ApexStyle.surface)"),
+            "ApexThemeModifier must apply .presentationBackground(ApexStyle.surface) so macOS 27 sheets fill edge-to-edge without white edge gaps"
+        )
+
+        let updateSource = try String(contentsOf: root.appendingPathComponent("Sources/ApexUI/About/UpdateSheetView.swift"), encoding: .utf8)
+        XCTAssertFalse(
+            updateSource.contains("ProgressView()\n                        .progressViewStyle(.linear)"),
+            "UpdateSheetView must use ApexIndeterminateProgressBar instead of indeterminate linear ProgressView"
+        )
+
+        let host = NSHostingView(rootView: UpdateSheetView().apexTheme())
+        host.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThanOrEqual(host.fittingSize.width, 420)
+    }
+
+    // MARK: - TC-QA-14: Toolbar toggles and capsules avoid mismatched small controls and hover scale clipping
+
+    func testTC14_ToolbarControlsAvoidSmallToggleMismatchAndScaleClipping() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let syncSource = try String(contentsOf: root.appendingPathComponent("Sources/ApexUI/Workspace/SyncStatusTitlebarPill.swift"), encoding: .utf8)
+        XCTAssertFalse(
+            syncSource.contains(".animation(ApexStyle.springSnappy, value: syncManager.showSuccessPulse)"),
+            "SyncStatusTitlebarPill must not attach outer layout spring animation inside NSToolbarItemViewer"
+        )
+
+        let capsuleSource = try String(contentsOf: root.appendingPathComponent("Sources/ApexUI/Dashboard/MetricCapsuleView.swift"), encoding: .utf8)
+        XCTAssertFalse(
+            capsuleSource.contains(".scaleEffect(isCapsuleHovered ? 1.02 : 1.0)"),
+            "MetricCapsuleView must not scaleEffect-expand inside NSToolbarItemViewer where it clips and triggers toolbar relayouts"
+        )
     }
 }

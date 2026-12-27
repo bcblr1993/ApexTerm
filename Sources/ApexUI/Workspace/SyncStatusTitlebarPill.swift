@@ -76,25 +76,25 @@ public struct SyncStatusTitlebarPill: View {
                 }
             }
             .foregroundStyle(pillForegroundColor)
-            .padding(.horizontal, pillText == nil ? 7 : 8)
-            .frame(height: 22)
-            .background(
-                Capsule()
-                    .fill(pillBackgroundColor)
-            )
-            .overlay(
-                Capsule()
-                    .stroke(pillBorderColor, lineWidth: 0.75)
-            )
+            .padding(.horizontal, pillText == nil ? 7 : 9)
+            .frame(height: 24)
+            .animation(ApexStyle.hoverTransition) { content in
+                content
+                    .background(
+                        Capsule()
+                            .fill(pillBackgroundColor)
+                    )
+                    .overlay(
+                        Capsule()
+                            .stroke(pillBorderColor, lineWidth: 0.75)
+                    )
+            }
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .onHover { hovering in
-            withAnimation(ApexStyle.hoverTransition) {
-                isHovered = hovering
-            }
+            isHovered = hovering
         }
-        .animation(ApexStyle.springSnappy, value: syncManager.showSuccessPulse)
         .help(tooltipText)
         .accessibilityLabel(accessibilityLabelText)
         .accessibilityIdentifier("titlebar.syncStatusPill")

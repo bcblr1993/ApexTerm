@@ -27,7 +27,7 @@ public enum iCloudSyncError: LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .cloudUnavailable(let msg):
-            return "iCloud 存储不可用：\(msg)"
+            return "云同步存储不可用：\(msg)"
         case .cloudDownloadingPlaceholder(let msg):
             return "iCloud 数据正在下载：\(msg)"
         case .payloadCorrupted(let msg):

@@ -13,8 +13,9 @@ public struct UpdateSheetView: View {
     public var body: some View {
         VStack(spacing: 0) {
             contentView
+                .frame(maxWidth: .infinity)
         }
-        .background(ApexStyle.surface)
+        .frame(width: 440)
         .onExitCommand {
             dismiss()
         }
@@ -104,7 +105,6 @@ public struct UpdateSheetView: View {
             .padding(.top, 8)
         }
         .padding(24)
-        .frame(width: 420)
     }
     
     // MARK: - Checking View
@@ -129,7 +129,6 @@ public struct UpdateSheetView: View {
             .padding(.top, 8)
         }
         .padding(24)
-        .frame(width: 420)
         .frame(minHeight: 180)
     }
     
@@ -204,7 +203,6 @@ public struct UpdateSheetView: View {
             }
         }
         .padding(24)
-        .frame(width: 420)
     }
     
     // MARK: - Downloading View
@@ -235,8 +233,7 @@ public struct UpdateSheetView: View {
                     ProgressView(value: min(1.0, max(0.0, progress)))
                         .progressViewStyle(.linear)
                 } else {
-                    ProgressView()
-                        .progressViewStyle(.linear)
+                    ApexIndeterminateProgressBar(tint: ApexStyle.accent, height: 5)
                 }
                 
                 HStack {
@@ -272,7 +269,6 @@ public struct UpdateSheetView: View {
             }
         }
         .padding(24)
-        .frame(width: 420)
     }
     
     // MARK: - Preparing View
@@ -286,7 +282,6 @@ public struct UpdateSheetView: View {
                 .foregroundColor(ApexStyle.secondary)
         }
         .padding(24)
-        .frame(width: 420)
         .frame(minHeight: 160)
     }
     
@@ -335,7 +330,6 @@ public struct UpdateSheetView: View {
             .padding(.top, 8)
         }
         .padding(24)
-        .frame(width: 420)
     }
     
     // MARK: - Up-to-Date View
@@ -356,7 +350,6 @@ public struct UpdateSheetView: View {
                 .padding(.horizontal, 10)
             
             HStack(spacing: ApexStyle.s2) {
-                Spacer()
                 ApexActionButton(
                     L10n.closeWindow,
                     tint: ApexStyle.accent,
@@ -370,7 +363,6 @@ public struct UpdateSheetView: View {
             .padding(.top, 6)
         }
         .padding(24)
-        .frame(width: 420)
     }
     
     // MARK: - Failed View
@@ -446,7 +438,6 @@ public struct UpdateSheetView: View {
             .padding(.top, 8)
         }
         .padding(24)
-        .frame(width: 420)
     }
 
     @MainActor

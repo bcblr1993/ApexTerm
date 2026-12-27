@@ -2585,8 +2585,9 @@ public final class NativeTerminalView: NSTextView {
                         self.setNeedsDisplay(old.insetBy(dx: -4, dy: -4))
                     }
                     self.setNeedsDisplay(rect.insetBy(dx: -4, dy: -4))
-                } else {
-                    self.needsDisplay = true
+                } else if let old = self.lastRenderedCursorRect {
+                    // Empty or transitional terminal buffer: avoid repainting the entire view every 550ms
+                    self.setNeedsDisplay(old.insetBy(dx: -4, dy: -4))
                 }
             }
         }

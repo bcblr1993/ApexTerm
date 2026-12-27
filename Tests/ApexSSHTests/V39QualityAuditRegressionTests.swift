@@ -387,18 +387,18 @@ final class V39QualityAuditRegressionTests: XCTestCase {
             .appendingPathComponent("Sources/ApexUI/ApexStyle.swift")
         let source = try String(contentsOf: stylePath, encoding: .utf8)
 
-        // Calling withAnimation(...repeatForever...) inside .onAppear poisons outer sheet and
-        // NSToolbarItemViewer layout transactions on macOS 27 (AnimatedRootSizeFeature sweep bug).
+        // Calling withAnimation(...repeatForever...) or .animation(...repeatForever) inside sheets/toolbars
+        // poisons outer sheet and NSToolbarItemViewer layout transactions on macOS 27 (AnimatedRootSizeFeature).
         XCTAssertFalse(
-            source.contains("withAnimation(.linear(duration: 0.85).repeatForever"),
-            "ApexMiniSpinner must not use global withAnimation(.repeatForever); use leaf-scoped .animation(_:body:)"
+            source.contains(".repeatForever"),
+            "ApexStyle pure-SwiftUI spinners must never use .repeatForever; use TimelineView(.animation) + Canvas"
         )
         XCTAssertFalse(
-            source.contains("withAnimation(.easeInOut(duration: 1.15).repeatForever"),
-            "ApexIndeterminateProgressBar must not use global withAnimation(.repeatForever); use leaf-scoped .animation(_:body:)"
+            source.contains(".animation(ApexStyle.springSnappy) { content in"),
+            "ApexActionButton must not use unscoped .animation(_:body:) closure which animates layout transitions"
         )
 
-        // Verify both views host cleanly inside NSHostingView without AppKitProgressView
+        // Verify pure-SwiftUI spinners and progress bars host cleanly inside NSHostingView without AppKitProgressView
         let spinnerHost = NSHostingView(rootView: ApexMiniSpinner(size: 16, lineWidth: 2, tint: .accentColor))
         spinnerHost.layoutSubtreeIfNeeded()
         XCTAssertGreaterThanOrEqual(spinnerHost.fittingSize.width, 16)
@@ -406,9 +406,13 @@ final class V39QualityAuditRegressionTests: XCTestCase {
         let barHost = NSHostingView(rootView: ApexIndeterminateProgressBar(tint: .accentColor, height: 5).frame(width: 180))
         barHost.layoutSubtreeIfNeeded()
         XCTAssertGreaterThanOrEqual(barHost.fittingSize.width, 180)
+
+        let linearHost = NSHostingView(rootView: ApexLinearProgressBar(value: 0.65, tint: .accentColor, height: 5).frame(width: 180))
+        linearHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThanOrEqual(linearHost.fittingSize.width, 180)
     }
 
-    // MARK: - TC-QA-12: MetricCapsuleView TimelineView uses constant epoch anchor (never .now)
+    // MARK: - TC-QA-12: MetricCapsuleView never uses TimelineView(.periodic(from: .now)) or toolbar Capsule animations
 
     func testTC12_MetricCapsuleViewTimelineUsesConstantEpochAnchor() throws {
         let path = URL(fileURLWithPath: #filePath)
@@ -422,11 +426,19 @@ final class V39QualityAuditRegressionTests: XCTestCase {
         // causing an infinite 57% CPU NSToolbarItemViewer relayout storm on macOS 27.
         XCTAssertFalse(
             source.contains(".periodic(from: .now"),
-            "TimelineView(.periodic) inside body must use a constant epoch anchor, never .now"
+            "TimelineView(.periodic) inside body must never use .now"
+        )
+        XCTAssertFalse(
+            source.contains(".animation(ApexStyle.hoverTransition) { content in"),
+            "MetricCapsuleView must not wrap Capsule() background/overlay in unscoped .animation(_:body:)"
+        )
+        XCTAssertFalse(
+            source.contains(".animation(ApexStyle.springSmooth, value: latest?.timestamp)"),
+            "MetricDetailView Swift Charts must not spring-wobble every 2s on metric updates"
         )
     }
 
-    // MARK: - TC-QA-13: ApexThemeModifier fills native macOS 27 sheets edge-to-edge & UpdateSheetView has no AppKit indeterminate ProgressView
+    // MARK: - TC-QA-13: ApexThemeModifier fills native macOS 27 sheets edge-to-edge & zero AppKit ProgressView across entire UI
 
     @MainActor
     func testTC13_ThemePresentationBackgroundAndUpdateSheetLayoutIntegrity() throws {
@@ -440,18 +452,31 @@ final class V39QualityAuditRegressionTests: XCTestCase {
             "ApexThemeModifier must apply .presentationBackground(ApexStyle.surface) so macOS 27 sheets fill edge-to-edge without white edge gaps"
         )
 
-        let updateSource = try String(contentsOf: root.appendingPathComponent("Sources/ApexUI/About/UpdateSheetView.swift"), encoding: .utf8)
-        XCTAssertFalse(
-            updateSource.contains("ProgressView()\n                        .progressViewStyle(.linear)"),
-            "UpdateSheetView must use ApexIndeterminateProgressBar instead of indeterminate linear ProgressView"
-        )
+        // Verify ZERO AppKit ProgressView(...) calls remain anywhere in Sources/ApexUI or Sources/ApexTerm
+        let fm = FileManager.default
+        for subdir in ["Sources/ApexUI", "Sources/ApexTerm"] {
+            let dirURL = root.appendingPathComponent(subdir)
+            if let enumerator = fm.enumerator(at: dirURL, includingPropertiesForKeys: nil) {
+                for case let fileURL as URL in enumerator where fileURL.pathExtension == "swift" {
+                    let text = try String(contentsOf: fileURL, encoding: .utf8)
+                    XCTAssertFalse(
+                        text.contains("ProgressView("),
+                        "\(fileURL.lastPathComponent) must use pure-SwiftUI ApexMiniSpinner / ApexIndeterminateProgressBar / ApexLinearProgressBar instead of AppKit ProgressView("
+                    )
+                    XCTAssertFalse(
+                        text.contains(".repeatForever"),
+                        "\(fileURL.lastPathComponent) must not use .repeatForever (causes macOS 27 AnimatedRootSizeFeature sweeps)"
+                    )
+                }
+            }
+        }
 
         let host = NSHostingView(rootView: UpdateSheetView().apexTheme())
         host.layoutSubtreeIfNeeded()
-        XCTAssertGreaterThanOrEqual(host.fittingSize.width, 420)
+        XCTAssertGreaterThanOrEqual(host.fittingSize.width, 440)
     }
 
-    // MARK: - TC-QA-14: Toolbar toggles and capsules avoid mismatched small controls and hover scale clipping
+    // MARK: - TC-QA-14: Toolbar controls, root UpdateManager isolation, & KnownHosts atomic bulk cleanup
 
     func testTC14_ToolbarControlsAvoidSmallToggleMismatchAndScaleClipping() throws {
         let root = URL(fileURLWithPath: #filePath)
@@ -463,11 +488,74 @@ final class V39QualityAuditRegressionTests: XCTestCase {
             syncSource.contains(".animation(ApexStyle.springSnappy, value: syncManager.showSuccessPulse)"),
             "SyncStatusTitlebarPill must not attach outer layout spring animation inside NSToolbarItemViewer"
         )
+        XCTAssertFalse(
+            syncSource.contains(".animation(ApexStyle.hoverTransition) { content in"),
+            "SyncStatusTitlebarPill must not wrap Capsule() in unscoped .animation(_:body:)"
+        )
 
         let capsuleSource = try String(contentsOf: root.appendingPathComponent("Sources/ApexUI/Dashboard/MetricCapsuleView.swift"), encoding: .utf8)
         XCTAssertFalse(
             capsuleSource.contains(".scaleEffect(isCapsuleHovered ? 1.02 : 1.0)"),
             "MetricCapsuleView must not scaleEffect-expand inside NSToolbarItemViewer where it clips and triggers toolbar relayouts"
         )
+
+        let appSource = try String(contentsOf: root.appendingPathComponent("Sources/ApexTerm/ApexTermApp.swift"), encoding: .utf8)
+        XCTAssertTrue(
+            appSource.contains("struct UpdateSheetPresenterBridge"),
+            "ApexTermApp must isolate UpdateManager.shared observation inside UpdateSheetPresenterBridge"
+        )
+    }
+
+    // MARK: - TC-QA-15: KnownHosts bulk conflict removal removes ALL conflicting entries atomically
+
+    func testTC15_KnownHostsBulkConflictRemovalDeletesAllConflictingEntriesAtomically() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("qa-kh-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let knownHostsURL = dir.appendingPathComponent("known_hosts")
+        let keyA = "AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataOneForTestingOnly1234567890"
+        let keyB = "AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyDataTwoForTestingOnly0987654321"
+        let keySafe = "AAAAC3NzaC1lZDI1NTE5AAAAIMockKeySafeHostTestingOnly555555555"
+        let content = """
+        198.51.100.10 ssh-ed25519 \(keyA)
+        198.51.100.10 ssh-ed25519 \(keyB)
+        203.0.113.20 ssh-ed25519 \(keySafe)
+        """
+        try content.write(to: knownHostsURL, atomically: true, encoding: .utf8)
+
+        let manager = KnownHostsManager(fileURL: knownHostsURL)
+        manager.reload()
+        XCTAssertEqual(manager.conflicts.count, 1)
+        XCTAssertEqual(manager.conflicts.first?.conflictingEntries.count, 2)
+
+        let removed = try manager.removeEntries(matchingEndpoint: "198.51.100.10", port: 22)
+        XCTAssertEqual(removed, 2)
+        XCTAssertTrue(manager.conflicts.isEmpty)
+        XCTAssertEqual(manager.entries.count, 1)
+        XCTAssertEqual(manager.entries.first?.displayHostTitle, "203.0.113.20")
+    }
+
+    // MARK: - TC-QA-16: Zsh OSC 133;B prompt hook uses ANSI-C $'\e]133;B\a' instead of literal \033
+
+    func testTC16_ZshPromptIntegrationUsesANSICQuotingNotLiteralOctalEscapes() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+
+        let startupSource = try String(contentsOf: root.appendingPathComponent("Sources/ApexCore/Models/SessionStartupHelper.swift"), encoding: .utf8)
+        XCTAssertFalse(
+            startupSource.contains(#"%{\033]133;B\007%}"#),
+            "Zsh PS1 does not expand octal \\033 in double quotes; must use ANSI-C $'\\e]133;B\\a'"
+        )
+        XCTAssertTrue(startupSource.contains(#"%{"$'\e]133;B\a'"%}"#))
+
+        let localSource = try String(contentsOf: root.appendingPathComponent("Sources/ApexSSH/LocalTerminalSession.swift"), encoding: .utf8)
+        XCTAssertFalse(
+            localSource.contains(#"%{\033]133;B\007%}"#),
+            "Local Zsh .zshrc wrapper must use ANSI-C $'\\e]133;B\\a' so literal \\033]133;B\\007 never prints in prompt"
+        )
+        XCTAssertTrue(localSource.contains(#"%{"$'\e]133;B\a'"%}"#))
     }
 }

@@ -942,8 +942,7 @@ public struct BatchOperationsSheet: View {
                     .accessibilityLabel("筛选主机执行状态")
                 }
 
-                ProgressView(value: manager.overallProgress)
-                    .progressViewStyle(.linear)
+                ApexLinearProgressBar(value: manager.overallProgress, tint: ApexStyle.accent, height: 5)
                     .frame(width: 72)
                     .accessibilityLabel("批量任务总进度")
             }
@@ -1082,6 +1081,7 @@ public struct BatchOperationsSheet: View {
                 ) {
                     if isExpanded {
                         expandedClusterIDs.remove(cluster.id)
+                        selectedDiffHostIDByCluster.removeValue(forKey: cluster.id)
                     } else {
                         expandedClusterIDs.insert(cluster.id)
                     }
@@ -1244,8 +1244,7 @@ public struct BatchOperationsSheet: View {
                 Spacer(minLength: 6)
 
                 if item.status == .running {
-                    ProgressView(value: item.progress)
-                        .progressViewStyle(.linear)
+                    ApexLinearProgressBar(value: item.progress, tint: ApexStyle.accent, height: 5)
                         .frame(width: 72)
                 }
 
@@ -1472,18 +1471,23 @@ public struct BatchOperationsSheet: View {
         return VStack(alignment: .leading, spacing: ApexStyle.s3) {
             Text("填写命令模板变量")
                 .font(.headline)
-            ForEach(vars, id: \.self) { varName in
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("{{\(varName)}}")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundColor(ApexStyle.accent)
-                    TextField("请输入 \(varName)", text: Binding(
-                        get: { templateVariables[varName] ?? "" },
-                        set: { templateVariables[varName] = $0 }
-                    ))
-                    .textFieldStyle(.roundedBorder)
+            ScrollView {
+                VStack(alignment: .leading, spacing: ApexStyle.s2) {
+                    ForEach(vars, id: \.self) { varName in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("{{\(varName)}}")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundColor(ApexStyle.accent)
+                            TextField("请输入 \(varName)", text: Binding(
+                                get: { templateVariables[varName] ?? "" },
+                                set: { templateVariables[varName] = $0 }
+                            ))
+                            .textFieldStyle(.roundedBorder)
+                        }
+                    }
                 }
             }
+            .frame(maxHeight: 280)
             VStack(alignment: .leading, spacing: 3) {
                 Text("插值预览")
                     .font(.caption2.weight(.semibold))

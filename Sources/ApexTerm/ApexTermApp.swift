@@ -317,12 +317,33 @@ private final class ApexTermAppDelegate: NSObject, NSApplicationDelegate, UNUser
     }
 }
 
+/// Zero-size bridge isolating `UpdateManager.shared` observation from root `ApexTermApp`,
+/// so startup/background update status transitions never rebuild the entire main WindowGroup.
+private struct UpdateSheetPresenterBridge: View {
+    @ObservedObject private var updateManager = UpdateManager.shared
+    let onSheetPresented: () -> Void
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .sheet(isPresented: $updateManager.isUpdateSheetPresented) {
+                UpdateSheetView().apexTheme()
+            }
+            .onChange(of: updateManager.isUpdateSheetPresented) { _, isPresented in
+                if isPresented {
+                    onSheetPresented()
+                }
+            }
+    }
+}
+
 @main
 struct ApexTermApp: App {
     @NSApplicationDelegateAdaptor(ApexTermAppDelegate.self) private var appDelegate
     @Environment(\.openWindow) private var openWindow
     @StateObject private var sessionStore = SessionStore.shared
-    @ObservedObject private var updateManager = UpdateManager.shared
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var lockManager = AppLockManager.shared
     
@@ -424,6 +445,11 @@ struct ApexTermApp: App {
                 ZStack {
                     WindowStateView()
                     SettingsOpenerBridge()
+                    UpdateSheetPresenterBridge {
+                        if isAboutPresented {
+                            isAboutPresented = false
+                        }
+                    }
                 }
                 .frame(width: 0, height: 0)
             }
@@ -435,9 +461,6 @@ struct ApexTermApp: App {
             .sheet(isPresented: $isShortcutsPresented) {
                 ShortcutsSheetView().apexTheme()
             }
-            .sheet(isPresented: $updateManager.isUpdateSheetPresented) {
-                UpdateSheetView().apexTheme()
-            }
             .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("OpenAboutModal"))) { _ in
                 guard !lockManager.isLocked else { return }
                 isAboutPresented = true
@@ -445,11 +468,6 @@ struct ApexTermApp: App {
             .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("OpenShortcutsModal"))) { _ in
                 guard !lockManager.isLocked else { return }
                 isShortcutsPresented = true
-            }
-            .onChange(of: updateManager.isUpdateSheetPresented) { _, isPresented in
-                if isPresented && isAboutPresented {
-                    isAboutPresented = false
-                }
             }
             .onChange(of: sessionStore.sessions) { _, updatedSessions in
                 WorkspaceView.syncActiveTabs(activeTabs, with: updatedSessions)
@@ -486,11 +504,8 @@ struct ApexTermApp: App {
                 restoreWorkspaceOnLaunchIfNeeded()
             }
             .task {
-                SSHControlMasterPool.isPoolEnabled = settings.controlMasterPoolEnabled
-                wireLifecycleHandlers()
-                restoreWorkspaceOnLaunchIfNeeded()
-                if updateManager.distributionChannel == .direct && settings.checkForUpdatesOnLaunch && ProcessInfo.processInfo.environment["APEX_UI_TEST_REOPEN"] != "1" {
-                    await updateManager.checkForUpdates(manual: false)
+                if UpdateManager.shared.distributionChannel == .direct && settings.checkForUpdatesOnLaunch && ProcessInfo.processInfo.environment["APEX_UI_TEST_REOPEN"] != "1" {
+                    await UpdateManager.shared.checkForUpdates(manual: false)
                 }
             }
         }
@@ -557,11 +572,11 @@ struct ApexTermApp: App {
                 
                 Button(L10n.menuCheckUpdates) {
                     guard !lockManager.isLocked else { return }
-                    if updateManager.distributionChannel == .appStore {
+                    if UpdateManager.shared.distributionChannel == .appStore {
                         NSWorkspace.shared.open(DistributionChannel.appStoreURL)
                     } else {
                         Task {
-                            await updateManager.checkForUpdates(manual: true)
+                            await UpdateManager.shared.checkForUpdates(manual: true)
                         }
                     }
                 }
@@ -953,7 +968,7 @@ struct ApexTermApp: App {
     private func dismissAppLevelSheetsForLock() {
         isAboutPresented = false
         isShortcutsPresented = false
-        updateManager.isUpdateSheetPresented = false
+        UpdateManager.shared.isUpdateSheetPresented = false
     }
 
     private func performBeforeTerminateCleanup() {

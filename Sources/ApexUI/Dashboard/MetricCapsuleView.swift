@@ -9,6 +9,7 @@ public struct MetricCapsuleView: View {
     @ObservedObject public var historyStore: ObservableMetricsHistory
     @State private var localShowingDetail = false
     @State private var isCapsuleHovered = false
+    @State private var isMetricStale = false
     private let externalShowingDetail: Binding<Bool>?
     private let compact: Bool
     private let monitoringEnabled: Bool
@@ -50,16 +51,23 @@ public struct MetricCapsuleView: View {
         externalShowingDetail ?? $localShowingDetail
     }
 
-    private static let stalenessTimelineAnchor = Date(timeIntervalSinceReferenceDate: 0)
-
     public var body: some View {
-        TimelineView(.periodic(from: Self.stalenessTimelineAnchor, by: 10)) { context in
-            capsule(at: context.date)
-        }
+        capsule(isStale: isMetricStale)
+            .task(id: latest?.timestamp) {
+                isMetricStale = false
+                guard let ts = latest?.timestamp else { return }
+                let remaining = max(0, 30.0 - Date().timeIntervalSince(ts))
+                if remaining > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+                }
+                guard !Task.isCancelled else { return }
+                if let currentTS = latest?.timestamp, Date().timeIntervalSince(currentTS) > 30 {
+                    isMetricStale = true
+                }
+            }
     }
 
-    private func capsule(at date: Date) -> some View {
-        let isStale = latest.map { date.timeIntervalSince($0.timestamp) > 30 } ?? false
+    private func capsule(isStale: Bool) -> some View {
         return Button(action: {
             withAnimation(ApexStyle.springSnappy) {
                 if let onToggleDetail {
@@ -178,31 +186,30 @@ public struct MetricCapsuleView: View {
                     .foregroundColor(isPinned ? ApexStyle.accent : ApexStyle.secondary)
             }
             .padding(.horizontal, compact ? 9 : 10)
-            .frame(height: compact ? 24 : nil)
+            .frame(minWidth: compact ? 74 : nil, minHeight: compact ? 24 : nil, maxHeight: compact ? 24 : nil)
             .padding(.vertical, compact ? 0 : 4)
-            .animation(ApexStyle.hoverTransition) { content in
-                content
-                    .background(
-                        Capsule()
-                            .fill(
-                                isPinned
-                                    ? ApexStyle.accent.opacity(isCapsuleHovered ? 0.18 : 0.12)
-                                    : (isCapsuleHovered ? ApexStyle.subtleSurface : ApexStyle.subtleSurface.opacity(0.75))
-                            )
+            .background(
+                Capsule()
+                    .fill(
+                        isPinned
+                            ? ApexStyle.accent.opacity(isCapsuleHovered ? 0.18 : 0.12)
+                            : (isCapsuleHovered ? ApexStyle.subtleSurface : ApexStyle.subtleSurface.opacity(0.75))
                     )
-                    .overlay(
-                        Capsule()
-                            .stroke(
-                                isPinned
-                                    ? ApexStyle.accent.opacity(0.55)
-                                    : (isCapsuleHovered ? ApexStyle.accent.opacity(0.5) : ApexStyle.border.opacity(0.6)),
-                                lineWidth: 0.75
-                            )
+            )
+            .overlay(
+                Capsule()
+                    .stroke(
+                        isPinned
+                            ? ApexStyle.accent.opacity(0.55)
+                            : (isCapsuleHovered ? ApexStyle.accent.opacity(0.5) : ApexStyle.border.opacity(0.6)),
+                        lineWidth: 0.75
                     )
-            }
+            )
             .contentShape(Capsule())
+            .fixedSize()
         }
         .buttonStyle(.plain)
+        .transaction { $0.animation = nil }
         .onHover { isCapsuleHovered = $0 }
         .contextMenu {
             MetricCapsuleFieldMenuContent(settings: themeSettings)
@@ -339,9 +346,9 @@ private struct ApexMetricProgressBar: View {
                         )
                         .frame(width: min(fullWidth, fillWidth))
                         .shadow(color: tint.opacity(0.25), radius: 2, x: 0, y: 0)
+                        .animation(.easeOut(duration: 0.2), value: clampedFraction)
                 }
             }
-            .animation(ApexStyle.springSmooth, value: clampedFraction)
         }
         .frame(height: 6)
     }
@@ -428,22 +435,12 @@ public struct MetricDetailView: View {
         self.onDismiss = onDismiss
     }
 
-    private static let stalenessTimelineAnchor = Date(timeIntervalSinceReferenceDate: 0)
-
     public var body: some View {
-        Group {
-            if monitoringEnabled && connectionActive && latest != nil {
-                TimelineView(.periodic(from: Self.stalenessTimelineAnchor, by: 10)) { context in
-                    details(at: context.date)
-                }
-            } else {
-                details(at: Date())
+        details(at: Date())
+            .onDisappear {
+                copyFeedbackTask?.cancel()
+                copyFeedbackTask = nil
             }
-        }
-        .onDisappear {
-            copyFeedbackTask?.cancel()
-            copyFeedbackTask = nil
-        }
     }
 
     @ViewBuilder
@@ -675,7 +672,7 @@ public struct MetricDetailView: View {
                         .chartXAxis(.hidden)
                         .chartLegend(.hidden)
                         .frame(height: 62)
-                        .animation(ApexStyle.springSmooth, value: latest?.timestamp)
+                        .transaction { $0.animation = nil }
                         .accessibilityIdentifier("metrics.network.chart")
                     }
                 }
@@ -792,7 +789,7 @@ public struct MetricDetailView: View {
                         .chartForegroundStyleScale(["CPU": ApexStyle.accent, "内存": ApexStyle.success, "交换": ApexStyle.warning])
                         .chartLegend(.hidden)
                         .frame(height: 82)
-                        .animation(ApexStyle.springSmooth, value: latest?.timestamp)
+                        .transaction { $0.animation = nil }
                         .accessibilityIdentifier("metrics.history.chart")
                     }
                     .padding(.horizontal, 8)

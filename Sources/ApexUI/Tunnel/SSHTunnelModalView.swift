@@ -716,13 +716,15 @@ private struct TunnelDiagnosticsSheet: View {
             Divider()
 
             if let statusBanner {
+                let isErr = statusBanner.hasPrefix("清理失败")
+                let bannerTint = isErr ? ApexStyle.error : ApexStyle.success
                 Text(statusBanner)
                     .font(.caption)
-                    .foregroundColor(ApexStyle.success)
+                    .foregroundColor(bannerTint)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(ApexStyle.success.opacity(0.12), in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
+                    .background(bannerTint.opacity(0.12), in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
             }
 
             if let report {
@@ -783,10 +785,12 @@ private struct TunnelDiagnosticsSheet: View {
                     .foregroundColor(ApexStyle.error)
                 Spacer()
             } else {
-                VStack {
+                VStack(spacing: 8) {
                     Spacer()
-                    ProgressView("正在检查本地端口与跳板链路...")
-                        .controlSize(.regular)
+                    ApexMiniSpinner(size: 18, lineWidth: 2, tint: ApexStyle.accent)
+                    Text("正在检查本地端口与跳板链路...")
+                        .font(.caption)
+                        .foregroundStyle(ApexStyle.secondary)
                     Spacer()
                 }
                 .frame(maxWidth: .infinity)
@@ -798,10 +802,12 @@ private struct TunnelDiagnosticsSheet: View {
                 ApexActionButton("完成", tint: ApexStyle.accent, size: .regular, isProminent: true) {
                     dismiss()
                 }
+                .keyboardShortcut(.cancelAction)
             }
         }
         .padding(ApexStyle.s4)
-        .frame(width: 560, height: 420)
+        .frame(minWidth: 520, idealWidth: 560, maxWidth: 680, minHeight: 360, idealHeight: 420, maxHeight: 580)
+        .onExitCommand { dismiss() }
         .onAppear {
             runDiagnostics()
         }

@@ -52,6 +52,7 @@ public struct SessionEditModal: View {
     @State private var saveError: String?
     @State private var isSaving: Bool = false
     @State private var isTestingConnection: Bool = false
+    @State private var isHydratingInitialSecret: Bool = false
     @State private var testAttemptId: UUID = UUID()
     @State private var testResult: SSHTestConnectionResult?
     @State private var cachedCertificateInfo = SSHCertificateInfo(isValid: false, keyType: nil, comment: nil)
@@ -379,6 +380,72 @@ public struct SessionEditModal: View {
         self.isCloning = isCloning
         self.initialFolder = initialFolder
         self.onSave = onSave
+
+        // Pre-populate synchronous fields in init so the sheet renders populated on frame 1
+        // with zero empty-to-filled flash or disabled-to-enabled button jump.
+        if let s = session {
+            _name = State(initialValue: Self.initialDisplayName(for: s, isCloning: isCloning))
+            _host = State(initialValue: s.host)
+            _port = State(initialValue: "\(s.port)")
+            _username = State(initialValue: s.username)
+            _folder = State(initialValue: SidebarView.normalizedFolder(of: s))
+            _tags = State(initialValue: s.tags.joined(separator: ", "))
+            _notes = State(initialValue: s.notes ?? "")
+            _colorHex = State(initialValue: s.colorHex ?? "#0A84FF")
+            _environmentTier = State(initialValue: s.environmentTier)
+            _agentlessMonitor = State(initialValue: s.agentlessMonitorEnabled)
+            _terminalType = State(initialValue: s.terminalType)
+            _sftpAutoSync = State(initialValue: s.sftpAutoSyncEnabled)
+            let normalizedKeepAlive = [10, 15, 30, 60].contains(s.keepAliveIntervalSeconds) ? s.keepAliveIntervalSeconds : 15
+            _keepAliveInterval = State(initialValue: normalizedKeepAlive)
+            _initialWorkingDirectory = State(initialValue: s.initialWorkingDirectory ?? "")
+            _startupCommand = State(initialValue: s.startupCommand ?? "")
+            _environmentVariablesText = State(initialValue: SessionStartupHelper.formatEnvLines(s.environmentVariables))
+            _jumpServerChain = State(initialValue: s.effectiveJumpServerChain)
+            _forwardAgent = State(initialValue: s.forwardAgent)
+            _forwardX11 = State(initialValue: s.forwardX11 == true)
+            _compression = State(initialValue: s.compression)
+            _proxyCommand = State(initialValue: s.proxyCommand ?? "")
+            _identityAgentPath = State(initialValue: s.identityAgentPath ?? "")
+            _customSSHOptionsText = State(initialValue: Self.formatCustomSSHOptions(s.customSSHOptions))
+            _isAdvancedSSHExpanded = State(initialValue: s.forwardAgent
+                || s.compression
+                || s.forwardX11 == true
+                || !(s.proxyCommand?.isEmpty ?? true)
+                || !(s.identityAgentPath?.isEmpty ?? true)
+                || !(s.customSSHOptions?.isEmpty ?? true))
+
+            switch s.authMethod {
+            case .password:
+                _authType = State(initialValue: .password)
+                _didFinishLoadingInitialSecret = State(initialValue: false)
+                _didFinishLoadingInitialPassphrase = State(initialValue: true)
+            case .privateKey(let keyPath, let passRef):
+                _authType = State(initialValue: .privateKey)
+                _privateKeyPath = State(initialValue: keyPath)
+                _didFinishLoadingInitialSecret = State(initialValue: true)
+                _didFinishLoadingInitialPassphrase = State(initialValue: (passRef?.isEmpty ?? true))
+            case .certificate(let keyPath, let certPath, let passRef):
+                _authType = State(initialValue: .certificate)
+                _privateKeyPath = State(initialValue: keyPath)
+                _certificatePath = State(initialValue: certPath)
+                _didFinishLoadingInitialSecret = State(initialValue: true)
+                _didFinishLoadingInitialPassphrase = State(initialValue: (passRef?.isEmpty ?? true))
+            case .agent, .none:
+                _authType = State(initialValue: .agent)
+                _didFinishLoadingInitialSecret = State(initialValue: true)
+                _didFinishLoadingInitialPassphrase = State(initialValue: true)
+            }
+        } else {
+            if let initialFolder {
+                let clean = SessionFolder.normalizedName(initialFolder)
+                if !clean.isEmpty {
+                    _folder = State(initialValue: clean)
+                }
+            }
+            _didFinishLoadingInitialSecret = State(initialValue: true)
+            _didFinishLoadingInitialPassphrase = State(initialValue: true)
+        }
     }
     
     public var body: some View {
@@ -739,9 +806,7 @@ public struct SessionEditModal: View {
                             let isCur = colorHex == hex
                             let color = Color(hex: hex) ?? ApexStyle.accent
                             Button {
-                                withAnimation(ApexStyle.springSnappy) {
-                                    colorHex = hex
-                                }
+                                colorHex = hex
                             } label: {
                                 Circle()
                                     .fill(color)
@@ -1312,6 +1377,7 @@ public struct SessionEditModal: View {
     }
 
     private func invalidateTestResult() {
+        guard !isHydratingInitialSecret else { return }
         testAttemptId = UUID()
         testResult = nil
         isTestingConnection = false
@@ -1397,10 +1463,8 @@ public struct SessionEditModal: View {
             )
             await MainActor.run {
                 guard self.testAttemptId == attemptId else { return }
-                withAnimation(ApexStyle.springSnappy) {
-                    self.testResult = result
-                    self.isTestingConnection = false
-                }
+                self.testResult = result
+                self.isTestingConnection = false
             }
         }
     }
@@ -1469,11 +1533,17 @@ public struct SessionEditModal: View {
                     loaded = nil
                 }
                 await MainActor.run {
-                    if let loaded, !loaded.isEmpty {
-                        self.didLoadInitialSecretValue = true
-                        if self.password.isEmpty { self.password = loaded }
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) {
+                        self.isHydratingInitialSecret = true
+                        if let loaded, !loaded.isEmpty {
+                            self.didLoadInitialSecretValue = true
+                            if self.password.isEmpty { self.password = loaded }
+                        }
+                        self.didFinishLoadingInitialSecret = true
+                        self.isHydratingInitialSecret = false
                     }
-                    self.didFinishLoadingInitialSecret = true
                 }
             }
         case .privateKey(let keyPath, let passRef):
@@ -1495,11 +1565,17 @@ public struct SessionEditModal: View {
                         loaded = nil
                     }
                     await MainActor.run {
-                        if let loaded, !loaded.isEmpty {
-                            self.didLoadInitialPassphraseValue = true
-                            if self.passphrase.isEmpty { self.passphrase = loaded }
+                        var tx = Transaction()
+                        tx.disablesAnimations = true
+                        withTransaction(tx) {
+                            self.isHydratingInitialSecret = true
+                            if let loaded, !loaded.isEmpty {
+                                self.didLoadInitialPassphraseValue = true
+                                if self.passphrase.isEmpty { self.passphrase = loaded }
+                            }
+                            self.didFinishLoadingInitialPassphrase = true
+                            self.isHydratingInitialSecret = false
                         }
-                        self.didFinishLoadingInitialPassphrase = true
                     }
                 }
             } else {
@@ -1526,11 +1602,17 @@ public struct SessionEditModal: View {
                         loaded = nil
                     }
                     await MainActor.run {
-                        if let loaded, !loaded.isEmpty {
-                            self.didLoadInitialPassphraseValue = true
-                            if self.passphrase.isEmpty { self.passphrase = loaded }
+                        var tx = Transaction()
+                        tx.disablesAnimations = true
+                        withTransaction(tx) {
+                            self.isHydratingInitialSecret = true
+                            if let loaded, !loaded.isEmpty {
+                                self.didLoadInitialPassphraseValue = true
+                                if self.passphrase.isEmpty { self.passphrase = loaded }
+                            }
+                            self.didFinishLoadingInitialPassphrase = true
+                            self.isHydratingInitialSecret = false
                         }
-                        self.didFinishLoadingInitialPassphrase = true
                     }
                 }
             } else {

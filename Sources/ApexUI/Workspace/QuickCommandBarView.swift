@@ -148,6 +148,9 @@ public struct QuickCommandBarView: View {
                                 },
                                 onDelete: {
                                     store.deleteSnippet(id: snippet.id)
+                                    if !allCategories.contains(selectedCategory) {
+                                        selectedCategory = "全部"
+                                    }
                                 }
                             )
                         }
@@ -187,6 +190,16 @@ public struct QuickCommandBarView: View {
             }
             .frame(height: 38)
             .background(ApexStyle.subtleSurface.opacity(0.65))
+        }
+        .onChange(of: store.snippets) { _, _ in
+            if !allCategories.contains(selectedCategory) {
+                selectedCategory = "全部"
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AppLockManager.appDidLockNotification)) { _ in
+            snippetWithVariables = nil
+            pendingOverrideAutoExecute = nil
+            isAddSheetPresented = false
         }
         .sheet(item: $snippetWithVariables) { snippet in
             let effectiveSnippet: Snippet = {

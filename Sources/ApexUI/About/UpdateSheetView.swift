@@ -16,6 +16,8 @@ public struct UpdateSheetView: View {
                 .frame(maxWidth: .infinity)
         }
         .frame(width: 440)
+        .frame(minHeight: 220)
+        .transaction { $0.animation = nil }
         .onExitCommand {
             dismiss()
         }
@@ -24,7 +26,9 @@ public struct UpdateSheetView: View {
                 dismiss()
             }
             .keyboardShortcut("w", modifiers: .command)
+            .frame(width: 0, height: 0)
             .opacity(0)
+            .allowsHitTesting(false)
             .accessibilityHidden(true)
         )
     }
@@ -230,8 +234,7 @@ public struct UpdateSheetView: View {
             
             VStack(spacing: 8) {
                 if totalBytes > 0 {
-                    ProgressView(value: min(1.0, max(0.0, progress)))
-                        .progressViewStyle(.linear)
+                    ApexLinearProgressBar(value: min(1.0, max(0.0, progress)), tint: ApexStyle.accent, height: 5)
                 } else {
                     ApexIndeterminateProgressBar(tint: ApexStyle.accent, height: 5)
                 }

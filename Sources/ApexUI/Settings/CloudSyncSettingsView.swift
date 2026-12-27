@@ -219,6 +219,10 @@ public struct CloudSyncSettingsContent: View {
             draftConfig = syncManager.sourceConfiguration
             refreshStoredCredentialFlags()
         }
+        .onReceive(NotificationCenter.default.publisher(for: AppLockManager.appDidLockNotification)) { _ in
+            showingSyncDiffSheet = false
+            pendingForceSyncAction = nil
+        }
         .sheet(isPresented: $showingSyncDiffSheet) {
             iCloudConflictDiffSheet(
                 diff: syncDiffResult,
@@ -309,10 +313,16 @@ public struct CloudSyncSettingsContent: View {
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: draftConfig.sftp.host) { _, _ in applyDraftConfiguration() }
 
-                    TextField("端口", value: $draftConfig.sftp.port, format: .number)
+                    TextField("端口", value: $draftConfig.sftp.port, format: .number.grouping(.never))
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 74)
-                        .onChange(of: draftConfig.sftp.port) { _, _ in applyDraftConfiguration() }
+                        .onChange(of: draftConfig.sftp.port) { _, newPort in
+                            let clamped = min(65535, max(1, newPort))
+                            if clamped != draftConfig.sftp.port {
+                                draftConfig.sftp.port = clamped
+                            }
+                            applyDraftConfiguration()
+                        }
                 }
 
                 HStack(spacing: ApexStyle.s2) {

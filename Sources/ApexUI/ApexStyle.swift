@@ -5,29 +5,41 @@ import ApexCore
 @MainActor
 public enum ApexStyle {
     public static var systemColorScheme: ColorScheme?
-    private static var palette: ThemePalette {
-        if AppSettings.shared.followsSystemAppearance {
-            let dark: Bool
-            if let systemColorScheme {
-                dark = (systemColorScheme == .dark)
-            } else {
-                dark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            }
-            return (dark ? TerminalThemePreset.modern : .nativeLight).palette
+    private static func dynamicSystemColor(_ keyPath: KeyPath<ThemePalette, String>) -> Color {
+        if !AppSettings.shared.followsSystemAppearance {
+            return color(AppSettings.shared.themePreset.palette[keyPath: keyPath])
         }
-        return AppSettings.shared.themePreset.palette
+        let lightHex = TerminalThemePreset.nativeLight.palette[keyPath: keyPath]
+        let darkHex = TerminalThemePreset.modern.palette[keyPath: keyPath]
+        let nsColor = NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return NSColor(Color(hex: isDark ? darkHex : lightHex) ?? .primary)
+        }
+        return Color(nsColor: nsColor)
     }
-    public static var accent: Color { color(palette.accent) }
-    public static var surface: Color { AppSettings.shared.followsSystemAppearance ? Color(nsColor: .windowBackgroundColor) : color(palette.surface) }
-    public static var subtleSurface: Color { AppSettings.shared.followsSystemAppearance ? Color(nsColor: .controlBackgroundColor) : color(palette.sidebar) }
-    public static var primary: Color { AppSettings.shared.followsSystemAppearance ? .primary : color(palette.foreground) }
-    public static var secondary: Color { AppSettings.shared.followsSystemAppearance ? .secondary : color(palette.secondary) }
-    public static var border: Color { color(palette.border) }
-    public static var success: Color { color(palette.success) }
-    public static var warning: Color { color(palette.warning) }
-    public static var error: Color { color(palette.error) }
-    public static var buttonAccent: Color { color(ThemePalette.readable(palette.accent, on: ["#FFFFFF"])) }
-    public static var selection: Color { color(palette.selection) }
+
+    public static var accent: Color { dynamicSystemColor(\.accent) }
+    public static var surface: Color { AppSettings.shared.followsSystemAppearance ? Color(nsColor: .windowBackgroundColor) : color(AppSettings.shared.themePreset.palette.surface) }
+    public static var subtleSurface: Color { AppSettings.shared.followsSystemAppearance ? Color(nsColor: .controlBackgroundColor) : color(AppSettings.shared.themePreset.palette.sidebar) }
+    public static var primary: Color { AppSettings.shared.followsSystemAppearance ? .primary : color(AppSettings.shared.themePreset.palette.foreground) }
+    public static var secondary: Color { AppSettings.shared.followsSystemAppearance ? .secondary : color(AppSettings.shared.themePreset.palette.secondary) }
+    public static var border: Color { dynamicSystemColor(\.border) }
+    public static var success: Color { dynamicSystemColor(\.success) }
+    public static var warning: Color { dynamicSystemColor(\.warning) }
+    public static var error: Color { dynamicSystemColor(\.error) }
+    public static var buttonAccent: Color {
+        if !AppSettings.shared.followsSystemAppearance {
+            return color(ThemePalette.readable(AppSettings.shared.themePreset.palette.accent, on: ["#FFFFFF"]))
+        }
+        let lightHex = ThemePalette.readable(TerminalThemePreset.nativeLight.palette.accent, on: ["#FFFFFF"])
+        let darkHex = ThemePalette.readable(TerminalThemePreset.modern.palette.accent, on: ["#FFFFFF"])
+        let nsColor = NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return NSColor(Color(hex: isDark ? darkHex : lightHex) ?? .accentColor)
+        }
+        return Color(nsColor: nsColor)
+    }
+    public static var selection: Color { dynamicSystemColor(\.selection) }
     
     // MARK: - Spacing Grid (4pt / 8pt standard system)
     public static let sMicro: CGFloat = 2
@@ -227,17 +239,14 @@ public struct ApexIconButton: View {
                     .foregroundColor(effectiveColor)
             }
             .frame(width: size, height: size)
-            .scaleEffect(activeHover ? 1.04 : 1.0)
             .opacity(isEnabled ? 1.0 : 0.45)
-            .animation(ApexStyle.springSnappy, value: activeHover)
-            .animation(ApexStyle.springSnappy, value: isSelected)
+            .animation(ApexStyle.hoverTransition, value: activeHover)
+            .animation(ApexStyle.hoverTransition, value: isSelected)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hovering in
-            withAnimation(ApexStyle.hoverTransition) {
-                isHovered = hovering
-            }
+            isHovered = hovering
         }
         .help(label ?? "")
         .apexAccessibilityLabel(label)
@@ -404,18 +413,11 @@ public struct ApexActionButton: View {
             }
             .padding(.horizontal, size == .small ? 8 : 12)
             .padding(.vertical, size == .small ? 4 : 6.5)
-            // Scoped animation: only these visual modifiers animate. A value-based implicit
-            // animation would also animate the button's position, so a sheet whose save button
-            // becomes enabled during its first layout made the button fly from center to bottom.
-            .animation(ApexStyle.springSnappy) { content in
-                content
-                    .background(RoundedRectangle(cornerRadius: ApexStyle.controlRadius).fill(fillColor))
-                    .overlay(RoundedRectangle(cornerRadius: ApexStyle.controlRadius).stroke(strokeColor, lineWidth: 0.75))
-                    .foregroundColor(isProminent ? prominentForeground : tint)
-                    .scaleEffect(isActiveHover ? 1.025 : 1.0)
-                    .shadow(color: shadowColor, radius: isProminent ? 4 : 3, x: 0, y: 1)
-                    .opacity(isEnabled ? 1.0 : 0.45)
-            }
+            .background(RoundedRectangle(cornerRadius: ApexStyle.controlRadius).fill(fillColor))
+            .overlay(RoundedRectangle(cornerRadius: ApexStyle.controlRadius).stroke(strokeColor, lineWidth: 0.75))
+            .foregroundColor(isProminent ? prominentForeground : tint)
+            .shadow(color: shadowColor, radius: isProminent ? 4 : 3, x: 0, y: 1)
+            .opacity(isEnabled ? 1.0 : 0.45)
         }
         .buttonStyle(.plain)
         .disabled(!isEnabled || isLoading)
@@ -424,20 +426,21 @@ public struct ApexActionButton: View {
                 withAnimation(ApexStyle.hoverTransition) {
                     isHovered = hovering
                 }
+            } else {
+                isHovered = false
             }
         }
     }
 }
 
-/// Pure-SwiftUI mini activity spinner avoiding `AppKitPlatformViewHost<AppKitProgressView>`
-/// constraint inversions caused by fractional `.scaleEffect` + `.fixedSize()` on macOS 27+.
+/// Pure-SwiftUI Canvas-backed activity spinner with zero SwiftUI/CA repeatForever transactions.
+/// Immune to macOS 27 AppKitProgressView constraint inversions and AnimatedRootSizeFeature leaks.
 public struct ApexMiniSpinner: View {
     public let size: CGFloat
     public let lineWidth: CGFloat
     public let tint: Color
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isSpinning = false
 
     public init(
         size: CGFloat = 10,
@@ -450,44 +453,35 @@ public struct ApexMiniSpinner: View {
     }
 
     public var body: some View {
-        ZStack {
-            Circle()
-                .stroke(tint.opacity(0.22), lineWidth: lineWidth)
-            Circle()
-                .trim(from: 0.08, to: 0.78)
-                .stroke(tint, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
-                // Leaf-scoped animation: strictly rotates this Circle without attaching
-                // a repeatForever animation to the enclosing sheet or toolbar transaction.
-                .animation(
-                    (!reduceMotion && isSpinning)
-                        ? .linear(duration: 0.85).repeatForever(autoreverses: false)
-                        : nil
-                ) { content in
-                    content.rotationEffect(.degrees(isSpinning ? 360 : 0))
-                }
-        }
-        .frame(width: size, height: size)
-        .onAppear {
-            guard !reduceMotion else { return }
-            DispatchQueue.main.async {
-                isSpinning = true
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
+            let elapsed = context.date.timeIntervalSinceReferenceDate
+            let angleRadians = reduceMotion ? 0.0 : (elapsed.truncatingRemainder(dividingBy: 0.85) / 0.85) * 2.0 * .pi
+            Canvas { ctx, canvasSize in
+                let center = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
+                let radius = max(1, (min(canvasSize.width, canvasSize.height) - lineWidth) * 0.5)
+                var track = Path()
+                track.addEllipse(in: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2))
+                ctx.stroke(track, with: .color(tint.opacity(0.22)), lineWidth: lineWidth)
+
+                let start = Angle(radians: angleRadians - .pi * 0.5)
+                let end = Angle(radians: angleRadians - .pi * 0.5 + .pi * 1.4)
+                var arc = Path()
+                arc.addArc(center: center, radius: radius, startAngle: start, endAngle: end, clockwise: false)
+                ctx.stroke(arc, with: .color(tint), style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
             }
         }
-        .onDisappear {
-            isSpinning = false
-        }
+        .frame(width: size, height: size)
+        .fixedSize()
         .accessibilityHidden(true)
     }
 }
 
-/// Pure-SwiftUI indeterminate linear progress capsule avoiding AppKit linear ProgressView
-/// height-constraint inversion faults on macOS 27+.
+/// Pure-SwiftUI Canvas-backed indeterminate linear progress capsule with zero repeatForever transactions.
 public struct ApexIndeterminateProgressBar: View {
     public let tint: Color
     public let height: CGFloat
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isAnimating = false
 
     public init(tint: Color = ApexStyle.accent, height: CGFloat = 5) {
         self.tint = tint
@@ -495,43 +489,64 @@ public struct ApexIndeterminateProgressBar: View {
     }
 
     public var body: some View {
-        GeometryReader { geo in
-            let w = max(0, geo.size.width)
-            let barW = max(24, w * 0.34)
-            let targetOffset = reduceMotion
-                ? max(0, (w - barW) * 0.5)
-                : (isAnimating ? 0.72 * w : -0.35 * w)
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(ApexStyle.primary.opacity(0.08))
-                    .overlay(
-                        Capsule()
-                            .stroke(ApexStyle.border.opacity(0.45), lineWidth: 0.5)
-                    )
-                Capsule()
-                    .fill(tint)
-                    .frame(width: min(w, barW))
-                    // Leaf-scoped animation: isolates repeatForever strictly to the bar offset.
-                    .animation(
-                        (!reduceMotion && isAnimating)
-                            ? .easeInOut(duration: 1.15).repeatForever(autoreverses: true)
-                            : nil
-                    ) { content in
-                        content.offset(x: targetOffset)
-                    }
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
+            let elapsed = context.date.timeIntervalSinceReferenceDate
+            let cycle = elapsed.truncatingRemainder(dividingBy: 2.2) / 2.2
+            let pingPong = cycle <= 0.5 ? (cycle * 2.0) : ((1.0 - cycle) * 2.0)
+            // Smoothstep ease-in-out curve
+            let eased = pingPong * pingPong * (3.0 - 2.0 * pingPong)
+            Canvas { ctx, canvasSize in
+                let w = max(0, canvasSize.width)
+                let h = max(1, canvasSize.height)
+                let corner = h * 0.5
+                let trackRect = CGRect(x: 0, y: 0, width: w, height: h)
+                let trackPath = Path(roundedRect: trackRect, cornerRadius: corner)
+                ctx.fill(trackPath, with: .color(ApexStyle.primary.opacity(0.08)))
+                ctx.stroke(trackPath, with: .color(ApexStyle.border.opacity(0.45)), lineWidth: 0.5)
+
+                guard w > 0 else { return }
+                let barW = min(w, max(24, w * 0.34))
+                let x = reduceMotion ? max(0, (w - barW) * 0.5) : ((w - barW) * eased)
+                let barRect = CGRect(x: x, y: 0, width: barW, height: h)
+                ctx.clip(to: trackPath)
+                ctx.fill(Path(roundedRect: barRect, cornerRadius: corner), with: .color(tint))
             }
-            .clipShape(Capsule())
         }
         .frame(height: height)
-        .onAppear {
-            guard !reduceMotion else { return }
-            DispatchQueue.main.async {
-                isAnimating = true
+        .accessibilityHidden(true)
+    }
+}
+
+/// Pure-SwiftUI determinate linear progress bar avoiding AppKit NSProgressIndicator faults on macOS 27+.
+public struct ApexLinearProgressBar: View {
+    public let value: Double
+    public let tint: Color
+    public let height: CGFloat
+
+    public init(value: Double, tint: Color = ApexStyle.accent, height: CGFloat = 5) {
+        self.value = value
+        self.tint = tint
+        self.height = height
+    }
+
+    public var body: some View {
+        let clamped = min(1.0, max(0.0, value.isFinite ? value : 0.0))
+        Canvas { ctx, canvasSize in
+            let w = max(0, canvasSize.width)
+            let h = max(1, canvasSize.height)
+            let corner = h * 0.5
+            let trackRect = CGRect(x: 0, y: 0, width: w, height: h)
+            let trackPath = Path(roundedRect: trackRect, cornerRadius: corner)
+            ctx.fill(trackPath, with: .color(ApexStyle.primary.opacity(0.08)))
+            ctx.stroke(trackPath, with: .color(ApexStyle.border.opacity(0.45)), lineWidth: 0.5)
+
+            if clamped > 0 && w > 0 {
+                let fillW = max(h, w * clamped)
+                ctx.clip(to: trackPath)
+                ctx.fill(Path(roundedRect: CGRect(x: 0, y: 0, width: min(w, fillW), height: h), cornerRadius: corner), with: .color(tint))
             }
         }
-        .onDisappear {
-            isAnimating = false
-        }
+        .frame(height: height)
     }
 }
 
@@ -574,13 +589,10 @@ public struct ApexMenuTrigger: View {
                 .foregroundStyle(tint ?? (isHovered ? ApexStyle.primary : ApexStyle.secondary))
         }
         .frame(width: size, height: size)
-        .scaleEffect(isHovered ? 1.04 : 1.0)
-        .animation(ApexStyle.springSnappy, value: isHovered)
+        .animation(ApexStyle.hoverTransition, value: isHovered)
         .contentShape(Rectangle())
         .onHover { hovering in
-            withAnimation(ApexStyle.hoverTransition) {
-                isHovered = hovering
-            }
+            isHovered = hovering
         }
         .help(label ?? "")
         .apexAccessibilityLabel(label)
@@ -625,11 +637,9 @@ public struct ApexSplitDividerHandle: View {
         }
         .background(background ?? ApexStyle.surface)
         .contentShape(Rectangle())
-        .animation(ApexStyle.springSnappy, value: isHovered)
+        .animation(ApexStyle.hoverTransition, value: isHovered)
         .onHover { hovering in
-            withAnimation(ApexStyle.hoverTransition) {
-                isHovered = hovering
-            }
+            isHovered = hovering
         }
     }
 }

@@ -165,9 +165,11 @@ public struct ConnectionDoctorSheet: View {
                     .foregroundColor(ApexStyle.secondary)
             }
 
-            ProgressView(value: Double(report.completedStageCount), total: 5.0)
-                .progressViewStyle(.linear)
-                .tint(report.hasFailures ? ApexStyle.error : (report.hasWarnings ? ApexStyle.warning : ApexStyle.accent))
+            ApexLinearProgressBar(
+                value: Double(report.completedStageCount) / 5.0,
+                tint: report.hasFailures ? ApexStyle.error : (report.hasWarnings ? ApexStyle.warning : ApexStyle.accent),
+                height: 5
+            )
         }
         .padding(.horizontal, ApexStyle.s4)
         .padding(.vertical, 8)

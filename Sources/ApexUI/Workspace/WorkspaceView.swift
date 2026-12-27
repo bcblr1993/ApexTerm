@@ -734,7 +734,11 @@ public struct WorkspaceView: View {
                 .background(ApexStyle.surface)
             }
         }
-        .onGeometryChange(for: CGSize.self) { $0.size } action: { workspaceContentSize = $0 }
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { newSize in
+            if abs(newSize.width - workspaceContentSize.width) > 4 || abs(newSize.height - workspaceContentSize.height) > 4 {
+                workspaceContentSize = newSize
+            }
+        }
         .navigationTitle(currentTab.map { tab in
             tab.customTitle ?? resolvedSession(for: tab).name
         } ?? L10n.appName)
@@ -770,9 +774,6 @@ public struct WorkspaceView: View {
                 object: nil,
                 userInfo: ["sessionIDs": merged]
             )
-        }
-        .onChange(of: store.sessions) { _, updatedSessions in
-            Self.syncActiveTabs(activeTabs, with: updatedSessions)
         }
         .onChange(of: activeTabs.map { "\($0.id.uuidString):\($0.panes.contains(where: { $0.connectionState == .connected }) ? 1 : 0)" }) { _, _ in
             syncConnectedSessionsState()
@@ -1268,8 +1269,15 @@ public struct WorkspaceView: View {
                 }
                 .help("Linux/macOS 远程进程与服务监视控制中心 (⌘⌥K)")
             }
-            ToolbarItem(placement: .primaryAction) {
-                WorkspaceMetricsToolbarHost(tab: tab, presentation: metricsDetail)
+            if #available(macOS 26.0, *) {
+                ToolbarItem(placement: .primaryAction) {
+                    WorkspaceMetricsToolbarHost(tab: tab, presentation: metricsDetail)
+                }
+                .sharedBackgroundVisibility(.hidden)
+            } else {
+                ToolbarItem(placement: .primaryAction) {
+                    WorkspaceMetricsToolbarHost(tab: tab, presentation: metricsDetail)
+                }
             }
             ToolbarItemGroup(placement: .primaryAction) {
                 Toggle(isOn: $isQuickCommandBarVisible) {
@@ -1285,8 +1293,15 @@ public struct WorkspaceView: View {
                 .help(isSFTPVisible ? "隐藏文件面板 (⌘⌥S)" : "显示文件面板 (⌘⌥S)")
             }
         }
-        ToolbarItem(placement: .primaryAction) {
-            WorkspaceSyncStatusToolbarHost()
+        if #available(macOS 26.0, *) {
+            ToolbarItem(placement: .primaryAction) {
+                WorkspaceSyncStatusToolbarHost()
+            }
+            .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .primaryAction) {
+                WorkspaceSyncStatusToolbarHost()
+            }
         }
     }
 
@@ -2462,8 +2477,7 @@ private struct PaneContainerView: View {
                                             .lineLimit(1)
                                     }
                                     if let total = zmodem.totalBytes, total > 0 {
-                                        ProgressView(value: zmodem.fractionCompleted)
-                                            .progressViewStyle(.linear)
+                                        ApexLinearProgressBar(value: zmodem.fractionCompleted, tint: ApexStyle.accent, height: 5)
                                             .frame(minWidth: 160)
                                     } else {
                                         ApexIndeterminateProgressBar(tint: ApexStyle.accent, height: 5)
@@ -2588,10 +2602,12 @@ private struct WorkspaceBottomStatusBar: View {
                 }
             }
             
-            Text("UTF-8")
-                .apexKeycap()
-                .lineLimit(1)
-                .fixedSize()
+            if barWidth >= 560 {
+                Text("UTF-8")
+                    .apexKeycap()
+                    .lineLimit(1)
+                    .fixedSize()
+            }
             
             if let pane = tab.activePane ?? tab.panes.first {
                 StatusBarLastCommandView(pane: pane)
@@ -2646,7 +2662,11 @@ private struct WorkspaceBottomStatusBar: View {
         .padding(.horizontal, ApexStyle.s4)
         .frame(height: 34)
         .background(ApexStyle.surface)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { barWidth = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { newWidth in
+            if abs(newWidth - barWidth) > 8 {
+                barWidth = newWidth
+            }
+        }
     }
 }
 

@@ -187,10 +187,8 @@ extension SFTPView {
         let safeItems = targetItems.filter(\.isModifiableRemoteItem)
         guard let s = session, Self.shouldLoadDirectory(for: connectionState), !safeItems.isEmpty else { return }
         let pathsToRemove = Set(safeItems.map(\.path))
-        withAnimation {
-            self.items.removeAll { pathsToRemove.contains($0.path) && $0.isModifiableRemoteItem }
-            self.updateDisplayItems()
-        }
+        self.items.removeAll { pathsToRemove.contains($0.path) && $0.isModifiableRemoteItem }
+        self.updateDisplayItems()
         Task {
             var failed: [String] = []
             for item in safeItems {
@@ -217,10 +215,8 @@ extension SFTPView {
 
     func performDelete(_ item: SFTPItem) {
         guard let s = session, Self.shouldLoadDirectory(for: connectionState), item.isModifiableRemoteItem else { return }
-        withAnimation {
-            self.items.removeAll { $0.path == item.path }
-            self.updateDisplayItems()
-        }
+        self.items.removeAll { $0.path == item.path }
+        self.updateDisplayItems()
         Task {
             do {
                 if item.isDirectory {

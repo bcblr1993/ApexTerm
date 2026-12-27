@@ -784,8 +784,6 @@ private struct HistoryRecordRowView: View {
             RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
                 .stroke(isSelected ? ApexStyle.accent.opacity(0.4) : Color.clear, lineWidth: 0.75)
         )
-        .offset(x: isSelected ? 2 : 0)
-        .animation(ApexStyle.springSnappy, value: isSelected)
         .animation(ApexStyle.hoverTransition, value: isHovered)
         .onHover { isHovered = $0 }
         .accessibilityElement(children: .contain)
@@ -853,8 +851,6 @@ private struct ItemRowView: View {
                 RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
                     .stroke(isSelected ? ApexStyle.accent.opacity(0.4) : Color.clear, lineWidth: 0.75)
             )
-            .offset(x: isSelected ? 2 : 0)
-            .animation(ApexStyle.springSnappy, value: isSelected)
             .animation(ApexStyle.hoverTransition, value: isHovered)
         }
         .buttonStyle(.plain)

@@ -345,7 +345,7 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
                 builtin printf '\033]7;file://%s%s\007' "${HOST:-localhost}" "${PWD}"
                 builtin printf '\033]133;A\007'
                 if [[ "${PS1:-}" != *"133;B"* ]]; then
-                  PS1="${PS1}%{\033]133;B\007%}"
+                  PS1="${PS1}%{"$'\e]133;B\a'"%}"
                 fi
               }
               __apex_si_preexec() {

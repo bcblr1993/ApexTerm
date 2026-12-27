@@ -781,6 +781,8 @@ public struct SSHKeyVaultSettingsView: View {
             backupExportPassphrase = ""
             backupExportConfirm = ""
             backupExportError = nil
+            backupExportPassphraseCopiedHint = nil
+            showBackupPassphrase = false
             showingBackupExportSheet = true
         }
     }

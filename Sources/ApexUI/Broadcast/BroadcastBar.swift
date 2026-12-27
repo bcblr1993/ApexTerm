@@ -224,7 +224,6 @@ public struct BroadcastBar: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(isBroadcastActive ? ApexStyle.error.opacity(0.12) : ApexStyle.subtleSurface.opacity(0.6))
         .overlay(alignment: .bottom) { Divider() }
-        .animation(ApexStyle.springSnappy, value: isBroadcastActive)
         .confirmationDialog(
             hasSelectedProdTarget ? "⚠️ 警告：广播目标包含 [PROD] 生产环境主机" : "开启多终端命令广播模式？",
             isPresented: $isConfirmingEnable

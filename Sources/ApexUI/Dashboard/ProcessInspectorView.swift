@@ -112,11 +112,41 @@ public struct ProcessInspectorView: View {
             
             Divider()
             
+            if inspectorMode == .processes, let selected = selectedProcess {
+                HStack(spacing: 8) {
+                    Text("PID \(String(selected.pid))")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(ApexStyle.accent)
+                        .fixedSize()
+                    Text(selected.fullCommandLine)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(ApexStyle.primary)
+                        .lineLimit(2)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    ApexIconButton(
+                        icon: "doc.on.doc",
+                        label: "复制完整命令行",
+                        size: 20,
+                        iconSize: 10
+                    ) {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(selected.fullCommandLine, forType: .string)
+                        statusFeedback = "已复制 PID \(String(selected.pid)) 完整命令行"
+                    }
+                }
+                .padding(.horizontal, ApexStyle.s4)
+                .padding(.vertical, 5)
+                .background(ApexStyle.subtleSurface.opacity(0.65))
+                Divider()
+            }
+            
             // Footer status bar
             footerBar
         }
-        .frame(minWidth: 720, idealWidth: 840, maxWidth: .infinity, minHeight: 480, idealHeight: 560, maxHeight: .infinity)
+        .frame(minWidth: 720, idealWidth: 860, maxWidth: .infinity, minHeight: 480, idealHeight: 560, maxHeight: .infinity)
         .background(ApexStyle.surface)
+        .onExitCommand { isPresented = false }
         .onAppear {
             fetchProcessData()
         }
@@ -190,7 +220,9 @@ public struct ProcessInspectorView: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(ApexStyle.primary)
                     .lineLimit(1)
-                let hostSubtitle = "\(session.username)@\(session.host) · \(session.name)"
+                let hostSubtitle = session.isLocal
+                    ? "本机 Shell (\(session.username)) · \(session.name)"
+                    : "\(session.username)@\(session.host) · \(session.name)"
                 Text(hostSubtitle)
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundColor(ApexStyle.secondary)
@@ -592,17 +624,17 @@ public struct ProcessInspectorView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Text("协议")
-                    .frame(width: 52, alignment: .leading)
+                    .frame(width: 48, alignment: .leading)
                 Text("监听地址与端口")
-                    .frame(width: 154, alignment: .leading)
+                    .frame(width: 136, alignment: .leading)
                 Text("暴露范围")
-                    .frame(width: 88, alignment: .leading)
+                    .frame(width: 78, alignment: .leading)
                 Text("PID")
-                    .frame(width: 68, alignment: .leading)
+                    .frame(width: 64, alignment: .leading)
                 Text("所属进程")
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Text("快捷操作")
-                    .frame(width: 246, alignment: .trailing)
+                    .frame(width: 210, alignment: .trailing)
             }
             .font(.system(size: 10.5, weight: .semibold))
             .foregroundColor(ApexStyle.secondary)
@@ -1240,14 +1272,14 @@ private struct ListeningPortRowView: View {
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
                 .background(ApexStyle.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
-                .frame(width: 52, alignment: .leading)
+                .frame(width: 48, alignment: .leading)
 
             Text(item.endpointDisplay)
                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                 .foregroundColor(ApexStyle.primary)
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .frame(width: 154, alignment: .leading)
+                .frame(width: 136, alignment: .leading)
                 .help(item.endpointDisplay)
 
             HStack(spacing: 4) {
@@ -1259,14 +1291,14 @@ private struct ListeningPortRowView: View {
                     .foregroundColor(item.isPubliclyExposed ? ApexStyle.warning : ApexStyle.success)
                     .lineLimit(1)
             }
-            .frame(width: 88, alignment: .leading)
+            .frame(width: 78, alignment: .leading)
 
             Text(verbatim: item.pid.map(String.init) ?? "—")
                 .font(.system(size: 11, design: .monospaced))
                 .monospacedDigit()
                 .lineLimit(1)
                 .foregroundColor(ApexStyle.secondary)
-                .frame(width: 68, alignment: .leading)
+                .frame(width: 64, alignment: .leading)
 
             Text(item.processName.isEmpty ? "未知或内核进程" : item.processName)
                 .font(.system(size: 11, weight: .medium, design: .monospaced))

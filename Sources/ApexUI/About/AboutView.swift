@@ -245,7 +245,7 @@ public struct AboutView: View {
                         EmptyView()
                     }
                 }
-                .animation(.easeInOut, value: updateManager.status)
+                .transaction { $0.animation = nil }
                 
                 // Footer: Copyright
                 VStack(spacing: 4) {
@@ -291,7 +291,9 @@ public struct AboutView: View {
                 dismiss()
             }
             .keyboardShortcut("w", modifiers: .command)
+            .frame(width: 0, height: 0)
             .opacity(0)
+            .allowsHitTesting(false)
             .accessibilityHidden(true)
         )
     }

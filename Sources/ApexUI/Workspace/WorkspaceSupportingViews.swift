@@ -1147,7 +1147,9 @@ struct ConnectionStatusView: View {
                     .frame(width: 7, height: 7)
                     .shadow(color: statusColor.opacity(0.6), radius: 2)
             }
-            Text("\(statusText) · \(tab.session.username)@\(tab.session.host):\(tab.session.port)")
+            Text(tab.session.isLocal
+                ? "\(statusText) · 本机 Shell (\(tab.session.username))"
+                : "\(statusText) · \(tab.session.username)@\(tab.session.host):\(tab.session.port)")
                 .font(.caption.monospaced())
                 .monospacedDigit()
                 .lineLimit(1)
@@ -1271,8 +1273,6 @@ struct TabButton: View {
             .opacity(isSelected || isHovered ? 1.0 : 0.0)
             .allowsHitTesting(isSelected || isHovered)
             .accessibilityHidden(!(isSelected || isHovered))
-            .animation(ApexStyle.hoverTransition, value: isHovered)
-            .animation(ApexStyle.hoverTransition, value: isSelected)
             .onHover { closeHovering in
                 isCloseHovered = closeHovering
             }
@@ -1313,8 +1313,7 @@ struct TabButton: View {
             }
         }
         .shadow(color: isSelected ? Color.black.opacity(0.06) : Color.clear, radius: 3, x: 0, y: 1)
-        .scaleEffect(isHovered && !isSelected ? 1.015 : 1.0)
-        .animation(ApexStyle.springSnappy, value: isHovered)
+        .animation(ApexStyle.hoverTransition, value: isHovered)
         .contentShape(Rectangle())
         .onTapGesture {
             onSelect()
@@ -1325,11 +1324,8 @@ struct TabButton: View {
             }
         )
         .onHover { hovering in
-            withAnimation(ApexStyle.hoverTransition) {
-                isHovered = hovering
-            }
+            isHovered = hovering
         }
-        .animation(ApexStyle.springSnappy, value: isSelected)
         .contextMenu {
             Button {
                 onReconnect()

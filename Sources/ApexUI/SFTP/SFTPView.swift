@@ -64,6 +64,7 @@ public struct SFTPView: View {
     @State var tailingLogItem: SFTPItem? = nil
     @State var pendingLargeLogTailPrompt: SFTPItem? = nil
     @State var toolbarWidth: CGFloat = 0
+    @State private var lastDidBecomeActiveReloadAt: Date = .distantPast
     @State var windowReference = WindowReference()
     @FocusState private var isPathFocused: Bool
     @FocusState var isFilterFocused: Bool
@@ -453,7 +454,11 @@ public struct SFTPView: View {
             .padding(.horizontal, ApexStyle.s4)
             .padding(.vertical, 8)
             .background(ApexStyle.surface)
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { toolbarWidth = $0 }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { newWidth in
+            if abs(newWidth - toolbarWidth) > 8 {
+                toolbarWidth = newWidth
+            }
+        }
             .background {
                 Group {
                     Button("") { showHiddenFiles.toggle() }
@@ -723,10 +728,12 @@ public struct SFTPView: View {
                 if connectionState != .connected {
                     Group {
                         if case .connecting = connectionState {
-                            VStack {
+                            VStack(spacing: 8) {
                                 Spacer()
-                                ProgressView("正在等待会话连接…")
+                                ApexMiniSpinner(size: 18, lineWidth: 2, tint: ApexStyle.accent)
+                                Text("正在等待会话连接…")
                                     .font(.caption)
+                                    .foregroundStyle(ApexStyle.secondary)
                                 Spacer()
                             }
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -741,10 +748,12 @@ public struct SFTPView: View {
                     }
                     .contentShape(Rectangle())
                 } else if items.isEmpty && isLoading {
-                    VStack {
+                    VStack(spacing: 8) {
                         Spacer()
-                        ProgressView(L10n.loadingFiles)
+                        ApexMiniSpinner(size: 18, lineWidth: 2, tint: ApexStyle.accent)
+                        Text(L10n.loadingFiles)
                             .font(.caption)
+                            .foregroundStyle(ApexStyle.secondary)
                         Spacer()
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -880,7 +889,6 @@ public struct SFTPView: View {
                             Label("刷新目录", systemImage: "arrow.clockwise")
                         }
                     }
-                    .opacity(isLoading ? 0.65 : 1.0)
                 }
 
                 // Visual overlay when dragging local file into SFTP panel
@@ -903,9 +911,14 @@ public struct SFTPView: View {
                 if isOpeningEditor {
                     ZStack {
                         Color.black.opacity(0.08)
-                        ProgressView("正在读取远程文件…")
-                            .padding(18)
-                            .apexPanel()
+                        VStack(spacing: 8) {
+                            ApexMiniSpinner(size: 18, lineWidth: 2, tint: ApexStyle.accent)
+                            Text("正在读取远程文件…")
+                                .font(.caption)
+                                .foregroundStyle(ApexStyle.secondary)
+                        }
+                        .padding(18)
+                        .apexPanel()
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(Rectangle())
@@ -1071,9 +1084,18 @@ public struct SFTPView: View {
             loadDirectory(path: currentPath)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            if isLinkageEnabled && isTabActive {
+            if isLinkageEnabled && isTabActive && Date().timeIntervalSince(lastDidBecomeActiveReloadAt) >= 5.0 {
+                lastDidBecomeActiveReloadAt = Date()
                 loadDirectory(path: currentPath)
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AppLockManager.appDidLockNotification)) { _ in
+            editingFile = nil
+            tailingLogItem = nil
+            inspectingItem = nil
+            isShowingFolderCompareSheet = false
+            isShowingChmodAlert = false
+            pendingLargeLogTailPrompt = nil
         }
         .onReceive(NotificationCenter.default.publisher(for: Self.openDetectedRemoteFileNotification)) { notification in
             guard let notifTabID = notification.userInfo?["tabId"] as? UUID else { return }

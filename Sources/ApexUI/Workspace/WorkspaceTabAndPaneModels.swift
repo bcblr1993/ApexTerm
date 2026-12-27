@@ -835,7 +835,7 @@ public final class TerminalTabItem: Identifiable, ObservableObject {
 
     public func reconnectAll() {
         for pane in panes {
-            connect(pane: pane)
+            reconnect(pane: pane)
         }
     }
     

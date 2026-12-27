@@ -133,7 +133,9 @@ public struct ShortcutsSheetView: View {
                 dismiss()
             }
             .keyboardShortcut("w", modifiers: .command)
+            .frame(width: 0, height: 0)
             .opacity(0)
+            .allowsHitTesting(false)
             .accessibilityHidden(true)
         )
     }

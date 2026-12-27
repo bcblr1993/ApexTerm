@@ -711,60 +711,62 @@ public struct LocalDualPaneView: View {
 
             Divider()
 
-            HStack(spacing: 6) {
-                let selectedLocalURLs = visibleItems
-                    .filter { selectedPaths.contains($0.path) }
-                    .map { URL(fileURLWithPath: $0.path) }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    let selectedLocalURLs = visibleItems
+                        .filter { selectedPaths.contains($0.path) }
+                        .map { URL(fileURLWithPath: $0.path) }
 
-                ApexActionButton(
-                    "上传选中 (\(selectedLocalURLs.count))",
-                    icon: "arrow.right.circle",
-                    tint: ApexStyle.accent,
-                    size: .small
-                ) {
-                    onUploadURLs(selectedLocalURLs)
+                    ApexActionButton(
+                        "上传选中 (\(selectedLocalURLs.count))",
+                        icon: "arrow.right.circle",
+                        tint: ApexStyle.accent,
+                        size: .small
+                    ) {
+                        onUploadURLs(selectedLocalURLs)
+                    }
+                    .disabled(!isRemoteConnected || selectedLocalURLs.isEmpty)
+
+                    ApexActionButton(
+                        "下载到此目录",
+                        icon: "arrow.left.circle",
+                        tint: ApexStyle.success,
+                        size: .small
+                    ) {
+                        let expanded = LocalTerminalSession.expandPath(localPath)
+                        onDownloadSelectedRemoteToLocal(URL(fileURLWithPath: expanded, isDirectory: true))
+                    }
+                    .disabled(!isRemoteConnected || !hasSelectedRemoteItems)
+
+                    ApexActionButton(
+                        "目录对比",
+                        icon: "arrow.left.arrow.right",
+                        tint: ApexStyle.secondary,
+                        size: .small
+                    ) {
+                        diffEntries = SFTPDirectoryDiffComputer.computeDiff(
+                            localItems: visibleItems,
+                            remoteItems: remoteItems,
+                            includeHidden: showHidden
+                        )
+                        isShowingDiffSheet = true
+                    }
+                    .disabled(!isRemoteConnected)
                 }
-                .disabled(!isRemoteConnected || selectedLocalURLs.isEmpty)
-
-                ApexActionButton(
-                    "下载到此目录",
-                    icon: "arrow.left.circle",
-                    tint: ApexStyle.success,
-                    size: .small
-                ) {
-                    let expanded = LocalTerminalSession.expandPath(localPath)
-                    onDownloadSelectedRemoteToLocal(URL(fileURLWithPath: expanded, isDirectory: true))
-                }
-                .disabled(!isRemoteConnected || !hasSelectedRemoteItems)
-
-                Spacer()
-
-                ApexActionButton(
-                    "目录对比",
-                    icon: "arrow.left.arrow.right",
-                    tint: ApexStyle.secondary,
-                    size: .small
-                ) {
-                    diffEntries = SFTPDirectoryDiffComputer.computeDiff(
-                        localItems: visibleItems,
-                        remoteItems: remoteItems,
-                        includeHidden: showHidden
-                    )
-                    isShowingDiffSheet = true
-                }
-                .disabled(!isRemoteConnected)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
             .background(ApexStyle.surface)
 
             Divider()
 
             if isLoading && localItems.isEmpty {
-                VStack {
+                VStack(spacing: 8) {
                     Spacer()
-                    ProgressView("正在读取本地目录…")
+                    ApexMiniSpinner(size: 18, lineWidth: 2, tint: ApexStyle.accent)
+                    Text("正在读取本地目录…")
                         .font(.caption)
+                        .foregroundStyle(ApexStyle.secondary)
                     Spacer()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -800,6 +802,9 @@ public struct LocalDualPaneView: View {
         .onDisappear {
             loadTask?.cancel()
             loadTask = nil
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AppLockManager.appDidLockNotification)) { _ in
+            isShowingDiffSheet = false
         }
         .onChange(of: localPath) { _, newPath in
             if !isEditingPath {

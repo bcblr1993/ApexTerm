@@ -178,16 +178,29 @@ public struct KnownHostsSettingsView: View {
                 ApexActionButton("一键清理冲突项", icon: "wand.and.stars", tint: ApexStyle.warning, size: .small) {
                     var removedCount = 0
                     var failureMessages: [String] = []
+                    var seenEndpoints = Set<String>()
                     let conflictsSnapshot = manager.conflicts
                     for conflict in conflictsSnapshot {
-                        for item in conflict.conflictingEntries {
-                            do {
-                                if try manager.removeEntry(id: item.id) {
-                                    removedCount += 1
-                                }
-                            } catch {
-                                failureMessages.append(error.localizedDescription)
+                        guard seenEndpoints.insert(conflict.endpoint.lowercased()).inserted else { continue }
+                        let parsedHost: String
+                        let parsedPort: Int
+                        if conflict.endpoint.hasPrefix("["),
+                           let closeBracket = conflict.endpoint.firstIndex(of: "]") {
+                            parsedHost = String(conflict.endpoint[conflict.endpoint.index(after: conflict.endpoint.startIndex)..<closeBracket])
+                            let suffix = conflict.endpoint[conflict.endpoint.index(after: closeBracket)...]
+                            if suffix.hasPrefix(":"), let p = Int(suffix.dropFirst()) {
+                                parsedPort = p
+                            } else {
+                                parsedPort = 22
                             }
+                        } else {
+                            parsedHost = conflict.endpoint
+                            parsedPort = 22
+                        }
+                        do {
+                            removedCount += try manager.removeEntries(matchingEndpoint: parsedHost, port: parsedPort)
+                        } catch {
+                            failureMessages.append(error.localizedDescription)
                         }
                     }
                     if let firstError = failureMessages.first {

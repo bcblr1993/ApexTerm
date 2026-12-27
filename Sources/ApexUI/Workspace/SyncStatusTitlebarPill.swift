@@ -78,20 +78,19 @@ public struct SyncStatusTitlebarPill: View {
             .foregroundStyle(pillForegroundColor)
             .padding(.horizontal, pillText == nil ? 7 : 9)
             .frame(height: 24)
-            .animation(ApexStyle.hoverTransition) { content in
-                content
-                    .background(
-                        Capsule()
-                            .fill(pillBackgroundColor)
-                    )
-                    .overlay(
-                        Capsule()
-                            .stroke(pillBorderColor, lineWidth: 0.75)
-                    )
-            }
+            .background(
+                Capsule()
+                    .fill(pillBackgroundColor)
+            )
+            .overlay(
+                Capsule()
+                    .stroke(pillBorderColor, lineWidth: 0.75)
+            )
             .contentShape(Capsule())
+            .fixedSize()
         }
         .buttonStyle(.plain)
+        .transaction { $0.animation = nil }
         .onHover { hovering in
             isHovered = hovering
         }

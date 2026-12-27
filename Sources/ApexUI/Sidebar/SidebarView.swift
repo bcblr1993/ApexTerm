@@ -729,24 +729,26 @@ public struct SidebarView: View {
             Text("删除后无法从应用内恢复。")
         }
         .overlay(alignment: .bottom) {
-            if let toast = toastMessage {
-                HStack(spacing: 8) {
-                    Image(systemName: isToastSuccess ? "checkmark.circle.fill" : "info.circle.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(isToastSuccess ? ApexStyle.success : ApexStyle.warning)
-                    Text(toast)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(ApexStyle.primary)
+            Group {
+                if let toast = toastMessage {
+                    HStack(spacing: 8) {
+                        Image(systemName: isToastSuccess ? "checkmark.circle.fill" : "info.circle.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(isToastSuccess ? ApexStyle.success : ApexStyle.warning)
+                        Text(toast)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(ApexStyle.primary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .apexGlassCard(cornerRadius: 14, material: .regularMaterial, borderColor: ApexStyle.border.opacity(0.55), shadowRadius: 8)
+                    .padding(.bottom, 16)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .allowsHitTesting(false)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .apexGlassCard(cornerRadius: 14, material: .regularMaterial, borderColor: ApexStyle.border.opacity(0.55), shadowRadius: 8)
-                .padding(.bottom, 16)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-                .allowsHitTesting(false)
             }
+            .animation(.easeOut(duration: 0.2), value: toastMessage)
         }
-        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: toastMessage)
         .overlay {
             if isDropTargeted {
                 RoundedRectangle(cornerRadius: ApexStyle.radius)

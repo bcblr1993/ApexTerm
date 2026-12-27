@@ -1022,6 +1022,10 @@ private struct BehaviorSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+        .onReceive(NotificationCenter.default.publisher(for: AppLockManager.appDidLockNotification)) { _ in
+            isShowingAuditLogViewer = false
+            isShowingTriggerManager = false
+        }
         .sheet(isPresented: $isShowingAuditLogViewer) {
             AuditLogViewerSheet(logDirectoryPath: settings.sessionLogDirectory)
                 .apexTheme()
@@ -1220,6 +1224,10 @@ private struct BackupSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+        .onReceive(NotificationCenter.default.publisher(for: AppLockManager.appDidLockNotification)) { _ in
+            showingGroupExportSheet = false
+            showingGroupImportSheet = false
+        }
         .sheet(isPresented: $showingGroupExportSheet) {
             GroupShareExportSheet(store: SessionStore.shared) { summary in
                 alertTitle = "导出完成"

@@ -430,7 +430,11 @@ public struct TransferDrawer: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .background(ApexStyle.surface)
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { drawerWidth = $0 }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { newWidth in
+                if abs(newWidth - drawerWidth) > 8 {
+                    drawerWidth = newWidth
+                }
+            }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("transfer.drawer")
         } else if showsCollapsedPill && (manager.activeCount > 0 || !manager.tasks.isEmpty) {

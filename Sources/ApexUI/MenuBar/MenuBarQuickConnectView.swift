@@ -181,6 +181,12 @@ public struct MenuBarQuickConnectView: View {
                 TextField("搜索主机、IP、分组或标签…", text: $searchQuery)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
+                    .onSubmit {
+                        let split = categorizedSessions
+                        if let first = split.pinned.first ?? split.recent.first {
+                            triggerConnect(first)
+                        }
+                    }
                     .accessibilityIdentifier("menubar.searchField")
 
                 if !searchQuery.isEmpty {

@@ -126,9 +126,9 @@ public struct iCloudConflictDiffSheet: View {
             // Content
             Group {
                 if isLoading {
-                    VStack(spacing: 12) {
-                        ProgressView()
-                        Text("正在读取 iCloud 云端状态并比对差异...")
+                    VStack(spacing: 10) {
+                        ApexMiniSpinner(size: 18, lineWidth: 2, tint: ApexStyle.accent)
+                        Text("正在读取云端状态并比对差异...")
                             .font(.caption)
                             .foregroundStyle(ApexStyle.secondary)
                     }
@@ -176,23 +176,24 @@ public struct iCloudConflictDiffSheet: View {
 
                 Spacer()
 
+                let actionsDisabled = isLoading || errorMessage != nil || diff == nil
                 ApexActionButton("本地覆盖云端", icon: "arrow.up.circle", tint: ApexStyle.warning, size: .regular) {
                     onApplyStrategy(.overwriteCloud)
                     dismiss()
                 }
-                .disabled(isLoading)
+                .disabled(actionsDisabled)
 
                 ApexActionButton("云端覆盖本地", icon: "arrow.down.circle", tint: ApexStyle.error, size: .regular) {
                     onApplyStrategy(.overwriteLocal)
                     dismiss()
                 }
-                .disabled(isLoading)
+                .disabled(actionsDisabled)
 
                 ApexActionButton("应用智能双向合并", icon: "arrow.triangle.2.circlepath", tint: ApexStyle.accent, size: .regular, isProminent: true) {
                     onApplyStrategy(.smartMerge)
                     dismiss()
                 }
-                .disabled(isLoading)
+                .disabled(actionsDisabled)
                 .keyboardShortcut(.defaultAction)
             }
             .padding(ApexStyle.s4)

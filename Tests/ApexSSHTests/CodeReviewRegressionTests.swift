@@ -276,7 +276,10 @@ final class CodeReviewRegressionTests: XCTestCase {
         let body = rest.range(of: "\npublic struct ").map { rest[..<$0.lowerBound] } ?? rest
         XCTAssertFalse(body.contains(".animation(ApexStyle.springSnappy, value:"),
                        "ApexActionButton must not use value-based implicit animations")
-        XCTAssertTrue(body.contains(".animation(ApexStyle.springSnappy) { content in"))
+        XCTAssertFalse(body.contains(".animation("),
+                       "ApexActionButton must avoid implicit .animation(...) so button position and layout never fly or flash")
+        XCTAssertTrue(body.contains("withAnimation(ApexStyle.hoverTransition)"),
+                      "ApexActionButton hover should use explicit hoverTransition inside onHover only")
 
         let modal = try String(contentsOf: root.appendingPathComponent("Sources/ApexUI/Sidebar/SessionEditModal.swift"), encoding: .utf8)
         XCTAssertTrue(modal.contains("transaction.disablesAnimations = true"),

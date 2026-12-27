@@ -5,41 +5,60 @@ import ApexCore
 @MainActor
 public enum ApexStyle {
     public static var systemColorScheme: ColorScheme?
-    private static func dynamicSystemColor(_ keyPath: KeyPath<ThemePalette, String>) -> Color {
-        if !AppSettings.shared.followsSystemAppearance {
-            return color(AppSettings.shared.themePreset.palette[keyPath: keyPath])
-        }
-        let lightHex = TerminalThemePreset.nativeLight.palette[keyPath: keyPath]
-        let darkHex = TerminalThemePreset.modern.palette[keyPath: keyPath]
+    private static func makeDynamicSystemColor(lightHex: String, darkHex: String) -> Color {
+        let lightNS = NSColor(Color(hex: lightHex) ?? .primary)
+        let darkNS = NSColor(Color(hex: darkHex) ?? .primary)
         let nsColor = NSColor(name: nil) { appearance in
             let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            return NSColor(Color(hex: isDark ? darkHex : lightHex) ?? .primary)
+            return isDark ? darkNS : lightNS
         }
         return Color(nsColor: nsColor)
     }
 
-    public static var accent: Color { dynamicSystemColor(\.accent) }
+    private static let systemAccentColor = makeDynamicSystemColor(
+        lightHex: TerminalThemePreset.nativeLight.palette.accent,
+        darkHex: TerminalThemePreset.modern.palette.accent
+    )
+    private static let systemBorderColor = makeDynamicSystemColor(
+        lightHex: TerminalThemePreset.nativeLight.palette.border,
+        darkHex: TerminalThemePreset.modern.palette.border
+    )
+    private static let systemSuccessColor = makeDynamicSystemColor(
+        lightHex: TerminalThemePreset.nativeLight.palette.success,
+        darkHex: TerminalThemePreset.modern.palette.success
+    )
+    private static let systemWarningColor = makeDynamicSystemColor(
+        lightHex: TerminalThemePreset.nativeLight.palette.warning,
+        darkHex: TerminalThemePreset.modern.palette.warning
+    )
+    private static let systemErrorColor = makeDynamicSystemColor(
+        lightHex: TerminalThemePreset.nativeLight.palette.error,
+        darkHex: TerminalThemePreset.modern.palette.error
+    )
+    private static let systemSelectionColor = makeDynamicSystemColor(
+        lightHex: TerminalThemePreset.nativeLight.palette.selection,
+        darkHex: TerminalThemePreset.modern.palette.selection
+    )
+    private static let systemButtonAccentColor = makeDynamicSystemColor(
+        lightHex: ThemePalette.readable(TerminalThemePreset.nativeLight.palette.accent, on: ["#FFFFFF"]),
+        darkHex: ThemePalette.readable(TerminalThemePreset.modern.palette.accent, on: ["#FFFFFF"])
+    )
+
+    public static var accent: Color { AppSettings.shared.followsSystemAppearance ? systemAccentColor : color(AppSettings.shared.themePreset.palette.accent) }
     public static var surface: Color { AppSettings.shared.followsSystemAppearance ? Color(nsColor: .windowBackgroundColor) : color(AppSettings.shared.themePreset.palette.surface) }
     public static var subtleSurface: Color { AppSettings.shared.followsSystemAppearance ? Color(nsColor: .controlBackgroundColor) : color(AppSettings.shared.themePreset.palette.sidebar) }
     public static var primary: Color { AppSettings.shared.followsSystemAppearance ? .primary : color(AppSettings.shared.themePreset.palette.foreground) }
     public static var secondary: Color { AppSettings.shared.followsSystemAppearance ? .secondary : color(AppSettings.shared.themePreset.palette.secondary) }
-    public static var border: Color { dynamicSystemColor(\.border) }
-    public static var success: Color { dynamicSystemColor(\.success) }
-    public static var warning: Color { dynamicSystemColor(\.warning) }
-    public static var error: Color { dynamicSystemColor(\.error) }
+    public static var border: Color { AppSettings.shared.followsSystemAppearance ? systemBorderColor : color(AppSettings.shared.themePreset.palette.border) }
+    public static var success: Color { AppSettings.shared.followsSystemAppearance ? systemSuccessColor : color(AppSettings.shared.themePreset.palette.success) }
+    public static var warning: Color { AppSettings.shared.followsSystemAppearance ? systemWarningColor : color(AppSettings.shared.themePreset.palette.warning) }
+    public static var error: Color { AppSettings.shared.followsSystemAppearance ? systemErrorColor : color(AppSettings.shared.themePreset.palette.error) }
     public static var buttonAccent: Color {
-        if !AppSettings.shared.followsSystemAppearance {
-            return color(ThemePalette.readable(AppSettings.shared.themePreset.palette.accent, on: ["#FFFFFF"]))
-        }
-        let lightHex = ThemePalette.readable(TerminalThemePreset.nativeLight.palette.accent, on: ["#FFFFFF"])
-        let darkHex = ThemePalette.readable(TerminalThemePreset.modern.palette.accent, on: ["#FFFFFF"])
-        let nsColor = NSColor(name: nil) { appearance in
-            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            return NSColor(Color(hex: isDark ? darkHex : lightHex) ?? .accentColor)
-        }
-        return Color(nsColor: nsColor)
+        AppSettings.shared.followsSystemAppearance
+            ? systemButtonAccentColor
+            : color(ThemePalette.readable(AppSettings.shared.themePreset.palette.accent, on: ["#FFFFFF"]))
     }
-    public static var selection: Color { dynamicSystemColor(\.selection) }
+    public static var selection: Color { AppSettings.shared.followsSystemAppearance ? systemSelectionColor : color(AppSettings.shared.themePreset.palette.selection) }
     
     // MARK: - Spacing Grid (4pt / 8pt standard system)
     public static let sMicro: CGFloat = 2

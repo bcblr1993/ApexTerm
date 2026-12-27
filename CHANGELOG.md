@@ -2,6 +2,29 @@
 
 本项目的版本记录严格遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 与 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/) 规范。
 
+## [v1.39.5] - 2026-12-27 (Build 2026122704)
+
+### 🐞 问题修复 (Bug Fixes)
+- **根治 macOS 27 弹窗与工具栏持续对角线遮罩动画泄漏 (`ApexMiniSpinner`, `ApexIndeterminateProgressBar`)**：
+  - **根因定位**：`ApexMiniSpinner` 与 `ApexIndeterminateProgressBar` 在 `.onAppear` 中调用全局 `withAnimation(...repeatForever...)`，在弹窗与工具栏 `NSHostingView` 初次布局的同一事务内触发 `repeatForever`，污染外层 `AnimatedRootSizeFeature` 布局事务，导致检查更新弹窗（`UpdateSheetView`）的浅灰背景层及顶部工具栏监控胶囊持续从左上角向右下角循环伸缩移动、甚至挤压重叠相邻工具栏图标。
+  - **修复方案**：全面移除全局 `withAnimation(.repeatForever)`，改用 macOS 14+ 叶子节点隔离的 `.animation(_:body:)` 闭包仅作用于旋转圆弧 / 进度滑块自身，并将启动状态切换延迟至主队列下一帧，从机制上彻底杜绝动画泄漏至任何父容器、弹窗或工具栏。
+- **彻底修复连接服务器后顶部工具栏 57% 空载 CPU 与 `CA commit` 事务告警 (`MetricCapsuleView`)**：
+  - **根因定位**：`MetricCapsuleView` 与 `MetricDetailView` 在 `body` 中直接传入 `TimelineView(.periodic(from: .now, by: 10))`，每次重绘因 `.now` 变化生成全新调度实例，在 `NSToolbarItemViewer` 内引发高频约束重排死循环（空载 CPU 飙升至 ~57% 并反复打印 `Invalid attempt to open a new transaction during CA commit`）。
+  - **修复方案**：改为静态固定锚点 `Date(timeIntervalSinceReferenceDate: 0)`，实机连接真实 Linux 服务器后稳态空载 CPU 降至 **0.0%**，日志零 `CA commit` 告警。
+- **修复 macOS 27 原生弹窗右侧/底部白边间隙与工具栏视觉对齐 (`ApexThemeModifier`, `UpdateSheetView`, `SyncStatusTitlebarPill`, `WorkspaceView`)**：
+  - 在 `ApexThemeModifier` 统一追加 `.presentationBackground(ApexStyle.surface)`，使全应用所有 `.sheet` 与 `.popover` 在 macOS 27 原生圆角弹窗中 100% 满幅贴合、消除内外双层色差与白边间隙；
+  - 统一 `UpdateSheetView` 全状态宽度（`440pt`）并优化「已是最新版本」居中按钮排布，替换残留的不定长线性 `ProgressView()`；
+  - 对齐顶部工具栏 `MetricCapsuleView` 与 `SyncStatusTitlebarPill` 为统一 `24pt` 高度、移除工具栏内导致裁切与约束重算的 `.scaleEffect` / 外层布局弹簧动画及过小的 `.controlSize(.small)` 开关样式。
+- **修复多源云同步错误文案与手动检查更新响应 (`iCloudSyncPayload`, `UpdateManager`)**：
+  - 修正非 iCloud 同步源（WebDAV / SFTP / GitHub）不可用时误带 `iCloud 存储不可用` 前缀的问题；
+  - 修复启动静默检查进行期间手动点击菜单「检查更新…」未能立即弹出更新窗口的问题。
+
+### 🧪 质量门禁与性能对比 (Verification & Benchmarks)
+- **新增 macOS 27 动画隔离、工具栏零抖动与弹窗满幅回归测试 (`V39QualityAuditRegressionTests`, `TC-QA-11 ~ 14`)**：纳入 `RG-22` 发布门禁，全量 XCTest **1,108 项**（0 失败），Swift 6 零警告，8 大 Release 性能基准全部通过。
+- **macOS 27 实机三帧像素零漂移与稳态 CPU 验收**：
+  - `UpdateSheetView`（「已是最新版本」）连续 3 帧截图 SHA-256 逐像素 100% 一致，零遮罩移动、零白边间隙；
+  - 真实 Linux 服务器连接后监控胶囊从「监控连接中」切至实时 `CPU %` 稳态零偏移、无重叠，稳态 CPU **0.0%**，统一运行日志零 `CA commit` / `Publishing changes` / `AppKitProgressView` / 缺失 SF Symbol 故障。
+
 ## [v1.39.4] - 2026-12-27 (Build 2026122703)
 
 ### 🐞 问题修复 (Bug Fixes)

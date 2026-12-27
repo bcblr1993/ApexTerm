@@ -144,14 +144,14 @@ swift test
    ```bash
    git push origin master && git push origin "v<VERSION>"
    ```
-9. **创建 GitHub Release 并上传分发资产**：
+9. **创建 GitHub Release 并上传分发资产**：先将中英文简介及逐项更新说明写进发布说明文件的隐藏 `<!-- aethernative ... -->` YAML 区块（`summary.zh/en`、`notes[].title.zh/en`、`notes[].items[].zh/en`），用 `ruby scripts/check_site_release_notes.rb < release-notes.md` 检查；缺失时补齐再发布。
    ```bash
    gh release create "v<VERSION>" \
      .build/AetherTerm-v<VERSION>-macos-arm64.dmg \
      .build/AetherTerm-v<VERSION>-macos-arm64.tar.gz \
      .build/SHA256SUMS.txt \
      --title "AetherTerm v<VERSION>" \
-     --notes "..."
+     --notes-file release-notes.md
    ```
 10. **在线更新全链路闭环验收门禁（每版必测）**：
     ```bash
@@ -159,7 +159,7 @@ swift test
     ```
     断言 GitHub API 返回、分发包下载连通性、更新包解压验证、Bundle 规范及 SHA-256 清单 100% 绿色通过；
 11. **官方网站同步核验**：
-    确认官方网站触发同步并部署上线，核验 `releases.yaml` 与官网下载链接。
+    确认官方网站触发同步并部署上线，核验 `releases.yaml`、中英文版本页的简介与更新说明、官网下载链接。发布/编辑 Release 或手动同步时，GitHub Actions 会检查双语元数据，缺失则在运行日志和摘要中提醒，不阻断原有下载同步。
 
 ## 产品名称兼容
 

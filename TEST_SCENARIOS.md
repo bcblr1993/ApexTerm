@@ -473,6 +473,14 @@
 
 ---
 
+### 发布说明同步检查
+
+| 用例 ID | 场景描述 | 预期结果 | 自动化覆盖 |
+| :--- | :--- | :--- | :--- |
+| **TC-RELEASE-NOTES-01** | 官网双语 Release 元数据完整、CRLF、无区块、缺少任一语言、空更新条目、非法 YAML/不安全标签 | 完整内容通过，异常返回非零并指出缺失字段，Actions 显示提醒但继续下载同步 | `scripts/tests/test_site_release_notes.py` |
+
+---
+
 ## 三、 历史高频 Bug 与排查指南 (electerm / FinalShell 经验总结)
 
 1. **Bug 1: 终端持续输出海量日志导致 UI 完全死锁**

@@ -19,7 +19,29 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     if: github.event_name == 'workflow_dispatch' || !github.event.release.draft
+    permissions:
+      contents: read
     steps:
+      - name: 读取发布检查脚本
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: 检查官网中英文更新说明
+        shell: bash
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view --repo "$GITHUB_REPOSITORY" --json body --jq .body -- "$TAG" | ruby scripts/check_site_release_notes.rb; then
+            echo "✅ 官网中英文更新说明检查通过" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning title=官网更新说明检查::中英文说明缺失、格式错误或读取失败。请补齐 Release 正文的 aethernative 区块；下载同步仍会继续。"
+            echo "⚠️ 官网中英文更新说明检查未通过，请补齐 Release 正文的 aethernative 区块；下载同步仍会继续。" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: 通知 aethernative.com
         env:
           APP_ID: aetherterm

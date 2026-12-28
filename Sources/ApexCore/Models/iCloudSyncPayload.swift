@@ -18,6 +18,7 @@ public enum iCloudSyncStatus: Equatable, Sendable {
 
 /// Errors occurring during iCloud synchronization
 public enum iCloudSyncError: LocalizedError, Equatable {
+    case syncDisabled(String)
     case cloudUnavailable(String)
     case cloudDownloadingPlaceholder(String)
     case payloadCorrupted(String)
@@ -26,6 +27,8 @@ public enum iCloudSyncError: LocalizedError, Equatable {
     
     public var errorDescription: String? {
         switch self {
+        case .syncDisabled(let msg):
+            return msg
         case .cloudUnavailable(let msg):
             return "云同步存储不可用：\(msg)"
         case .cloudDownloadingPlaceholder(let msg):
@@ -37,6 +40,29 @@ public enum iCloudSyncError: LocalizedError, Equatable {
         case .mergeFailed(let msg):
             return "合并数据冲突失败：\(msg)"
         }
+    }
+}
+
+/// Snapshot of the latest sync outcome for an individual sync source.
+public struct SyncSourceStatusSnapshot: Equatable, Sendable {
+    public let source: SyncSourceType
+    public let isSuccess: Bool
+    public let timestamp: Date
+    public let summary: String
+    public let detail: String?
+
+    public init(
+        source: SyncSourceType,
+        isSuccess: Bool,
+        timestamp: Date = Date(),
+        summary: String,
+        detail: String? = nil
+    ) {
+        self.source = source
+        self.isSuccess = isSuccess
+        self.timestamp = timestamp
+        self.summary = summary
+        self.detail = detail
     }
 }
 

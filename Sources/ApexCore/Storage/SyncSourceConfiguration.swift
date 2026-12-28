@@ -302,6 +302,8 @@ public struct SyncActivityLogEntry: Identifiable, Equatable, Sendable {
 /// under the `sync.source.*` namespace.
 public struct SyncSourceConfiguration: Equatable, Sendable {
     public static let defaultsKeyPrefix = "sync.source."
+    private static let masterEnabledKey = "sync.source.masterEnabled"
+    private static let enabledSourcesKey = "sync.source.enabledSources"
     private static let typeKey = "sync.source.type"
     private static let intervalKey = "sync.source.interval"
     private static let pushOnChangeKey = "sync.source.pushOnChange"
@@ -310,7 +312,26 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
     private static let githubConfigKey = "sync.source.github.config"
     private static let webdavConfigKey = "sync.source.webdav.config"
 
-    public var sourceType: SyncSourceType
+    /// Master switch controlling whether cloud synchronization is enabled at all.
+    public var isSyncEnabled: Bool
+    /// Per-source individual switches controlling which backends participate in synchronization.
+    public var enabledSources: Set<SyncSourceType> {
+        didSet {
+            if !isSyncingSourceTypeInternally {
+                hasExplicitEnabledSources = true
+            }
+        }
+    }
+    /// Currently selected source tab in Settings (and legacy single-source fallback when individual switches were never explicitly edited).
+    public var sourceType: SyncSourceType {
+        didSet {
+            if !hasExplicitEnabledSources {
+                isSyncingSourceTypeInternally = true
+                enabledSources = [sourceType]
+                isSyncingSourceTypeInternally = false
+            }
+        }
+    }
     public var syncInterval: SyncIntervalOption
     public var pushOnChangeEnabled: Bool
     public var debounceSeconds: TimeInterval
@@ -318,7 +339,12 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
     public var github: GitHubSyncConfig
     public var webdav: WebDAVSyncConfig
 
+    private var hasExplicitEnabledSources: Bool
+    private var isSyncingSourceTypeInternally: Bool = false
+
     public init(
+        isSyncEnabled: Bool = true,
+        enabledSources: Set<SyncSourceType>? = nil,
         sourceType: SyncSourceType = .iCloud,
         syncInterval: SyncIntervalOption = .oneHour,
         pushOnChangeEnabled: Bool = true,
@@ -327,7 +353,15 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
         github: GitHubSyncConfig = GitHubSyncConfig(),
         webdav: WebDAVSyncConfig = WebDAVSyncConfig()
     ) {
+        self.isSyncEnabled = isSyncEnabled
         self.sourceType = sourceType
+        if let explicit = enabledSources {
+            self.enabledSources = explicit
+            self.hasExplicitEnabledSources = true
+        } else {
+            self.enabledSources = [sourceType]
+            self.hasExplicitEnabledSources = false
+        }
         self.syncInterval = syncInterval
         self.pushOnChangeEnabled = pushOnChangeEnabled
         self.debounceSeconds = max(0.05, min(60.0, debounceSeconds))
@@ -336,8 +370,56 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
         self.webdav = webdav
     }
 
-    public var activeSourceDisplayName: String {
-        switch sourceType {
+    public static func == (lhs: SyncSourceConfiguration, rhs: SyncSourceConfiguration) -> Bool {
+        lhs.isSyncEnabled == rhs.isSyncEnabled
+            && lhs.enabledSources == rhs.enabledSources
+            && lhs.sourceType == rhs.sourceType
+            && lhs.syncInterval == rhs.syncInterval
+            && lhs.pushOnChangeEnabled == rhs.pushOnChangeEnabled
+            && lhs.debounceSeconds == rhs.debounceSeconds
+            && lhs.sftp == rhs.sftp
+            && lhs.github == rhs.github
+            && lhs.webdav == rhs.webdav
+    }
+
+    public func isSourceEnabled(_ source: SyncSourceType) -> Bool {
+        enabledSources.contains(source)
+    }
+
+    public mutating func setSource(_ source: SyncSourceType, enabled: Bool) {
+        hasExplicitEnabledSources = true
+        if enabled {
+            enabledSources.insert(source)
+        } else {
+            enabledSources.remove(source)
+        }
+    }
+
+    /// Enabled sources in canonical `SyncSourceType.allCases` order (regardless of master switch).
+    public var orderedEnabledSources: [SyncSourceType] {
+        SyncSourceType.allCases.filter { enabledSources.contains($0) }
+    }
+
+    /// Sources that will actively participate in sync (empty when master switch is off).
+    public var effectiveEnabledSources: [SyncSourceType] {
+        isSyncEnabled ? orderedEnabledSources : []
+    }
+
+    /// Whether master switch is on and at least one source switch is enabled.
+    public var hasAnyActiveSource: Bool {
+        !effectiveEnabledSources.isEmpty
+    }
+
+    /// Returns a configuration copy targeting a specific source for single-backend construction.
+    public func targeting(_ source: SyncSourceType) -> SyncSourceConfiguration {
+        var copy = self
+        copy.hasExplicitEnabledSources = true
+        copy.sourceType = source
+        return copy
+    }
+
+    public func displayName(for source: SyncSourceType) -> String {
+        switch source {
         case .iCloud:
             return SyncSourceType.iCloud.displayName
         case .customSFTP:
@@ -360,9 +442,36 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
         }
     }
 
+    public var activeSourceDisplayName: String {
+        guard isSyncEnabled else {
+            return "云端同步已关闭"
+        }
+        let active = orderedEnabledSources
+        if active.isEmpty {
+            return "未启用同步源"
+        }
+        if active.count == 1 {
+            return displayName(for: active[0])
+        }
+        let names = active.map(\.shortName).joined(separator: " + ")
+        return "多源同步 (\(active.count)) · \(names)"
+    }
+
     public static func load(from defaults: UserDefaults = .standard) -> SyncSourceConfiguration {
+        let isSyncEnabled: Bool
+        if defaults.object(forKey: masterEnabledKey) != nil {
+            isSyncEnabled = defaults.bool(forKey: masterEnabledKey)
+        } else {
+            isSyncEnabled = true
+        }
         let sourceType = defaults.string(forKey: typeKey)
             .flatMap(SyncSourceType.init(rawValue:)) ?? .iCloud
+        let explicitEnabledSources: Set<SyncSourceType>?
+        if let rawList = defaults.stringArray(forKey: enabledSourcesKey) {
+            explicitEnabledSources = Set(rawList.compactMap(SyncSourceType.init(rawValue:)))
+        } else {
+            explicitEnabledSources = nil
+        }
         let syncInterval = defaults.string(forKey: intervalKey)
             .flatMap(SyncIntervalOption.init(rawValue:)) ?? .oneHour
         let pushOnChange: Bool
@@ -400,6 +509,8 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
             webdav = WebDAVSyncConfig()
         }
         return SyncSourceConfiguration(
+            isSyncEnabled: isSyncEnabled,
+            enabledSources: explicitEnabledSources,
             sourceType: sourceType,
             syncInterval: syncInterval,
             pushOnChangeEnabled: pushOnChange,
@@ -411,6 +522,13 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
     }
 
     public func save(to defaults: UserDefaults = .standard) {
+        defaults.set(isSyncEnabled, forKey: Self.masterEnabledKey)
+        if hasExplicitEnabledSources {
+            let orderedRaw = orderedEnabledSources.map(\.rawValue)
+            defaults.set(orderedRaw, forKey: Self.enabledSourcesKey)
+        } else {
+            defaults.removeObject(forKey: Self.enabledSourcesKey)
+        }
         defaults.set(sourceType.rawValue, forKey: Self.typeKey)
         defaults.set(syncInterval.rawValue, forKey: Self.intervalKey)
         defaults.set(pushOnChangeEnabled, forKey: Self.pushOnChangeKey)
@@ -427,6 +545,8 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
     }
 
     public static func reset(in defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: masterEnabledKey)
+        defaults.removeObject(forKey: enabledSourcesKey)
         defaults.removeObject(forKey: typeKey)
         defaults.removeObject(forKey: intervalKey)
         defaults.removeObject(forKey: pushOnChangeKey)

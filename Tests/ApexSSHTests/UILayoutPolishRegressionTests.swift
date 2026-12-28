@@ -25,6 +25,10 @@ final class UILayoutPolishRegressionTests: XCTestCase {
                        "GitHub repo TextField must put URL example in prompt, never in the label")
         XCTAssertFalse(source.contains("TextField(\n                \"WebDAV 服务地址 (如 https://dav.jianguoyun.com/dav/)\""),
                        "WebDAV URL TextField must put URL example in prompt, never in the label")
+        XCTAssertTrue(source.contains("settings.sync.masterToggle"),
+                      "CloudSyncSettingsView must expose a master sync switch")
+        XCTAssertTrue(source.contains("settings.sync.sourceToggle."),
+                      "CloudSyncSettingsView must expose individual per-source sync switches")
         XCTAssertTrue(source.contains(".pickerStyle(.segmented)\n                    .labelsHidden()"),
                       "Source segmented picker should hide redundant inner label inside ApexFormFieldRow")
         XCTAssertTrue(source.contains("prompt: Text(verbatim: \"owner/repo 或 https://github.com/owner/repo\")"),
@@ -320,14 +324,49 @@ final class UILayoutPolishRegressionTests: XCTestCase {
                 userDefaults: defaults
             )
             var cfg = manager.sourceConfiguration
+            cfg.setSource(.iCloud, enabled: true)
+            cfg.setSource(sourceType, enabled: true)
             cfg.sourceType = sourceType
             manager.updateSourceConfiguration(cfg)
 
             let view = CloudSyncSettingsView(syncManager: manager, sessionStore: store)
-                .frame(width: 720, height: 540)
+                .frame(width: 720, height: 640)
                 .apexTheme()
-            try renderSnapshot(view, size: CGSize(width: 720, height: 540), dark: false, to: outDir.appendingPathComponent(filename))
+            try renderSnapshot(view, size: CGSize(width: 720, height: 640), dark: false, to: outDir.appendingPathComponent(filename))
             try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        // 15 & 16: Cloud Sync Master Switch OFF vs Multi-Source ON
+        do {
+            let defaults = InMemoryTestUserDefaults()
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("apex_preview_sw_\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let store = SessionStore(baseDirectory: tempDir)
+            let manager = iCloudSyncManager(
+                storageBackend: nil,
+                sessionStore: store,
+                stateStorageURL: tempDir.appendingPathComponent("sync_state.json"),
+                userDefaults: defaults
+            )
+            var cfg = manager.sourceConfiguration
+            cfg.isSyncEnabled = true
+            cfg.setSource(.iCloud, enabled: true)
+            cfg.setSource(.githubRepo, enabled: true)
+            cfg.github.repositoryInput = "ops-team/aetherterm-vault"
+            cfg.sourceType = .githubRepo
+            manager.updateSourceConfiguration(cfg)
+            let onView = CloudSyncSettingsView(syncManager: manager, sessionStore: store)
+                .frame(width: 720, height: 640)
+                .apexTheme()
+            try renderSnapshot(onView, size: CGSize(width: 720, height: 640), dark: false, to: outDir.appendingPathComponent("15_sync_switches_on.png"))
+
+            cfg.isSyncEnabled = false
+            manager.updateSourceConfiguration(cfg)
+            let offView = CloudSyncSettingsView(syncManager: manager, sessionStore: store)
+                .frame(width: 720, height: 640)
+                .apexTheme()
+            try renderSnapshot(offView, size: CGSize(width: 720, height: 640), dark: false, to: outDir.appendingPathComponent("16_sync_switches_off.png"))
         }
 
         // 2: SSH Key Import Sheet

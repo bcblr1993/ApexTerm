@@ -28,6 +28,7 @@ public struct SyncStatusTitlebarPill: View {
     }
 
     private enum VisualState {
+        case disabled
         case syncing
         case successPulse
         case conflict
@@ -38,6 +39,9 @@ public struct SyncStatusTitlebarPill: View {
     }
 
     private var visualState: VisualState {
+        if !syncManager.isSyncEnabled || !syncManager.hasAnyEnabledSource {
+            return .disabled
+        }
         if case .syncing = syncManager.syncStatus {
             return .syncing
         }
@@ -106,6 +110,9 @@ public struct SyncStatusTitlebarPill: View {
     @ViewBuilder
     private var pillLeadingIcon: some View {
         switch visualState {
+        case .disabled:
+            Image(systemName: "icloud.slash")
+                .font(.system(size: 10.5, weight: .medium))
         case .syncing:
             ApexMiniSpinner(size: 10, lineWidth: 1.5, tint: ApexStyle.accent)
         case .successPulse:
@@ -131,6 +138,8 @@ public struct SyncStatusTitlebarPill: View {
 
     private var pillText: String? {
         switch visualState {
+        case .disabled:
+            return nil
         case .syncing:
             return "同步中"
         case .successPulse:
@@ -148,6 +157,8 @@ public struct SyncStatusTitlebarPill: View {
 
     private var pillForegroundColor: Color {
         switch visualState {
+        case .disabled:
+            return isHovered ? ApexStyle.primary : ApexStyle.secondary.opacity(0.75)
         case .syncing:
             return ApexStyle.accent
         case .successPulse:
@@ -165,6 +176,8 @@ public struct SyncStatusTitlebarPill: View {
 
     private var pillBackgroundColor: Color {
         switch visualState {
+        case .disabled:
+            return isHovered ? ApexStyle.primary.opacity(0.08) : Color.clear
         case .syncing:
             return ApexStyle.accent.opacity(isHovered ? 0.20 : 0.14)
         case .successPulse:
@@ -180,6 +193,8 @@ public struct SyncStatusTitlebarPill: View {
 
     private var pillBorderColor: Color {
         switch visualState {
+        case .disabled:
+            return isHovered ? ApexStyle.border.opacity(0.7) : Color.clear
         case .syncing:
             return ApexStyle.accent.opacity(0.38)
         case .successPulse:
@@ -194,6 +209,12 @@ public struct SyncStatusTitlebarPill: View {
     }
 
     private var tooltipText: String {
+        if !syncManager.isSyncEnabled {
+            return "云端同步总开关已关闭（点击可快速开启或调整同步源）"
+        }
+        if !syncManager.hasAnyEnabledSource {
+            return "尚未启用任何同步源（点击可开启同步源开关）"
+        }
         if let summary = syncManager.lastSyncSummary {
             return "\(syncManager.activeSourceDisplayName) · \(summary)"
         }
@@ -201,6 +222,9 @@ public struct SyncStatusTitlebarPill: View {
     }
 
     private var accessibilityLabelText: String {
+        if !syncManager.isSyncEnabled {
+            return "云端同步状态：总开关已关闭"
+        }
         if let label = pillText {
             return "云端同步状态：\(label)，同步源 \(syncManager.activeSourceDisplayName)"
         }
@@ -232,44 +256,90 @@ public struct SyncStatusTitlebarPill: View {
 
                 Spacer()
 
-                if syncManager.isAutoSyncEnabled {
-                    Text(syncManager.syncInterval.displayName)
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(ApexStyle.accent)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(ApexStyle.accent.opacity(0.12), in: Capsule())
+                Toggle("", isOn: $syncManager.isSyncEnabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .accessibilityLabel("开启云端同步总开关")
+                    .accessibilityIdentifier("titlebar.syncMasterToggle")
+            }
+
+            // Per-source quick switch strip
+            VStack(spacing: 4) {
+                ForEach(SyncSourceType.allCases) { source in
+                    let isOn = syncManager.isSourceEnabled(source)
+                    HStack(spacing: 6) {
+                        Image(systemName: source.iconName)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(syncManager.isSyncEnabled && isOn ? ApexStyle.accent : ApexStyle.secondary)
+                            .frame(width: 16)
+                        Text(source.displayName)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(syncManager.isSyncEnabled ? ApexStyle.primary : ApexStyle.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { syncManager.isSourceEnabled(source) },
+                            set: { enabled in
+                                syncManager.setSourceEnabled(source, enabled: enabled)
+                            }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        .disabled(!syncManager.isSyncEnabled)
+                        .accessibilityLabel("启用 \(source.displayName) 同步")
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
                 }
             }
+            .padding(.vertical, 4)
+            .background(ApexStyle.subtleSurface.opacity(0.6), in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
+            .overlay(
+                RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
+                    .stroke(ApexStyle.border.opacity(0.5), lineWidth: 0.75)
+            )
+            .opacity(syncManager.isSyncEnabled ? 1.0 : 0.65)
 
             // Current summary / error card
             VStack(alignment: .leading, spacing: 4) {
-                if let summary = syncManager.lastSyncSummary {
-                    HStack(spacing: 6) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(ApexStyle.success)
-                        Text(summary)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(ApexStyle.primary)
-                    }
-                }
-
-                if let errorDetail = activeErrorMessage {
-                    HStack(alignment: .top, spacing: 6) {
-                        Image(systemName: syncManager.hasConflict ? "exclamationmark.triangle.fill" : "xmark.octagon.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(syncManager.hasConflict ? ApexStyle.warning : ApexStyle.error)
-                            .padding(.top, 1)
-                        Text(errorDetail)
-                            .font(.system(size: 11))
-                            .foregroundStyle(syncManager.hasConflict ? ApexStyle.warning : ApexStyle.error)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                } else if syncManager.lastSyncSummary == nil {
-                    Text("尚未执行过同步，点击下方按钮立即同步配置。")
+                if !syncManager.isSyncEnabled {
+                    Text("云端同步总开关已关闭，所有自动与定时同步已暂停。")
                         .font(.system(size: 11))
                         .foregroundStyle(ApexStyle.secondary)
+                } else if !syncManager.hasAnyEnabledSource {
+                    Text("请在上方开启至少一个同步源开关。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(ApexStyle.warning)
+                } else {
+                    if let summary = syncManager.lastSyncSummary {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(ApexStyle.success)
+                            Text(summary)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(ApexStyle.primary)
+                        }
+                    }
+
+                    if let errorDetail = activeErrorMessage {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: syncManager.hasConflict ? "exclamationmark.triangle.fill" : "xmark.octagon.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(syncManager.hasConflict ? ApexStyle.warning : ApexStyle.error)
+                                .padding(.top, 1)
+                            Text(errorDetail)
+                                .font(.system(size: 11))
+                                .foregroundStyle(syncManager.hasConflict ? ApexStyle.warning : ApexStyle.error)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    } else if syncManager.lastSyncSummary == nil {
+                        Text("尚未执行过同步，点击下方按钮立即同步配置。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(ApexStyle.secondary)
+                    }
                 }
             }
             .padding(ApexStyle.s2)
@@ -332,7 +402,7 @@ public struct SyncStatusTitlebarPill: View {
                 ) {
                     triggerSyncNow()
                 }
-                .disabled(isManualSyncing || isCurrentlySyncing)
+                .disabled(isManualSyncing || isCurrentlySyncing || !syncManager.isSyncEnabled || !syncManager.hasAnyEnabledSource)
 
                 Spacer()
 

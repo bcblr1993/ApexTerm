@@ -70,26 +70,57 @@ public struct CloudSyncSettingsContent: View {
 
     public var body: some View {
         Group {
-            // Section 1: Source Selection & Credentials
+            // Section 1: Master Switch & Per-Source Individual Switches
             Section {
                 HStack(spacing: ApexStyle.s3) {
-                    Image(systemName: draftConfig.sourceType.iconName)
+                    Image(systemName: draftConfig.isSyncEnabled ? "externaldrive.badge.icloud" : "icloud.slash")
                         .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(ApexStyle.accent)
+                        .foregroundStyle(draftConfig.isSyncEnabled ? ApexStyle.accent : ApexStyle.secondary)
                         .frame(width: 34, height: 34)
-                        .background(ApexStyle.accent.opacity(0.11), in: RoundedRectangle(cornerRadius: 8))
+                        .background(
+                            (draftConfig.isSyncEnabled ? ApexStyle.accent : ApexStyle.secondary).opacity(0.11),
+                            in: RoundedRectangle(cornerRadius: 8)
+                        )
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("多源云端配置同步 (Cloud Vault)")
+                        Text("开启云端配置同步 (Cloud Vault)")
                             .font(.system(size: 13.5, weight: .semibold))
-                        Text(draftConfig.sourceType.subtitle)
+                        Text(masterSwitchSubtitle)
                             .font(.caption)
                             .foregroundStyle(ApexStyle.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+
+                    Spacer(minLength: ApexStyle.s2)
+
+                    Toggle("", isOn: Binding(
+                        get: { draftConfig.isSyncEnabled },
+                        set: { enabled in
+                            draftConfig.isSyncEnabled = enabled
+                            applyDraftConfiguration()
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .accessibilityLabel("开启云端配置同步总开关")
+                    .accessibilityIdentifier("settings.sync.masterToggle")
                 }
                 .padding(.vertical, 2)
 
+                ForEach(SyncSourceType.allCases) { source in
+                    perSourceToggleRow(source)
+                }
+            } header: {
+                Text("同步开关")
+            } footer: {
+                Text("总开关关闭时，所有自动推送与定时同步将立即暂停，各同步源的独立开关与配置参数均完整保留。")
+                    .font(.caption)
+                    .foregroundStyle(ApexStyle.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            // Section 2: Source Selection & Credentials
+            Section {
                 ApexFormFieldRow("同步源", labelWidth: Self.formLabelWidth) {
                     Picker("同步源", selection: $draftConfig.sourceType) {
                         ForEach(SyncSourceType.allCases) { source in
@@ -107,7 +138,19 @@ public struct CloudSyncSettingsContent: View {
 
                 sourceSpecificFields
             } header: {
-                Text("同步源配置")
+                HStack(spacing: ApexStyle.s2) {
+                    Text("同步源配置")
+                    Spacer()
+                    let isEditingSourceActive = draftConfig.isSyncEnabled && draftConfig.isSourceEnabled(draftConfig.sourceType)
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(isEditingSourceActive ? ApexStyle.success : ApexStyle.secondary.opacity(0.55))
+                            .frame(width: 6, height: 6)
+                        Text(isEditingSourceActive ? "当前源已启用" : (draftConfig.isSyncEnabled ? "当前源未开启" : "总开关已关闭"))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(isEditingSourceActive ? ApexStyle.success : ApexStyle.secondary)
+                    }
+                }
             } footer: {
                 if let footerText = sourceFooterText {
                     Text(footerText)
@@ -117,20 +160,22 @@ public struct CloudSyncSettingsContent: View {
                 }
             }
 
-            // Section 2: Scheduling & Sync Strategy
+            // Section 3: Scheduling & Sync Strategy
             Section {
                 Toggle("开启自动同步", isOn: $syncManager.isAutoSyncEnabled)
+                    .disabled(!draftConfig.isSyncEnabled)
 
                 Picker("定时同步周期", selection: $syncManager.syncInterval) {
                     ForEach(SyncIntervalOption.allCases) { option in
                         Text(option.displayName).tag(option)
                     }
                 }
-                .disabled(!syncManager.isAutoSyncEnabled)
+                .disabled(!draftConfig.isSyncEnabled || !syncManager.isAutoSyncEnabled)
 
                 VStack(alignment: .leading, spacing: 3) {
                     Toggle("变更后自动推送 (4 秒防抖合并)", isOn: $syncManager.pushOnChangeEnabled)
-                    Text("新增或编辑主机、命令片段、书签及隧道后自动防抖推送至当前同步源，避免遗漏未同步更改。")
+                        .disabled(!draftConfig.isSyncEnabled)
+                    Text("新增或编辑主机、命令片段、书签及隧道后自动防抖推送至所有已启用的同步源，避免遗漏未同步更改。")
                         .font(.caption)
                         .foregroundStyle(ApexStyle.secondary)
                 }
@@ -140,11 +185,12 @@ public struct CloudSyncSettingsContent: View {
                         Text(strategy.rawValue).tag(strategy)
                     }
                 }
+                .disabled(!draftConfig.isSyncEnabled)
             } header: {
                 Text("同步策略与周期")
             }
 
-            // Section 3: Status, Connection Test & Manual Actions
+            // Section 4: Status, Connection Test & Manual Actions
             Section {
                 VStack(alignment: .leading, spacing: ApexStyle.s3) {
                     statusSummaryBar
@@ -175,7 +221,7 @@ public struct CloudSyncSettingsContent: View {
                         ) {
                             runSync(strategy: nil)
                         }
-                        .disabled(isSyncingAction)
+                        .disabled(isSyncingAction || !draftConfig.hasAnyActiveSource)
 
                         ApexActionButton(
                             "测试连接",
@@ -196,7 +242,7 @@ public struct CloudSyncSettingsContent: View {
                         ) {
                             pendingForceSyncAction = .overwriteCloud
                         }
-                        .disabled(isSyncingAction)
+                        .disabled(isSyncingAction || !draftConfig.hasAnyActiveSource)
 
                         ApexActionButton(
                             "强制下载",
@@ -206,7 +252,7 @@ public struct CloudSyncSettingsContent: View {
                         ) {
                             pendingForceSyncAction = .overwriteLocal
                         }
-                        .disabled(isSyncingAction)
+                        .disabled(isSyncingAction || !draftConfig.hasAnyActiveSource)
 
                         ApexActionButton(
                             "冲突对比...",
@@ -228,6 +274,12 @@ public struct CloudSyncSettingsContent: View {
         .onAppear {
             draftConfig = syncManager.sourceConfiguration
             refreshStoredCredentialFlags()
+        }
+        .onChange(of: syncManager.sourceConfiguration) { _, latest in
+            if draftConfig != latest {
+                draftConfig = latest
+                refreshStoredCredentialFlags()
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: AppLockManager.appDidLockNotification)) { _ in
             showingSyncDiffSheet = false
@@ -266,6 +318,122 @@ public struct CloudSyncSettingsContent: View {
                     ? "将使用本机当前会话、片段、书签与隧道覆盖 \(syncManager.activeSourceDisplayName) 中的远端配置。"
                     : "将使用 \(syncManager.activeSourceDisplayName) 的远端配置替换本机数据，操作不可撤销。"
             )
+        }
+    }
+
+    // MARK: - Master & Per-Source Switch Rows
+
+    private var masterSwitchSubtitle: String {
+        guard draftConfig.isSyncEnabled else {
+            return "总开关已关闭，所有自动推送与定时同步均已暂停"
+        }
+        let enabledCount = draftConfig.orderedEnabledSources.count
+        if enabledCount == 0 {
+            return "总开关已开启，请在下方至少开启一个同步源开关"
+        }
+        return "已启用 \(enabledCount) 个同步源 · 明文密码与私钥绝不离开本机钥匙串"
+    }
+
+    private func perSourceToggleRow(_ source: SyncSourceType) -> some View {
+        let isOn = draftConfig.isSourceEnabled(source)
+        let isEffective = draftConfig.isSyncEnabled && isOn
+        let isSelectedForEdit = draftConfig.sourceType == source
+        let snapshot = syncManager.perSourceStatus[source]
+
+        return HStack(spacing: ApexStyle.s2) {
+            Image(systemName: source.iconName)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(isEffective ? ApexStyle.accent : ApexStyle.secondary)
+                .frame(width: 24, height: 24)
+                .background(
+                    (isEffective ? ApexStyle.accent : ApexStyle.secondary).opacity(isEffective ? 0.12 : 0.08),
+                    in: RoundedRectangle(cornerRadius: 6)
+                )
+
+            VStack(alignment: .leading, spacing: 1.5) {
+                HStack(spacing: 6) {
+                    Text(source.displayName)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(draftConfig.isSyncEnabled ? ApexStyle.primary : ApexStyle.secondary)
+                    if let snapshot, isEffective {
+                        Circle()
+                            .fill(snapshot.isSuccess ? ApexStyle.success : ApexStyle.error)
+                            .frame(width: 5.5, height: 5.5)
+                    }
+                }
+
+                Text(perSourceSubtitle(for: source, snapshot: snapshot, isEffective: isEffective))
+                    .font(.caption)
+                    .foregroundStyle(ApexStyle.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: ApexStyle.s2)
+
+            Button {
+                draftConfig.sourceType = source
+                connectionTestResult = nil
+                applyDraftConfiguration()
+            } label: {
+                Text(isSelectedForEdit ? "配置中" : "配置")
+                    .font(.system(size: 10.5, weight: isSelectedForEdit ? .semibold : .medium))
+                    .foregroundStyle(isSelectedForEdit ? ApexStyle.accent : ApexStyle.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule().fill(isSelectedForEdit ? ApexStyle.accent.opacity(0.12) : ApexStyle.subtleSurface)
+                    )
+                    .overlay(
+                        Capsule().stroke(
+                            isSelectedForEdit ? ApexStyle.accent.opacity(0.35) : ApexStyle.border.opacity(0.65),
+                            lineWidth: 0.75
+                        )
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("在下方查看或编辑 \(source.displayName) 参数")
+
+            Toggle("", isOn: Binding(
+                get: { draftConfig.isSourceEnabled(source) },
+                set: { enabled in
+                    draftConfig.setSource(source, enabled: enabled)
+                    if enabled {
+                        draftConfig.sourceType = source
+                    }
+                    applyDraftConfiguration()
+                }
+            ))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .disabled(!draftConfig.isSyncEnabled)
+            .accessibilityLabel("启用 \(source.displayName) 同步")
+            .accessibilityIdentifier("settings.sync.sourceToggle.\(source.rawValue)")
+        }
+        .opacity(draftConfig.isSyncEnabled ? 1.0 : 0.65)
+    }
+
+    private func perSourceSubtitle(for source: SyncSourceType, snapshot: SyncSourceStatusSnapshot?, isEffective: Bool) -> String {
+        if let snapshot, isEffective {
+            return snapshot.summary
+        }
+        switch source {
+        case .iCloud:
+            return "通过个人 macOS iCloud Drive 自动多机同步"
+        case .customSFTP:
+            if let sid = draftConfig.sftp.sessionId,
+               let session = sessionStore.sessions.first(where: { $0.id == sid }) {
+                return "\(session.name) (\(session.username)@\(session.host):\(session.port))"
+            }
+            let host = draftConfig.sftp.host.trimmingCharacters(in: .whitespacesAndNewlines)
+            return host.isEmpty ? "未配置自定义 SFTP 服务器" : "\(host):\(draftConfig.sftp.port)"
+        case .githubRepo:
+            let repo = draftConfig.github.repositoryInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            return repo.isEmpty ? "未配置 GitHub 私有仓库" : "\(repo) (\(draftConfig.github.branch))"
+        case .webdav:
+            let url = draftConfig.webdav.baseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+            return url.isEmpty ? "未配置 WebDAV 服务地址" : url
         }
     }
 
@@ -727,6 +895,8 @@ public struct CloudSyncSettingsContent: View {
     }
 
     private var statusIndicatorColor: Color {
+        if !draftConfig.isSyncEnabled { return ApexStyle.secondary.opacity(0.55) }
+        if !draftConfig.hasAnyActiveSource { return ApexStyle.warning }
         if syncManager.hasConflict { return ApexStyle.warning }
         switch syncManager.syncStatus {
         case .idle: return ApexStyle.secondary.opacity(0.7)
@@ -738,6 +908,12 @@ public struct CloudSyncSettingsContent: View {
     }
 
     private var statusDescription: String {
+        if !draftConfig.isSyncEnabled {
+            return "云端同步总开关已关闭"
+        }
+        if !draftConfig.hasAnyActiveSource {
+            return "尚未启用任何同步源 · 请在上方开启至少一个同步源开关"
+        }
         switch syncManager.syncStatus {
         case .idle:
             return "就绪 · 当前源：\(syncManager.activeSourceDisplayName)"

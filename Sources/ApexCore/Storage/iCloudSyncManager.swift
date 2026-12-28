@@ -19,6 +19,23 @@ public final class iCloudSyncManager: ObservableObject {
     @Published public private(set) var consecutiveFailureCount: Int = 0
     @Published public private(set) var hasConflict: Bool = false
     @Published public private(set) var recentActivityLog: [SyncActivityLogEntry] = []
+    @Published public private(set) var perSourceStatus: [SyncSourceType: SyncSourceStatusSnapshot] = [:]
+
+    /// Master switch controlling whether cloud synchronization is enabled.
+    @Published public var isSyncEnabled: Bool {
+        didSet {
+            guard !isUpdatingConfigInternally else { return }
+            isUpdatingConfigInternally = true
+            sourceConfiguration.isSyncEnabled = isSyncEnabled
+            sourceConfiguration.save(to: userDefaults)
+            isUpdatingConfigInternally = false
+            if !isSyncEnabled {
+                cancelPendingDebouncedSync()
+            }
+            activeSourceDisplayName = computeActiveSourceDisplayName(for: sourceConfiguration)
+            reconfigureAutoSyncTimer()
+        }
+    }
 
     @Published public var sourceConfiguration: SyncSourceConfiguration {
         didSet {
@@ -173,6 +190,7 @@ public final class iCloudSyncManager: ObservableObject {
         self.hasExplicitStorageBackend = (storageBackend != nil)
 
         let loadedConfig = SyncSourceConfiguration.load(from: userDefaults)
+        self.isSyncEnabled = loadedConfig.isSyncEnabled
         self.sourceConfiguration = loadedConfig
         self.syncInterval = loadedConfig.syncInterval
         self.pushOnChangeEnabled = loadedConfig.pushOnChangeEnabled
@@ -238,10 +256,33 @@ public final class iCloudSyncManager: ObservableObject {
 
     // MARK: - Multi-Source Configuration & Connection Testing
 
+    /// Whether at least one individual sync source switch is enabled (independent of master switch).
+    public var hasAnyEnabledSource: Bool {
+        !sourceConfiguration.orderedEnabledSources.isEmpty
+    }
+
+    /// Sources currently active for sync (empty when master switch is off).
+    public var effectiveEnabledSources: [SyncSourceType] {
+        sourceConfiguration.effectiveEnabledSources
+    }
+
+    /// Returns whether the specified sync source's individual switch is enabled.
+    public func isSourceEnabled(_ source: SyncSourceType) -> Bool {
+        sourceConfiguration.isSourceEnabled(source)
+    }
+
+    /// Toggles an individual sync source switch on or off and persists the updated configuration.
+    public func setSourceEnabled(_ source: SyncSourceType, enabled: Bool) {
+        var updated = sourceConfiguration
+        updated.setSource(source, enabled: enabled)
+        updateSourceConfiguration(updated)
+    }
+
     /// Updates and persists the sync source configuration, re-routing active storage and scheduling timers.
     public func updateSourceConfiguration(_ newConfig: SyncSourceConfiguration) {
         isUpdatingConfigInternally = true
         sourceConfiguration = newConfig
+        isSyncEnabled = newConfig.isSyncEnabled
         syncInterval = newConfig.syncInterval
         pushOnChangeEnabled = newConfig.pushOnChangeEnabled
         isUpdatingConfigInternally = false
@@ -249,35 +290,67 @@ public final class iCloudSyncManager: ObservableObject {
         syncDerivedConfigState()
     }
 
-    /// Tests connectivity and write readiness for the currently active sync backend.
+    /// Tests connectivity and write readiness for the currently selected sync source (or a specific source).
     public func testActiveSourceConnection() async -> SyncConnectionTestResult {
+        await testConnection(for: sourceConfiguration.sourceType)
+    }
+
+    /// Tests connectivity and write readiness for a specific sync source, regardless of switch state.
+    public func testConnection(for source: SyncSourceType) async -> SyncConnectionTestResult {
         refreshSessionSnapshotCache()
-        return await activeBackend.testConnection()
+        let backend = resolveBackend(for: source)
+        return await backend.testConnection()
     }
 
     private func syncDerivedConfigState() {
         isUpdatingConfigInternally = true
+        isSyncEnabled = sourceConfiguration.isSyncEnabled
         syncInterval = sourceConfiguration.syncInterval
         pushOnChangeEnabled = sourceConfiguration.pushOnChangeEnabled
         isUpdatingConfigInternally = false
         refreshSessionSnapshotCache()
         dynamicBackend = buildDynamicBackend(for: sourceConfiguration)
         activeSourceDisplayName = computeActiveSourceDisplayName(for: sourceConfiguration)
-        if !pushOnChangeEnabled {
+        if !isSyncEnabled || !hasAnyEnabledSource || !pushOnChangeEnabled {
             cancelPendingDebouncedSync()
         }
         reconfigureAutoSyncTimer()
     }
 
-    private func computeActiveSourceDisplayName(for config: SyncSourceConfiguration) -> String {
+    private func computeDisplayName(for source: SyncSourceType, in config: SyncSourceConfiguration) -> String {
         if hasExplicitStorageBackend && backendFactory == nil {
             return storageBackend.backendDisplayName
         }
-        if config.sourceType == .customSFTP, let sid = config.sftp.sessionId,
+        if source == .customSFTP, let sid = config.sftp.sessionId,
            let session = sessionStore.sessions.first(where: { $0.id == sid }) {
             return "SFTP · \(session.host)"
         }
-        return config.activeSourceDisplayName
+        return config.displayName(for: source)
+    }
+
+    private func computeActiveSourceDisplayName(for config: SyncSourceConfiguration) -> String {
+        guard config.isSyncEnabled else {
+            return "云端同步已关闭"
+        }
+        let active = config.orderedEnabledSources
+        if active.isEmpty {
+            return "未启用同步源"
+        }
+        if hasExplicitStorageBackend && backendFactory == nil {
+            return storageBackend.backendDisplayName
+        }
+        if active.count == 1 {
+            return computeDisplayName(for: active[0], in: config)
+        }
+        let names = active.map(\.shortName).joined(separator: " + ")
+        return "多源同步 (\(active.count)) · \(names)"
+    }
+
+    private func resolveBackend(for source: SyncSourceType) -> CloudStorageBackend {
+        if hasExplicitStorageBackend && backendFactory == nil {
+            return storageBackend
+        }
+        return buildDynamicBackend(for: sourceConfiguration.targeting(source))
     }
 
     private func buildDynamicBackend(for config: SyncSourceConfiguration) -> CloudStorageBackend {
@@ -313,7 +386,7 @@ public final class iCloudSyncManager: ObservableObject {
 
     /// Schedules a debounced sync push after local edits, coalescing rapid bursts into a single remote sync.
     public func scheduleDebouncedSync(reason: String = "local_change") {
-        guard pushOnChangeEnabled else {
+        guard isSyncEnabled, hasAnyEnabledSource, pushOnChangeEnabled else {
             cancelPendingDebouncedSync()
             return
         }
@@ -328,7 +401,7 @@ public final class iCloudSyncManager: ObservableObject {
             }
             guard let self, !Task.isCancelled else { return }
             self.debouncedSyncTask = nil
-            guard self.pushOnChangeEnabled else { return }
+            guard self.isSyncEnabled, self.hasAnyEnabledSource, self.pushOnChangeEnabled else { return }
             ApexLog.sync.debug("Executing debounced sync push (reason: \(reason, privacy: .public))")
             _ = try? await self.syncNow()
         }
@@ -382,6 +455,8 @@ public final class iCloudSyncManager: ObservableObject {
         refreshSessionSnapshotCache()
         guard !isApplyingRemoteChanges,
               !applyingRemoteChangesLock.withLock({ $0 }),
+              isSyncEnabled,
+              hasAnyEnabledSource,
               isAutoSyncEnabled,
               pushOnChangeEnabled else {
             return
@@ -547,11 +622,13 @@ public final class iCloudSyncManager: ObservableObject {
     }
 
     /// Computes a read-only preview diff between local state and remote vault without mutating either side.
-    public func previewDiff() async throws -> iCloudSyncDiff {
+    public func previewDiff(for source: SyncSourceType? = nil) async throws -> iCloudSyncDiff {
         refreshSessionSnapshotCache()
-        let backend = activeBackend
+        let targetSource = source ?? sourceConfiguration.sourceType
+        let backend = resolveBackend(for: targetSource)
+        let targetName = computeDisplayName(for: targetSource, in: sourceConfiguration)
         guard await backend.isCloudAvailableAsync() else {
-            throw iCloudSyncError.cloudUnavailable("当前同步源 (\(activeSourceDisplayName)) 不可用，请检查配置与网络连接")
+            throw iCloudSyncError.cloudUnavailable("当前同步源 (\(targetName)) 不可用，请检查配置与网络连接")
         }
 
         let rawCloudData = try await backend.readPayloadDataAsync()
@@ -631,53 +708,217 @@ public final class iCloudSyncManager: ObservableObject {
 
     private func executeSingleSyncPass(strategy: iCloudConflictStrategy) async throws -> iCloudSyncResult {
         refreshSessionSnapshotCache()
-        let backend = activeBackend
-        let sourceName = computeActiveSourceDisplayName(for: sourceConfiguration)
-        activeSourceDisplayName = sourceName
+        let displayName = computeActiveSourceDisplayName(for: sourceConfiguration)
+        activeSourceDisplayName = displayName
 
+        guard isSyncEnabled else {
+            throw iCloudSyncError.syncDisabled("云端同步总开关已关闭，请先开启同步总开关")
+        }
+
+        let targets = sourceConfiguration.orderedEnabledSources
+        guard !targets.isEmpty else {
+            throw iCloudSyncError.syncDisabled("尚未启用任何同步源，请至少开启一个同步源开关")
+        }
+
+        // Single explicit injected backend (used by deterministic single-backend tests)
+        if hasExplicitStorageBackend && backendFactory == nil {
+            let source = targets[0]
+            let sourceName = storageBackend.backendDisplayName
+            let result = try await executeSyncOnBackend(
+                storageBackend,
+                source: source,
+                sourceName: sourceName,
+                strategy: strategy,
+                recordGlobalStatus: true
+            )
+            return result
+        }
+
+        // Single enabled source fast path
+        if targets.count == 1 {
+            let source = targets[0]
+            let backend = resolveBackend(for: source)
+            let sourceName = computeDisplayName(for: source, in: sourceConfiguration)
+            return try await executeSyncOnBackend(
+                backend,
+                source: source,
+                sourceName: sourceName,
+                strategy: strategy,
+                recordGlobalStatus: true
+            )
+        }
+
+        // Multi-source simultaneous sync: attempt every enabled source independently so one
+        // unreachable backend never blocks healthy backends.
+        var succeededSources: [SyncSourceType] = []
+        var failedDetails: [(source: SyncSourceType, name: String, error: Error)] = []
+        var totalUploadedSessions = 0
+        var totalDownloadedSessions = 0
+        var totalUploadedSnippets = 0
+        var totalDownloadedSnippets = 0
+        var lastResult: iCloudSyncResult? = nil
+
+        for source in targets {
+            let backend = resolveBackend(for: source)
+            let sourceName = computeDisplayName(for: source, in: sourceConfiguration)
+            do {
+                let res = try await executeSyncOnBackend(
+                    backend,
+                    source: source,
+                    sourceName: sourceName,
+                    strategy: strategy,
+                    recordGlobalStatus: false
+                )
+                succeededSources.append(source)
+                totalUploadedSessions += res.uploadedSessionsCount
+                totalDownloadedSessions += res.downloadedSessionsCount
+                totalUploadedSnippets += res.uploadedSnippetsCount
+                totalDownloadedSnippets += res.downloadedSnippetsCount
+                lastResult = res
+            } catch {
+                failedDetails.append((source: source, name: sourceName, error: error))
+            }
+        }
+
+        if failedDetails.isEmpty, let final = lastResult {
+            let names = succeededSources.map(\.shortName).joined(separator: " / ")
+            let aggregated = iCloudSyncResult(
+                timestamp: final.timestamp,
+                uploadedSessionsCount: totalUploadedSessions,
+                downloadedSessionsCount: totalDownloadedSessions,
+                totalSessionsCount: final.totalSessionsCount,
+                uploadedSnippetsCount: totalUploadedSnippets,
+                downloadedSnippetsCount: totalDownloadedSnippets,
+                totalSnippetsCount: final.totalSnippetsCount,
+                message: "已完成 \(succeededSources.count) 个同步源同步（\(names)）"
+            )
+            recordSyncSuccess(aggregated, sourceName: displayName)
+            return aggregated
+        }
+
+        let failedSummary = failedDetails
+            .map { "\($0.name)：\($0.error.localizedDescription)" }
+            .joined(separator: "；")
+        let errMessage = succeededSources.isEmpty
+            ? "所有已启用同步源均失败：\(failedSummary)"
+            : "部分同步完成（成功 \(succeededSources.count)/\(targets.count)），失败项：\(failedSummary)"
+        let aggregatedError = iCloudSyncError.writeFailed(errMessage)
+        recordSyncFailure(aggregatedError, sourceName: displayName)
+        throw aggregatedError
+    }
+
+    private func executeSyncOnBackend(
+        _ backend: CloudStorageBackend,
+        source: SyncSourceType,
+        sourceName: String,
+        strategy: iCloudConflictStrategy,
+        recordGlobalStatus: Bool
+    ) async throws -> iCloudSyncResult {
         guard await backend.isCloudAvailableAsync() else {
             let err = iCloudSyncError.cloudUnavailable("当前同步源 (\(sourceName)) 不可用，请检查配置或登录状态")
-            ApexLog.sync.warning("Cloud sync skipped: active storage backend unavailable")
-            recordSyncFailure(err, unavailableReason: err.localizedDescription, sourceName: sourceName)
+            ApexLog.sync.warning("Cloud sync skipped: storage backend unavailable (\(sourceName, privacy: .public))")
+            perSourceStatus[source] = SyncSourceStatusSnapshot(
+                source: source,
+                isSuccess: false,
+                summary: "未就绪",
+                detail: err.localizedDescription
+            )
+            if recordGlobalStatus {
+                recordSyncFailure(err, unavailableReason: err.localizedDescription, sourceName: sourceName)
+            } else {
+                appendActivityLog(SyncActivityLogEntry(
+                    timestamp: Date(),
+                    sourceName: sourceName,
+                    isSuccess: false,
+                    summary: "未就绪",
+                    detail: err.localizedDescription
+                ))
+            }
             throw err
         }
-        
-        syncStatus = .syncing(step: "正在从 \(sourceName) 检索云端数据...")
-        
+
+        syncStatus = .syncing(step: "正在同步 \(sourceName)...")
+
         let rawCloudData: Data?
         do {
             rawCloudData = try await backend.readPayloadDataAsync()
         } catch let syncErr as iCloudSyncError {
             ApexLog.sync.error("Cloud read failed: \(ApexLog.sanitize(syncErr.localizedDescription), privacy: .public)")
-            if case .cloudDownloadingPlaceholder(let msg) = syncErr {
-                recordSyncFailure(syncErr, unavailableReason: msg, sourceName: sourceName)
+            perSourceStatus[source] = SyncSourceStatusSnapshot(
+                source: source,
+                isSuccess: false,
+                summary: "读取失败",
+                detail: syncErr.localizedDescription
+            )
+            if recordGlobalStatus {
+                if case .cloudDownloadingPlaceholder(let msg) = syncErr {
+                    recordSyncFailure(syncErr, unavailableReason: msg, sourceName: sourceName)
+                } else {
+                    recordSyncFailure(syncErr, sourceName: sourceName)
+                }
             } else {
-                recordSyncFailure(syncErr, sourceName: sourceName)
+                appendActivityLog(SyncActivityLogEntry(
+                    timestamp: Date(),
+                    sourceName: sourceName,
+                    isSuccess: false,
+                    summary: "读取失败",
+                    detail: syncErr.localizedDescription
+                ))
             }
             throw syncErr
         } catch {
             ApexLog.sync.error("Cloud read unexpected error: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
             let syncErr = iCloudSyncError.payloadCorrupted(error.localizedDescription)
-            recordSyncFailure(syncErr, sourceName: sourceName)
+            perSourceStatus[source] = SyncSourceStatusSnapshot(
+                source: source,
+                isSuccess: false,
+                summary: "读取失败",
+                detail: syncErr.localizedDescription
+            )
+            if recordGlobalStatus {
+                recordSyncFailure(syncErr, sourceName: sourceName)
+            } else {
+                appendActivityLog(SyncActivityLogEntry(
+                    timestamp: Date(),
+                    sourceName: sourceName,
+                    isSuccess: false,
+                    summary: "读取失败",
+                    detail: syncErr.localizedDescription
+                ))
+            }
             throw syncErr
         }
-        
+
         let result: iCloudSyncResult
-        
+
         if let data = rawCloudData {
-            // Existing Cloud Vault - parse and apply conflict strategy
             let remotePayload: iCloudSyncPayload
             do {
                 remotePayload = try decoder.decode(iCloudSyncPayload.self, from: data)
             } catch {
                 ApexLog.sync.error("Failed to decode remote sync payload: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
-                // Preserve automatic .corrupted backup of malformed or truncated remote JSON
                 _ = await backend.backupCorruptedPayload(data)
                 let err = iCloudSyncError.payloadCorrupted("云端数据解码失败（已自动创建 .corrupted 备份）：\(error.localizedDescription)")
-                recordSyncFailure(err, sourceName: sourceName)
+                perSourceStatus[source] = SyncSourceStatusSnapshot(
+                    source: source,
+                    isSuccess: false,
+                    summary: "数据损坏",
+                    detail: err.localizedDescription
+                )
+                if recordGlobalStatus {
+                    recordSyncFailure(err, sourceName: sourceName)
+                } else {
+                    appendActivityLog(SyncActivityLogEntry(
+                        timestamp: Date(),
+                        sourceName: sourceName,
+                        isSuccess: false,
+                        summary: "数据损坏",
+                        detail: err.localizedDescription
+                    ))
+                }
                 throw err
             }
-            
+
             do {
                 switch strategy {
                 case .smartMerge:
@@ -689,21 +930,69 @@ public final class iCloudSyncManager: ObservableObject {
                 }
             } catch {
                 ApexLog.sync.error("Cloud sync strategy failed: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
-                recordSyncFailure(error, sourceName: sourceName)
+                perSourceStatus[source] = SyncSourceStatusSnapshot(
+                    source: source,
+                    isSuccess: false,
+                    summary: "同步失败",
+                    detail: error.localizedDescription
+                )
+                if recordGlobalStatus {
+                    recordSyncFailure(error, sourceName: sourceName)
+                } else {
+                    appendActivityLog(SyncActivityLogEntry(
+                        timestamp: Date(),
+                        sourceName: sourceName,
+                        isSuccess: false,
+                        summary: "同步失败",
+                        detail: error.localizedDescription
+                    ))
+                }
                 throw error
             }
         } else {
-            // First time initialization: Upload local payload to cloud
             do {
                 result = try await performForceUpload(backend: backend)
             } catch {
                 ApexLog.sync.error("Cloud initial upload failed: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
-                recordSyncFailure(error, sourceName: sourceName)
+                perSourceStatus[source] = SyncSourceStatusSnapshot(
+                    source: source,
+                    isSuccess: false,
+                    summary: "上传失败",
+                    detail: error.localizedDescription
+                )
+                if recordGlobalStatus {
+                    recordSyncFailure(error, sourceName: sourceName)
+                } else {
+                    appendActivityLog(SyncActivityLogEntry(
+                        timestamp: Date(),
+                        sourceName: sourceName,
+                        isSuccess: false,
+                        summary: "上传失败",
+                        detail: error.localizedDescription
+                    ))
+                }
                 throw error
             }
         }
-        
-        recordSyncSuccess(result, sourceName: sourceName)
+
+        perSourceStatus[source] = SyncSourceStatusSnapshot(
+            source: source,
+            isSuccess: true,
+            timestamp: result.timestamp,
+            summary: "已同步 · \(result.totalSessionsCount) 主机 / \(result.totalSnippetsCount) 片段",
+            detail: result.message
+        )
+        if recordGlobalStatus {
+            recordSyncSuccess(result, sourceName: sourceName)
+        } else {
+            appendActivityLog(SyncActivityLogEntry(
+                timestamp: result.timestamp,
+                sourceName: sourceName,
+                isSuccess: true,
+                summary: "\(sourceName) 已同步",
+                detail: result.message
+            ))
+        }
         return result
     }
 
@@ -2003,7 +2292,7 @@ public final class iCloudSyncManager: ObservableObject {
     
     private func reconfigureAutoSyncTimer() {
         stopAutoSyncTimer()
-        guard isAutoSyncEnabled, let interval = syncInterval.intervalSeconds else {
+        guard isSyncEnabled, hasAnyEnabledSource, isAutoSyncEnabled, let interval = syncInterval.intervalSeconds else {
             return
         }
         startAutoSyncTimer(interval: interval)
@@ -2036,6 +2325,7 @@ public final class iCloudSyncManager: ObservableObject {
     public func resetPreferences() {
         conflictStrategy = .smartMerge
         isAutoSyncEnabled = false
+        perSourceStatus = [:]
         SyncSourceConfiguration.reset(in: userDefaults)
         updateSourceConfiguration(SyncSourceConfiguration())
     }

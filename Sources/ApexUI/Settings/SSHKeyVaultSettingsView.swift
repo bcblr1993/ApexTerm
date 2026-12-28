@@ -1034,7 +1034,7 @@ public struct SSHKeyImportSheetView: View {
                                 .accessibilityLabel("私钥内容")
 
                             if privateKey.isEmpty {
-                                Text("-----BEGIN OPENSSH PRIVATE KEY-----\n粘贴完整私钥内容...")
+                                Text("在此粘贴完整 PEM / OpenSSH 私钥内容...")
                                     .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(ApexStyle.secondary.opacity(0.6))
                                     .padding(.horizontal, 11)

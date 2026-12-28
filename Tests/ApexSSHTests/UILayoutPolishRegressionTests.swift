@@ -211,10 +211,10 @@ final class UILayoutPolishRegressionTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: sidebarTempDir) }
         let sidebarStore = SessionStore(baseDirectory: sidebarTempDir)
         sidebarStore.sessions = [
-            Session(name: "k8s-prod-01", host: "10.0.1.10", username: "ops", folder: "常用会话", environmentTier: .prod),
-            Session(name: "db-primary", host: "10.0.1.20", username: "postgres", folder: "常用会话", environmentTier: .prod),
-            Session(name: "gateway-edge", host: "10.0.1.30", username: "root", folder: "常用会话"),
-            Session(name: "qa-runner-01", host: "10.8.8.71", username: "deploy", folder: "公司测试机器", environmentTier: .staging)
+            Session(name: "k8s-prod-01", host: "198.51.100.10", username: "ops", folder: "常用会话", environmentTier: .prod),
+            Session(name: "db-primary", host: "198.51.100.20", username: "postgres", folder: "常用会话", environmentTier: .prod),
+            Session(name: "gateway-edge", host: "198.51.100.30", username: "root", folder: "常用会话"),
+            Session(name: "qa-runner-01", host: "203.0.113.71", username: "deploy", folder: "公司测试机器", environmentTier: .staging)
         ]
         let sidebarPreview = SidebarView(
             store: sidebarStore,

@@ -2,6 +2,17 @@
 
 本项目的版本记录严格遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 与 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/) 规范。
 
+## [v2.2.1] - 2026-12-28 (Build 2026122805)
+
+### 🐞 问题修复 (Bug Fixes)
+- **修复自托管 Vaultwarden 1.37+/1.38+ 拒绝登录报错缺少 `Bitwarden-Client-Version` 请求头 (`BitwardenSyncBackend`)**：
+  - 在全部 Bitwarden / Vaultwarden HTTP 请求中统一补齐 `Bitwarden-Client-Name: cli`、`Bitwarden-Client-Version: 2026.7.0`、`Device-Type: 21` 与登录 `Auth-Email` 标准客户端请求头，完整兼容 Vaultwarden 1.38.0 及新版 Bitwarden 协议校验。
+- **修复 Bitwarden 认证与接口错误被误报为「云端同步数据损坏」及空错误串解析问题 (`iCloudSyncManager`, `BitwardenSyncBackend`)**：
+  - 透传 `BitwardenSyncError` 不再被外层错误包装误加「云端同步数据损坏或格式不兼容」前缀；优化 `extractErrorMessage` 跳过空 `error_description` 字符串，优先提取 Vaultwarden `errorModel.message`。
+
+### 🧪 质量门禁与性能对比 (Verification & Benchmarks)
+- **增强 `BitwardenSyncTests` (`RG-19`)**：Mock Vaultwarden 服务器强制校验 `Bitwarden-Client-Version` 与 `Bitwarden-Client-Name` 请求头；全量 XCTest **1,137 项**全部通过，Swift 6 严格并发模式 **0 警告**，8 大 Release 性能基准全部通过。
+
 ## [v2.2.0] - 2026-12-28 (Build 2026122804)
 
 ### ✨ 新增特性 (Features)

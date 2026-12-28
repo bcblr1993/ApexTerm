@@ -132,6 +132,7 @@ public struct SSHKeyVaultSettingsView: View {
                     }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
+                    .tint(ApexStyle.secondary)
                     .fixedSize()
                     .help("导出或恢复口令加密的 .aetherkeyvault 密钥库备份")
                     .accessibilityLabel("密钥库加密备份与恢复")
@@ -308,6 +309,7 @@ public struct SSHKeyVaultSettingsView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
+                .tint(ApexStyle.secondary)
                 .fixedSize()
                 .disabled(isAuthorizingPrivateKeyAccess)
                 .accessibilityLabel("查看或导出私钥")
@@ -367,8 +369,10 @@ public struct SSHKeyVaultSettingsView: View {
     // MARK: - Deploy Sheet
     private var deployKeySheet: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("一键免密公钥分发 (ssh-copy-id)")
-                .font(.system(size: 15, weight: .bold))
+            HStack(spacing: ApexStyle.s3) {
+                Image(systemName: "key.fill").apexHeaderIcon()
+                Text("一键免密公钥分发 (ssh-copy-id)").apexHeaderTitle()
+            }
                 .foregroundColor(ApexStyle.primary)
             
             if let key = selectedKeyForDeploy {
@@ -426,12 +430,10 @@ public struct SSHKeyVaultSettingsView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: ApexStyle.s2) {
                 Image(systemName: "lock.shield.fill")
-                    .font(.system(size: 16))
-                    .foregroundColor(ApexStyle.accent)
+                    .apexHeaderIcon()
                 VStack(alignment: .leading, spacing: 2) {
                     Text("私钥内容 · \(payload.key.name)")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundColor(ApexStyle.primary)
+                        .apexHeaderTitle()
                     Text("\(payload.key.algorithm.rawValue) · \(payload.key.fingerprintSHA256)")
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundColor(ApexStyle.secondary)
@@ -575,11 +577,10 @@ public struct SSHKeyVaultSettingsView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: ApexStyle.s2) {
                 Image(systemName: "lock.doc.fill")
-                    .font(.system(size: 17))
-                    .foregroundStyle(ApexStyle.accent)
+                    .apexHeaderIcon()
                 VStack(alignment: .leading, spacing: 2) {
                     Text("导出加密备份 (.aetherkeyvault)")
-                        .font(.system(size: 15, weight: .bold))
+                        .apexHeaderTitle()
                     Text("将全部 \(vaultManager.keys.count) 把密钥及私钥/口令通过 PBKDF2 + AES-256-GCM 加密打包")
                         .font(.caption)
                         .foregroundStyle(ApexStyle.secondary)
@@ -665,11 +666,10 @@ public struct SSHKeyVaultSettingsView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: ApexStyle.s2) {
                 Image(systemName: "arrow.down.doc.fill")
-                    .font(.system(size: 17))
-                    .foregroundStyle(ApexStyle.accent)
+                    .apexHeaderIcon()
                 VStack(alignment: .leading, spacing: 2) {
                     Text("恢复密钥库备份")
-                        .font(.system(size: 15, weight: .bold))
+                        .apexHeaderTitle()
                     if let header = pendingRestoreHeader {
                         Text("包含 \(header.keyCount) 把密钥（\(header.keyNames.prefix(3).joined(separator: "、"))\(header.keyNames.count > 3 ? " 等" : "")）")
                             .font(.caption)
@@ -967,15 +967,11 @@ public struct SSHKeyImportSheetView: View {
             // Modal Header
             HStack(spacing: ApexStyle.s3) {
                 Image(systemName: "key.fill")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(ApexStyle.accent)
-                    .frame(width: 38, height: 38)
-                    .background(ApexStyle.accent.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
+                    .apexHeaderIcon()
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("导入 SSH 密钥到安全保险库")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(ApexStyle.primary)
+                        .apexHeaderTitle()
                     Text("私钥将通过 macOS 系统钥匙串加密隔离存储，支持 PEM 与 OpenSSH 格式")
                         .font(.caption)
                         .foregroundStyle(ApexStyle.secondary)

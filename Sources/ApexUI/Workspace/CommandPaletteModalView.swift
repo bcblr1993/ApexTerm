@@ -80,7 +80,7 @@ public struct CommandPaletteModalView: View {
                 case .exportTranscript:
                     return "将当前终端缓冲区导出为纯文本 (.txt) 或原始 ANSI (.ansi)"
                 default:
-                    return "功能操作"
+                    return ""
                 }
             }()
             items.append(

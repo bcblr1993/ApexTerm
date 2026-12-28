@@ -50,15 +50,11 @@ public struct iCloudConflictDiffSheet: View {
             // Header
             HStack(spacing: ApexStyle.s3) {
                 Image(systemName: "icloud.and.arrow.down")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(ApexStyle.accent)
-                    .frame(width: 38, height: 38)
-                    .background(ApexStyle.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                    .apexHeaderIcon()
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("iCloud 同步差异预览")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(ApexStyle.primary)
+                        .apexHeaderTitle()
 
                     if let diff, let device = diff.remoteDeviceName {
                         Text("远端设备：\(device)\(diff.remoteLastModified.map { " · 更新于 \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "")")

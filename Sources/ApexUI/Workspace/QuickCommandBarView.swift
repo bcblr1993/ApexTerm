@@ -321,12 +321,10 @@ public struct VariableInputSheet: View {
         VStack(alignment: .leading, spacing: ApexStyle.s4) {
             HStack {
                 Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundColor(ApexStyle.accent)
-                    .accessibilityHidden(true)
+                    .apexHeaderIcon()
                 VStack(alignment: .leading, spacing: 2) {
                     Text(snippet.title)
-                        .font(.headline)
+                        .apexHeaderTitle()
                         .lineLimit(1)
                     Text("请为以下变量输入参数值")
                         .font(.caption)
@@ -446,7 +444,7 @@ public struct VariableInputSheet: View {
 }
 
 /// Sheet to add or edit a command snippet
-private struct AddSnippetSheet: View {
+struct AddSnippetSheet: View {
     let isEditing: Bool
     @Binding var title: String
     @Binding var command: String
@@ -459,11 +457,9 @@ private struct AddSnippetSheet: View {
         VStack(alignment: .leading, spacing: ApexStyle.s4) {
             HStack {
                 Image(systemName: isEditing ? "pencil.circle.fill" : "plus.square.fill")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundColor(ApexStyle.accent)
-                    .accessibilityHidden(true)
+                    .apexHeaderIcon()
                 Text(isEditing ? "编辑快捷命令" : "新建快捷命令")
-                    .font(.headline)
+                    .apexHeaderTitle()
                 Spacer()
                 ApexIconButton(icon: "xmark", label: "关闭", size: 22, iconSize: 10) {
                     onCancel()

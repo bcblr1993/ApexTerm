@@ -22,6 +22,8 @@ public struct CloudSyncSettingsView: View {
             CloudSyncSettingsContent(syncManager: syncManager, sessionStore: sessionStore)
         }
         .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .background(ApexStyle.surface)
     }
 }
 

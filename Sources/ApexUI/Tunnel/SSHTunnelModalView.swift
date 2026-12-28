@@ -25,11 +25,10 @@ public struct SSHTunnelModalView: View {
             HStack {
                 HStack(spacing: ApexStyle.s2) {
                     Image(systemName: "arrow.triangle.swap")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundColor(ApexStyle.accent)
+                        .apexHeaderIcon()
                     VStack(alignment: .leading, spacing: 2) {
                         Text("SSH 端口转发与隧道管理")
-                            .font(.headline)
+                            .apexHeaderTitle()
                         Text("配置与监控 Local (-L)、Remote (-R) 与 Dynamic SOCKS5 (-D) 隧道")
                             .font(.caption)
                             .foregroundColor(ApexStyle.secondary)
@@ -516,10 +515,9 @@ struct AddOrEditTunnelSheet: View {
         VStack(alignment: .leading, spacing: ApexStyle.s4) {
             HStack {
                 Image(systemName: "arrow.triangle.swap")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundColor(ApexStyle.accent)
+                    .apexHeaderIcon()
                 Text(existingTunnel == nil ? "新建端口转发隧道" : "编辑端口转发隧道")
-                    .font(.headline)
+                    .apexHeaderTitle()
                 Spacer()
             }
             
@@ -675,7 +673,7 @@ struct AddOrEditTunnelSheet: View {
     }
 }
 
-private struct TunnelDiagnosticsSheet: View {
+struct TunnelDiagnosticsSheet: View {
     let tunnel: SSHTunnel
     let session: Session?
     let availableSessions: [Session]
@@ -690,11 +688,10 @@ private struct TunnelDiagnosticsSheet: View {
         VStack(alignment: .leading, spacing: ApexStyle.s3) {
             HStack(spacing: ApexStyle.s2) {
                 Image(systemName: "stethoscope")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundColor(ApexStyle.accent)
+                    .apexHeaderIcon()
                 VStack(alignment: .leading, spacing: 2) {
                     Text("隧道链路诊断 · \(tunnel.name)")
-                        .font(.headline)
+                        .apexHeaderTitle()
                     Text(tunnel.openSSHSpecifier)
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(ApexStyle.secondary)
@@ -857,7 +854,7 @@ private struct TunnelDiagnosticsSheet: View {
     }
 }
 
-private struct TunnelLogViewerSheet: View {
+struct TunnelLogViewerSheet: View {
     let tunnel: SSHTunnel
     @ObservedObject var tunnelManager: SSHTunnelManager
     @Environment(\.dismiss) private var dismiss
@@ -867,11 +864,10 @@ private struct TunnelLogViewerSheet: View {
         VStack(alignment: .leading, spacing: ApexStyle.s3) {
             HStack(spacing: ApexStyle.s2) {
                 Image(systemName: "text.alignleft")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(ApexStyle.accent)
+                    .apexHeaderIcon()
                 VStack(alignment: .leading, spacing: 2) {
                     Text("隧道实时诊断输出 · \(tunnel.name)")
-                        .font(.headline)
+                        .apexHeaderTitle()
                     Text("显示最近 \(lines.count) 行 stderr / 重连事件")
                         .font(.caption)
                         .foregroundColor(ApexStyle.secondary)

@@ -91,10 +91,7 @@ public struct MenuBarQuickConnectView: View {
     private var headerSection: some View {
         HStack(spacing: ApexStyle.s2) {
             Image(systemName: "terminal.fill")
-                .font(.system(size: 13, weight: .bold))
-                .foregroundColor(ApexStyle.accent)
-                .frame(width: 26, height: 26)
-                .background(ApexStyle.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
+                .apexHeaderIcon(compact: true)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text("AetherTerm")

@@ -323,10 +323,7 @@ public struct QuickEditorView: View {
             // Header Bar
             HStack(spacing: 12) {
                 Image(systemName: fileIcon(for: item.name))
-                    .font(.system(size: 16))
-                    .foregroundColor(ApexStyle.accent)
-                    .frame(width: 34, height: 34)
-                    .background(ApexStyle.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                    .apexHeaderIcon()
                 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 8) {
@@ -770,7 +767,7 @@ public struct QuickEditorView: View {
     }
 }
 
-private struct QuickEditorDiffLine: Identifiable, Equatable {
+struct QuickEditorDiffLine: Identifiable, Equatable {
     enum Kind: Equatable {
         case context
         case removed
@@ -781,7 +778,7 @@ private struct QuickEditorDiffLine: Identifiable, Equatable {
     let text: String
 }
 
-private struct QuickEditorDiffSnapshot: Identifiable {
+struct QuickEditorDiffSnapshot: Identifiable {
     let id = UUID()
     let remoteText: String
     let lines: [QuickEditorDiffLine]
@@ -848,7 +845,7 @@ private struct QuickEditorDiffSnapshot: Identifiable {
     }
 }
 
-private struct QuickEditorDiffSheet: View {
+struct QuickEditorDiffSheet: View {
     let fileName: String
     let snapshot: QuickEditorDiffSnapshot
     let onUseRemote: () -> Void
@@ -858,11 +855,10 @@ private struct QuickEditorDiffSheet: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "arrow.left.arrow.right")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(ApexStyle.accent)
+                    .apexHeaderIcon()
                 VStack(alignment: .leading, spacing: 2) {
                     Text("与服务器最新内容对比 · \(fileName)")
-                        .font(.system(size: 14, weight: .semibold))
+                        .apexHeaderTitle()
                     Text(snapshot.hasChanges
                          ? "远端相对当前编辑：+\(snapshot.addedCount) 行 / -\(snapshot.removedCount) 行"
                          : "当前编辑内容与服务器完全一致")

@@ -283,6 +283,119 @@ final class UILayoutPolishRegressionTests: XCTestCase {
         }
     }
 
+    // MARK: - 5e. FolderManagerSheet & FolderStylePicker zero-clipping, aligned row actions & neutral menu tint
+
+    func testFolderManagerAndStylePickerLayoutAlignmentAndMenuTint() throws {
+        // 1. Style picker geometry must never overflow its popover frame (6-col icon grid == 8-swatch color row == innerWidth)
+        XCTAssertEqual(
+            FolderStylePickerContent.iconGridWidth,
+            FolderStylePickerContent.colorRowWidth,
+            accuracy: 0.5,
+            "Icon grid and color swatch row must have identical width for crisp edge alignment"
+        )
+        XCTAssertLessThanOrEqual(
+            FolderStylePickerContent.colorRowWidth + FolderStylePickerContent.horizontalPadding * 2,
+            FolderStylePickerContent.popoverWidth,
+            "Style picker content + padding must fit completely inside popoverWidth with zero horizontal clipping"
+        )
+
+        let pickerHost = NSHostingView(
+            rootView: FolderStylePickerContent(
+                defaultIcon: SessionFolder.defaultIcon(for: "生产环境"),
+                selectedIcon: nil,
+                selectedColorHex: nil,
+                onSelect: { _, _ in },
+                onReset: {}
+            )
+            .apexTheme()
+        )
+        pickerHost.frame = NSRect(x: 0, y: 0, width: FolderStylePickerContent.popoverWidth, height: 220)
+        pickerHost.layoutSubtreeIfNeeded()
+        XCTAssertLessThanOrEqual(
+            pickerHost.fittingSize.width,
+            FolderStylePickerContent.popoverWidth + 0.5,
+            "Rendered FolderStylePickerContent must never exceed popoverWidth"
+        )
+
+        // 2. FolderManagerSheet source guards: aligned columns, popover theme & bottom arrow, neutral merge menu tint
+        let folderManagerSource = try String(
+            contentsOf: repoRoot().appendingPathComponent("Sources/ApexUI/Sidebar/FolderManagerSheet.swift"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(
+            folderManagerSource.contains("FolderStylePickerContent("),
+            "FolderManagerSheet must use the shared non-clipping FolderStylePickerContent"
+        )
+        XCTAssertTrue(
+            folderManagerSource.contains("arrowEdge: .bottom"),
+            "Folder style popovers should anchor with arrowEdge: .bottom so they do not obscure the header and creation bar"
+        )
+        XCTAssertTrue(
+            folderManagerSource.contains(".apexTheme()"),
+            "Folder style popovers must propagate .apexTheme() explicitly"
+        )
+        XCTAssertTrue(
+            folderManagerSource.contains("isSelected: stylePopoverFolder == folder"),
+            "Paintbrush icon button must visually highlight when its popover is active"
+        )
+        XCTAssertTrue(
+            folderManagerSource.contains(".menuStyle(.borderlessButton)\n                            .menuIndicator(.hidden)\n                            .tint(ApexStyle.secondary)"),
+            "Merge menu trigger must explicitly set .tint(ApexStyle.secondary) so macOS borderlessButton does not paint it accent blue"
+        )
+        XCTAssertTrue(
+            folderManagerSource.contains("managementColumnWidth"),
+            "Protected default folder rows must reserve the same trailing column width so reorder and style buttons align vertically across rows"
+        )
+        XCTAssertFalse(
+            folderManagerSource.contains("private struct FolderStyleTarget"),
+            "Dead unused FolderStyleTarget type should be removed"
+        )
+
+        // 3. SidebarFolderStyleSheet must also reuse FolderStylePickerContent so its 8 color swatches never overflow
+        let sidebarSource = try String(
+            contentsOf: repoRoot().appendingPathComponent("Sources/ApexUI/Sidebar/SidebarView.swift"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(
+            sidebarSource.contains("FolderStylePickerContent("),
+            "SidebarFolderStyleSheet must reuse FolderStylePickerContent to avoid horizontal swatch clipping"
+        )
+
+        // 4. All borderless ApexMenuTrigger menus across the app must avoid accidental blue accent tinting
+        let filesToCheck = [
+            "Sources/ApexUI/Sidebar/FolderManagerSheet.swift",
+            "Sources/ApexUI/Sidebar/SessionEditModal.swift",
+            "Sources/ApexUI/Settings/SSHKeyVaultSettingsView.swift",
+            "Sources/ApexUI/Settings/TriggerManagerSheet.swift",
+            "Sources/ApexUI/Workspace/WorkspaceSupportingViews.swift"
+        ]
+        for relPath in filesToCheck {
+            let content = try String(
+                contentsOf: repoRoot().appendingPathComponent(relPath),
+                encoding: .utf8
+            )
+            XCTAssertTrue(
+                content.contains(".tint(ApexStyle.secondary)"),
+                "\(relPath) must set .tint(ApexStyle.secondary) on borderless ApexMenuTrigger menus"
+            )
+        }
+
+        // 5. Render FolderManagerSheet with default + custom folders and ensure clean layout
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("apex_folder_mgr_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = SessionStore(baseDirectory: tempDir)
+        store.createFolder(name: "生产环境")
+        store.sessions = [
+            Session(name: "web-01", host: "198.51.100.10", username: "ops", folder: "常用会话"),
+            Session(name: "qa-01", host: "203.0.113.10", username: "ops", folder: "公司测试机器")
+        ]
+        let sheetHost = NSHostingView(rootView: FolderManagerSheet(store: store).apexTheme())
+        sheetHost.frame = NSRect(x: 0, y: 0, width: 600, height: 500)
+        sheetHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(sheetHost.subviews.count, 0)
+    }
+
     // MARK: - 6. Optional Visual Preview Renderer (only runs when APEX_CAPTURE_PREVIEW_DIR is set)
 
     func testCaptureVisualPreviewsIfRequested() throws {
@@ -463,9 +576,55 @@ final class UILayoutPolishRegressionTests: XCTestCase {
             dark: true,
             to: outDir.appendingPathComponent("14_update_sheet_dark.png")
         )
+
+        // 18-21: FolderManagerSheet & FolderStylePickerContent (Light & Dark)
+        let folderPreviewDir = FileManager.default.temporaryDirectory.appendingPathComponent("apex_folder_preview_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folderPreviewDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folderPreviewDir) }
+        let folderStore = SessionStore(baseDirectory: folderPreviewDir)
+        folderStore.createFolder(name: "生产环境")
+        folderStore.sessions = [
+            Session(name: "k8s-prod-01", host: "198.51.100.10", username: "ops", folder: "常用会话", environmentTier: .prod),
+            Session(name: "db-primary", host: "198.51.100.20", username: "postgres", folder: "常用会话", environmentTier: .prod),
+            Session(name: "gateway-edge", host: "198.51.100.30", username: "root", folder: "常用会话"),
+            Session(name: "qa-runner-01", host: "203.0.113.71", username: "deploy", folder: "公司测试机器", environmentTier: .staging)
+        ]
+        folderStore.reorderFolders(["生产环境", "常用会话", "公司测试机器"])
+
+        let makeStylePickerDefault = {
+            FolderStylePickerContent(
+                defaultIcon: SessionFolder.defaultIcon(for: "生产环境"),
+                selectedIcon: nil,
+                selectedColorHex: nil,
+                onSelect: { _, _ in },
+                onReset: {}
+            )
+            .background(ApexStyle.surface)
+            .apexTheme()
+        }
+        let makeStylePickerSelected = {
+            FolderStylePickerContent(
+                defaultIcon: SessionFolder.defaultIcon(for: "生产环境"),
+                selectedIcon: "flame.fill",
+                selectedColorHex: "#FF453A",
+                onSelect: { _, _ in },
+                onReset: {}
+            )
+            .background(ApexStyle.surface)
+            .apexTheme()
+        }
+
+        settings.themePreset = .nativeLight
+        try renderSnapshot(FolderManagerSheet(store: folderStore).apexTheme(), size: CGSize(width: 600, height: 480), dark: false, to: outDir.appendingPathComponent("18_folder_manager_light.png"))
+        try renderSnapshot(makeStylePickerDefault(), size: CGSize(width: FolderStylePickerContent.popoverWidth, height: 215), dark: false, to: outDir.appendingPathComponent("20_folder_style_picker_default_light.png"))
+        try renderSnapshot(makeStylePickerSelected(), size: CGSize(width: FolderStylePickerContent.popoverWidth, height: 215), dark: false, to: outDir.appendingPathComponent("21_folder_style_picker_selected_light.png"))
+
+        settings.themePreset = .modern
+        try renderSnapshot(FolderManagerSheet(store: folderStore).apexTheme(), size: CGSize(width: 600, height: 480), dark: true, to: outDir.appendingPathComponent("19_folder_manager_dark.png"))
+        try renderSnapshot(makeStylePickerSelected(), size: CGSize(width: FolderStylePickerContent.popoverWidth, height: 215), dark: true, to: outDir.appendingPathComponent("22_folder_style_picker_selected_dark.png"))
     }
 
-    private func renderSnapshot<V: View>(_ view: V, size: CGSize, dark: Bool, to url: URL) throws {
+    func renderSnapshot<V: View>(_ view: V, size: CGSize, dark: Bool, to url: URL) throws {
         let appearanceName: NSAppearance.Name = dark ? .darkAqua : .aqua
         let appearance = NSAppearance(named: appearanceName)
 

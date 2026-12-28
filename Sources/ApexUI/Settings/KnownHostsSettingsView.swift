@@ -105,9 +105,18 @@ public struct KnownHostsSettingsView: View {
                     Image(systemName: "checkmark.shield")
                         .font(.system(size: 30))
                         .foregroundColor(ApexStyle.secondary.opacity(0.5))
-                    Text(searchQuery.isEmpty ? "尚未记录任何 \(manager.displayPath) 主机指纹" : "未找到匹配的已知主机指纹")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(ApexStyle.secondary)
+                    Text(searchQuery.isEmpty ? "尚未记录主机指纹" : "未找到匹配的已知主机指纹")
+                        .font(ApexStyle.headlineFont)
+                        .foregroundStyle(ApexStyle.primary)
+                    if searchQuery.isEmpty {
+                        Text(verbatim: manager.displayPath)
+                            .font(ApexStyle.monoCaptionFont)
+                            .foregroundStyle(ApexStyle.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .padding(.horizontal, ApexStyle.s4)
+                            .help(manager.displayPath)
+                    }
                     Spacer()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

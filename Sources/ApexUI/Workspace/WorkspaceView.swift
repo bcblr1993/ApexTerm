@@ -644,14 +644,14 @@ public struct WorkspaceView: View {
                     ScrollView(.vertical, showsIndicators: false) {
                         VStack(spacing: 16) {
                             Spacer(minLength: ApexStyle.s4)
-                            VStack(spacing: 16) {
+                            VStack(spacing: ApexStyle.s4) {
                                 Image(systemName: "terminal.fill")
-                                    .font(.system(size: 44))
+                                    .font(.system(size: 36, weight: .medium))
                                     .foregroundColor(ApexStyle.accent)
-                                    .frame(width: 84, height: 84)
-                                    .background(ApexStyle.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 22))
+                                    .frame(width: 68, height: 68)
+                                    .background(ApexStyle.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 22)
+                                        RoundedRectangle(cornerRadius: 16)
                                             .stroke(ApexStyle.accent.opacity(0.25), lineWidth: 1)
                                     )
                                     .shadow(color: ApexStyle.accent.opacity(0.18), radius: 12, x: 0, y: 4)
@@ -661,7 +661,7 @@ public struct WorkspaceView: View {
                                         .font(.system(size: 18, weight: .semibold))
                                         .foregroundColor(ApexStyle.primary)
                                         .multilineTextAlignment(.center)
-                                    Text("在左侧选择主机连接，或者直接新建本地终端")
+                                    Text("选择侧栏中的主机，或打开本地终端")
                                         .font(.system(size: 13))
                                         .foregroundColor(ApexStyle.secondary)
                                         .multilineTextAlignment(.center)
@@ -679,8 +679,7 @@ public struct WorkspaceView: View {
                                 .padding(.top, 4)
                             }
                             .padding(.horizontal, emptyGeo.size.width < 380 ? ApexStyle.s4 : 36)
-                            .padding(.vertical, 28)
-                            .apexGlassCard(cornerRadius: 20, material: .ultraThinMaterial, borderColor: ApexStyle.border.opacity(0.7), shadowRadius: 14)
+                            .padding(.vertical, ApexStyle.s6)
                             
                             HStack(spacing: 16) {
                                 HStack(spacing: 5) {

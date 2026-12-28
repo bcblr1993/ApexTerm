@@ -65,15 +65,11 @@ public struct AuditLogViewerSheet: View {
             // Header
             HStack(spacing: ApexStyle.s3) {
                 Image(systemName: "doc.text.magnifyingglass")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(ApexStyle.accent)
-                    .frame(width: 38, height: 38)
-                    .background(ApexStyle.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                    .apexHeaderIcon()
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("会话审计日志查看器")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(ApexStyle.primary)
+                        .apexHeaderTitle()
                     Text("\(files.count) 个日志文件 · 存储于 \(logDirectoryPath)")
                         .font(.caption)
                         .foregroundStyle(ApexStyle.secondary)
@@ -134,6 +130,7 @@ public struct AuditLogViewerSheet: View {
                             systemImage: "doc.text",
                             description: Text(files.isEmpty ? "开启会话自动审计日志后，终端记录将保存于此。" : "未找到匹配的日志文件。")
                         )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         List(filteredFiles, selection: $selectedFileID) { item in
                             VStack(alignment: .leading, spacing: 3) {
@@ -164,7 +161,7 @@ public struct AuditLogViewerSheet: View {
                         .listStyle(.sidebar)
                     }
                 }
-                .frame(minWidth: 220, idealWidth: 250, maxWidth: 320)
+                .frame(minWidth: 220, idealWidth: 250, maxWidth: 320, maxHeight: .infinity, alignment: .top)
                 .background(ApexStyle.surface)
 
                 // Right tail preview
@@ -216,6 +213,7 @@ public struct AuditLogViewerSheet: View {
                             systemImage: "doc.plaintext",
                             description: Text("支持尾部预览最近 500 行内容，敏感密钥与凭据在写入时已自动脱敏。")
                         )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else if isLoadingTail {
                         VStack(spacing: 10) {
                             Spacer()
@@ -239,8 +237,9 @@ public struct AuditLogViewerSheet: View {
                         .background(ApexStyle.surface)
                     }
                 }
-                .frame(minWidth: 360)
+                .frame(minWidth: 360, maxHeight: .infinity, alignment: .top)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
             if let toast = toastMessage {
                 Divider()

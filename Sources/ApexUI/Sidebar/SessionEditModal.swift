@@ -452,13 +452,10 @@ public struct SessionEditModal: View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Image(systemName: isCloning ? "doc.on.doc" : "server.rack")
-                    .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(ApexStyle.accent)
-                    .frame(width: 42, height: 42)
-                    .background(ApexStyle.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 11))
+                    .apexHeaderIcon()
                 VStack(alignment: .leading, spacing: 3) {
                     Text(isCloning ? L10n.cloneSessionTitle : (initialSession == nil ? L10n.newSessionTitle : L10n.editSessionTitle))
-                        .font(.system(size: 18, weight: .semibold))
+                        .apexHeaderTitle()
                         .lineLimit(1)
                     Text(isCloning ? "已预填原会话的全部连接信息，修改后保存即可创建新会话" : "填写连接信息，保存后可从侧栏快速访问")
                         .font(.caption)
@@ -1927,6 +1924,7 @@ struct ExistingFolderMenu: View {
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
+            .tint(ApexStyle.secondary)
             .fixedSize()
             .accessibilityLabel("选择已有分组")
             .accessibilityIdentifier("session.folderPicker")

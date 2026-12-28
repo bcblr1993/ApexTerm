@@ -35,15 +35,11 @@ public struct SSHConfigImportSheet: View {
             // Header
             HStack(spacing: 14) {
                 Image(systemName: "square.and.arrow.down.on.square.fill")
-                    .font(.system(size: 22))
-                    .foregroundColor(ApexStyle.accent)
-                    .frame(width: 42, height: 42)
-                    .background(ApexStyle.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-                    .shadow(color: ApexStyle.accent.opacity(0.2), radius: 6)
+                    .apexHeaderIcon()
                 
                 VStack(alignment: .leading, spacing: 3) {
                     Text("从 ~/.ssh/config 导入主机")
-                        .font(.headline)
+                        .apexHeaderTitle()
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Text(DistributionChannel.current == .appStore ? "选择 SSH 配置文件，预览并导入主机" : "自动扫描系统已知配置与密钥，一键导入 AetherTerm 会话库")

@@ -1,13 +1,182 @@
 import SwiftUI
 import ApexCore
 
-private struct FolderStyleTarget: Identifiable {
-    let id = UUID()
-    let folderName: String
+/// Shared non-clipping icon and accent color picker used by `FolderManagerSheet` popovers and `SidebarFolderStyleSheet`.
+public struct FolderStylePickerContent: View {
+    @ObservedObject private var themeSettings = AppSettings.shared
+
+    public static let iconColumns: Int = 6
+    public static let iconTileSize: CGFloat = 34
+    public static let iconGridSpacing: CGFloat = 6
+    public static let iconGridWidth: CGFloat =
+        CGFloat(iconColumns) * iconTileSize + CGFloat(iconColumns - 1) * iconGridSpacing
+
+    public static let colorSwatchHitSize: CGFloat = 24
+    public static let colorRowSpacing: CGFloat = 6
+    public static var colorRowWidth: CGFloat {
+        let count = max(1, SessionFolder.presetColors.count)
+        return CGFloat(count) * colorSwatchHitSize + CGFloat(count - 1) * colorRowSpacing
+    }
+
+    public static let horizontalPadding: CGFloat = 14
+    public static let popoverWidth: CGFloat =
+        max(iconGridWidth, colorRowWidth) + horizontalPadding * 2
+
+    let defaultIcon: String
+    let selectedIcon: String?
+    let selectedColorHex: String?
+    let showsResetButton: Bool
+    let includesPadding: Bool
+    let onSelect: (String?, String?) -> Void
+    let onReset: () -> Void
+
+    public init(
+        defaultIcon: String,
+        selectedIcon: String?,
+        selectedColorHex: String?,
+        showsResetButton: Bool = true,
+        includesPadding: Bool = true,
+        onSelect: @escaping (String?, String?) -> Void,
+        onReset: @escaping () -> Void
+    ) {
+        self.defaultIcon = defaultIcon
+        self.selectedIcon = selectedIcon
+        self.selectedColorHex = selectedColorHex
+        self.showsResetButton = showsResetButton
+        self.includesPadding = includesPadding
+        self.onSelect = onSelect
+        self.onReset = onReset
+    }
+
+    private var effectiveIcon: String {
+        selectedIcon ?? defaultIcon
+    }
+
+    private var previewAccent: Color {
+        selectedColorHex.flatMap(Color.init(hex:)) ?? ApexStyle.accent
+    }
+
+    private var hasCustomStyle: Bool {
+        selectedIcon != nil || selectedColorHex != nil
+    }
+
+    private var contentWidth: CGFloat {
+        max(Self.iconGridWidth, Self.colorRowWidth)
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("选择分组图标")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(ApexStyle.secondary)
+
+            LazyVGrid(
+                columns: Array(
+                    repeating: GridItem(.fixed(Self.iconTileSize), spacing: Self.iconGridSpacing),
+                    count: Self.iconColumns
+                ),
+                spacing: Self.iconGridSpacing
+            ) {
+                ForEach(SessionFolder.presetIcons, id: \.symbol) { item in
+                    let isSelected = effectiveIcon == item.symbol
+                    Button {
+                        onSelect(item.symbol, selectedColorHex)
+                    } label: {
+                        Image(systemName: item.symbol)
+                            .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
+                            .foregroundStyle(isSelected ? previewAccent : ApexStyle.primary.opacity(0.85))
+                            .frame(width: Self.iconTileSize, height: Self.iconTileSize)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7)
+                                    .fill(isSelected ? previewAccent.opacity(0.15) : ApexStyle.primary.opacity(0.045))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7)
+                                    .stroke(
+                                        isSelected ? previewAccent.opacity(0.65) : ApexStyle.border.opacity(0.45),
+                                        lineWidth: isSelected ? 1 : 0.5
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help(item.label)
+                    .accessibilityLabel("图标 \(item.label)")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+            .frame(width: Self.iconGridWidth)
+
+            Divider()
+                .frame(width: contentWidth)
+
+            Text("选择强调色")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(ApexStyle.secondary)
+
+            HStack(spacing: Self.colorRowSpacing) {
+                ForEach(SessionFolder.presetColors, id: \.hex) { swatch in
+                    let isSelected = selectedColorHex?.caseInsensitiveCompare(swatch.hex) == .orderedSame
+                    let color = Color(hex: swatch.hex) ?? ApexStyle.accent
+                    Button {
+                        onSelect(selectedIcon, swatch.hex)
+                    } label: {
+                        ZStack {
+                            if isSelected {
+                                Circle()
+                                    .stroke(color, lineWidth: 1.5)
+                                    .frame(width: Self.colorSwatchHitSize - 1, height: Self.colorSwatchHitSize - 1)
+                            }
+                            Circle()
+                                .fill(color)
+                                .frame(width: 18, height: 18)
+                                .overlay(
+                                    Circle()
+                                        .stroke(Color.black.opacity(0.10), lineWidth: 0.5)
+                                )
+                            if isSelected {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundStyle(.white)
+                            }
+                        }
+                        .frame(width: Self.colorSwatchHitSize, height: Self.colorSwatchHitSize)
+                        .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(swatch.label)
+                    .accessibilityLabel("强调色 \(swatch.label)")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+            .frame(width: Self.colorRowWidth)
+
+            if showsResetButton {
+                HStack {
+                    Spacer()
+                    Button(action: onReset) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.counterclockwise")
+                                .font(.system(size: 10, weight: .medium))
+                            Text("恢复默认样式")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(hasCustomStyle ? ApexStyle.accent : ApexStyle.secondary.opacity(0.5))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!hasCustomStyle)
+                }
+                .padding(.top, 2)
+            }
+        }
+        .frame(width: contentWidth, alignment: .leading)
+        .padding(includesPadding ? Self.horizontalPadding : 0)
+        .frame(width: includesPadding ? Self.popoverWidth : contentWidth, alignment: .leading)
+    }
 }
 
 /// Dedicated sheet for creating, reordering, renaming, merging, styling, and deleting single-level session folders.
 public struct FolderManagerSheet: View {
+    @ObservedObject private var themeSettings = AppSettings.shared
     @ObservedObject var store: SessionStore
     var onFoldersChanged: ((String) -> Void)? = nil
 
@@ -154,15 +323,11 @@ public struct FolderManagerSheet: View {
     private var headerView: some View {
         HStack(spacing: 12) {
             Image(systemName: "folder.badge.gearshape")
-                .font(.system(size: 19, weight: .semibold))
-                .foregroundStyle(ApexStyle.accent)
-                .frame(width: 40, height: 40)
-                .background(ApexStyle.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                .apexHeaderIcon()
             VStack(alignment: .leading, spacing: 2) {
                 Text("管理会话分组")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(ApexStyle.primary)
-                Text("单层平级分组管理：支持新建、重命名、合并、调整排序及自定义图标颜色")
+                    .apexHeaderTitle()
+                Text("共 \(orderedFolders.count) 个分组 · 用箭头排序，点画笔设置图标和颜色")
                     .font(.caption)
                     .foregroundStyle(ApexStyle.secondary)
                     .lineLimit(1)
@@ -183,22 +348,29 @@ public struct FolderManagerSheet: View {
                 showingNewFolderStylePopover.toggle()
             } label: {
                 let iconName = newFolderIcon ?? SessionFolder.defaultIcon(for: newFolderName)
-                let iconColor = newFolderColorHex.flatMap(Color.init(hex:)) ?? ApexStyle.accent
+                let iconColor = newFolderColorHex.flatMap(Color.init(hex:)) ?? (showingNewFolderStylePopover ? ApexStyle.accent : ApexStyle.secondary)
                 Image(systemName: iconName)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(iconColor)
                     .frame(width: 28, height: 28)
-                    .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
+                    .background(
+                        showingNewFolderStylePopover ? ApexStyle.accent.opacity(0.12) : ApexStyle.subtleSurface,
+                        in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
+                    )
                     .overlay(
                         RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
-                            .stroke(ApexStyle.border.opacity(0.75), lineWidth: 0.75)
+                            .stroke(
+                                showingNewFolderStylePopover ? ApexStyle.accent.opacity(0.55) : ApexStyle.border.opacity(0.75),
+                                lineWidth: 0.75
+                            )
                     )
             }
             .buttonStyle(.plain)
             .help("选择新分组图标与颜色")
             .accessibilityLabel("选择新分组图标与颜色")
-            .popover(isPresented: $showingNewFolderStylePopover) {
-                stylePickerView(
+            .popover(isPresented: $showingNewFolderStylePopover, arrowEdge: .bottom) {
+                FolderStylePickerContent(
+                    defaultIcon: SessionFolder.defaultIcon(for: newFolderName),
                     selectedIcon: newFolderIcon,
                     selectedColorHex: newFolderColorHex,
                     onSelect: { icon, hex in
@@ -211,6 +383,8 @@ public struct FolderManagerSheet: View {
                         showingNewFolderStylePopover = false
                     }
                 )
+                .apexTheme()
+                .onExitCommand { showingNewFolderStylePopover = false }
             }
 
             TextField("输入新分组名称（例如：阿里云华东、核心库）", text: $newFolderName)
@@ -246,7 +420,7 @@ public struct FolderManagerSheet: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ScrollView {
-                LazyVStack(spacing: 6) {
+                LazyVStack(spacing: ApexStyle.s2) {
                     ForEach(Array(folders.enumerated()), id: \.element) { index, folder in
                         folderRow(folder: folder, index: index, allFolders: folders)
                     }
@@ -274,7 +448,9 @@ public struct FolderManagerSheet: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(folder)
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(ApexStyle.headlineFont)
+                        .truncationMode(.middle)
+                        .help(folder)
                         .foregroundStyle(ApexStyle.primary)
                         .lineLimit(1)
                     if isProtected {
@@ -302,6 +478,10 @@ public struct FolderManagerSheet: View {
 
             Spacer()
 
+            let showMergeColumn = allFolders.count > 1
+            let managementSlotCount = showMergeColumn ? 3 : 2
+            let managementColumnWidth = CGFloat(managementSlotCount) * 24 + CGFloat(managementSlotCount - 1) * 4
+
             HStack(spacing: 4) {
                 ApexIconButton(icon: "chevron.up", label: "上移分组 \(folder)", size: 24, iconSize: 10) {
                     moveFolder(at: index, offset: -1, in: allFolders)
@@ -313,16 +493,24 @@ public struct FolderManagerSheet: View {
                 }
                 .disabled(index == allFolders.count - 1)
 
-                ApexIconButton(icon: "paintbrush", label: "自定义图标与颜色 \(folder)", size: 24, iconSize: 10) {
-                    stylePopoverFolder = folder
+                ApexIconButton(
+                    icon: "paintbrush",
+                    label: "自定义图标与颜色 \(folder)",
+                    size: 24,
+                    iconSize: 10,
+                    isSelected: stylePopoverFolder == folder
+                ) {
+                    stylePopoverFolder = (stylePopoverFolder == folder ? nil : folder)
                 }
                 .popover(
                     isPresented: Binding(
                         get: { stylePopoverFolder == folder },
                         set: { if !$0 && stylePopoverFolder == folder { stylePopoverFolder = nil } }
-                    )
+                    ),
+                    arrowEdge: .bottom
                 ) {
-                    stylePickerView(
+                    FolderStylePickerContent(
+                        defaultIcon: SessionFolder.defaultIcon(for: folder),
                         selectedIcon: meta?.icon,
                         selectedColorHex: meta?.colorHex,
                         onSelect: { icon, hex in
@@ -333,124 +521,69 @@ public struct FolderManagerSheet: View {
                             stylePopoverFolder = nil
                         }
                     )
+                    .apexTheme()
+                    .onExitCommand { stylePopoverFolder = nil }
                 }
+
+                Rectangle()
+                    .fill(ApexStyle.border.opacity(isProtected ? 0 : 0.5))
+                    .frame(width: 1, height: 14)
+                    .padding(.horizontal, 3)
 
                 if !isProtected {
-                    ApexIconButton(icon: "pencil", label: "重命名分组 \(folder)", size: 24, iconSize: 10) {
-                        folderToRename = folder
-                        renameText = folder
-                    }
+                    HStack(spacing: 4) {
+                        ApexIconButton(icon: "pencil", label: "重命名分组 \(folder)", size: 24, iconSize: 10) {
+                            folderToRename = folder
+                            renameText = folder
+                        }
 
-                    let mergeTargets = allFolders.filter { $0.caseInsensitiveCompare(folder) != .orderedSame }
-                    if !mergeTargets.isEmpty {
-                        Menu {
-                            ForEach(mergeTargets, id: \.self) { target in
-                                Button("合并到「\(target)」") {
-                                    let result = store.mergeFolder(from: folder, into: target)
-                                    handleMutationFeedback(result)
+                        if showMergeColumn {
+                            let mergeTargets = allFolders.filter { $0.caseInsensitiveCompare(folder) != .orderedSame }
+                            Menu {
+                                ForEach(mergeTargets, id: \.self) { target in
+                                    Button("合并到「\(target)」") {
+                                        stylePopoverFolder = nil
+                                        let result = store.mergeFolder(from: folder, into: target)
+                                        handleMutationFeedback(result)
+                                    }
                                 }
+                            } label: {
+                                ApexMenuTrigger(icon: "arrow.triangle.merge", label: "合并分组 \(folder)", size: 24, iconSize: 10)
                             }
-                        } label: {
-                            ApexMenuTrigger(icon: "arrow.triangle.merge", label: "合并分组 \(folder)", size: 24, iconSize: 10)
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .tint(ApexStyle.secondary)
+                            .fixedSize()
+                            .help("将此分组合并到其他分组")
                         }
-                        .menuStyle(.borderlessButton)
-                        .menuIndicator(.hidden)
-                        .fixedSize()
-                        .help("将此分组合并到其他分组")
-                    }
 
-                    ApexIconButton(icon: "trash", label: "删除分组 \(folder)", size: 24, iconSize: 10, tint: ApexStyle.error) {
-                        if count == 0 {
-                            let result = store.deleteFolder(named: folder, mode: .moveSessionsToDefault)
-                            handleMutationFeedback(result)
-                        } else {
-                            folderToDelete = folder
+                        ApexIconButton(icon: "trash", label: "删除分组 \(folder)", size: 24, iconSize: 10, tint: ApexStyle.error) {
+                            if stylePopoverFolder == folder {
+                                stylePopoverFolder = nil
+                            }
+                            if count == 0 {
+                                let result = store.deleteFolder(named: folder, mode: .moveSessionsToDefault)
+                                handleMutationFeedback(result)
+                            } else {
+                                folderToDelete = folder
+                            }
                         }
                     }
+                    .frame(width: managementColumnWidth, alignment: .trailing)
+                } else {
+                    Color.clear
+                        .frame(width: managementColumnWidth, height: 24)
+                        .accessibilityHidden(true)
                 }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(ApexStyle.subtleSurface.opacity(0.6), in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
+        .padding(.horizontal, ApexStyle.s3)
+        .padding(.vertical, ApexStyle.sRow)
+        .background(ApexStyle.subtleSurface.opacity(0.6), in: RoundedRectangle(cornerRadius: ApexStyle.cardRadius))
         .overlay(
-            RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
-                .stroke(ApexStyle.border.opacity(0.55), lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: ApexStyle.cardRadius)
+                .strokeBorder(ApexStyle.border.opacity(0.55), lineWidth: 0.75)
         )
-    }
-
-    @ViewBuilder
-    private func stylePickerView(
-        selectedIcon: String?,
-        selectedColorHex: String?,
-        onSelect: @escaping (String?, String?) -> Void,
-        onReset: @escaping () -> Void
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("选择分组图标")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(ApexStyle.secondary)
-
-            LazyVGrid(columns: Array(repeating: GridItem(.fixed(28), spacing: 6), count: 6), spacing: 6) {
-                ForEach(SessionFolder.presetIcons, id: \.symbol) { item in
-                    let isSelected = selectedIcon == item.symbol
-                    Button {
-                        onSelect(item.symbol, selectedColorHex)
-                    } label: {
-                        Image(systemName: item.symbol)
-                            .font(.system(size: 13))
-                            .foregroundStyle(isSelected ? ApexStyle.accent : ApexStyle.primary)
-                            .frame(width: 28, height: 28)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .fill(isSelected ? ApexStyle.accent.opacity(0.16) : ApexStyle.subtleSurface)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .help(item.label)
-                    .accessibilityLabel("图标 \(item.label)")
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-                }
-            }
-
-            Divider()
-
-            Text("选择强调色")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(ApexStyle.secondary)
-
-            HStack(spacing: 8) {
-                ForEach(SessionFolder.presetColors, id: \.hex) { swatch in
-                    let isSelected = selectedColorHex?.caseInsensitiveCompare(swatch.hex) == .orderedSame
-                    let color = Color(hex: swatch.hex) ?? ApexStyle.accent
-                    Button {
-                        onSelect(selectedIcon, swatch.hex)
-                    } label: {
-                        Circle()
-                            .fill(color)
-                            .frame(width: 18, height: 18)
-                            .padding(2)
-                            .overlay(
-                                Circle()
-                                    .stroke(isSelected ? ApexStyle.primary : Color.clear, lineWidth: 1.5)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .help(swatch.label)
-                    .accessibilityLabel("强调色 \(swatch.label)")
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-                }
-            }
-
-            HStack {
-                Spacer()
-                Button("恢复默认样式", action: onReset)
-                    .buttonStyle(.link)
-                    .font(.caption)
-            }
-        }
-        .padding(12)
-        .frame(width: 230)
     }
 
     @ViewBuilder
@@ -462,6 +595,7 @@ public struct FolderManagerSheet: View {
                 tint: ApexStyle.secondary,
                 size: .regular
             ) {
+                stylePopoverFolder = nil
                 let removed = store.pruneEmptyFolders()
                 if removed > 0 {
                     setFeedback("已清理 \(removed) 个空分组", warning: false)
@@ -473,6 +607,7 @@ public struct FolderManagerSheet: View {
 
             if let msg = feedbackMessage {
                 Text(msg)
+                    .help(msg)
                     .font(.caption)
                     .foregroundStyle(isFeedbackWarning ? ApexStyle.warning : ApexStyle.success)
                     .lineLimit(1)

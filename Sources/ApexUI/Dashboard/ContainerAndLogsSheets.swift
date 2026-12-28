@@ -239,14 +239,11 @@ struct RemoteLogViewerSheet: View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Image(systemName: "doc.plaintext")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundColor(ApexStyle.accent)
-                    .accessibilityHidden(true)
+                    .apexHeaderIcon()
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(target.title)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundColor(ApexStyle.primary)
+                        .apexHeaderTitle()
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .help(target.title)
@@ -576,10 +573,9 @@ struct SystemdAllServicesSheet: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "gearshape.2.fill")
-                    .foregroundColor(ApexStyle.accent)
-                    .accessibilityHidden(true)
+                    .apexHeaderIcon()
                 Text("全部 Systemd 服务 (\(services.count))")
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .apexHeaderTitle()
                     .monospacedDigit()
                     .lineLimit(1)
                 Spacer()

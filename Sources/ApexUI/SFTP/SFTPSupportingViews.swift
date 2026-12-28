@@ -90,8 +90,7 @@ struct SFTPExternalEditPopover: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "square.and.pencil")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(ApexStyle.accent)
+                    .apexHeaderIcon(compact: true)
                 Text("外部编辑实时同步 (\(sessions.count))")
                     .font(.system(size: 12.5, weight: .semibold))
                     .monospacedDigit()
@@ -120,6 +119,19 @@ struct SFTPExternalEditPopover: View {
                 }
             }
             .frame(maxHeight: 240)
+            .overlay {
+                if sessions.isEmpty {
+                    VStack(spacing: ApexStyle.s2) {
+                        Image(systemName: "square.and.pencil").apexHeaderIcon()
+                        Text("暂无外部编辑任务").font(ApexStyle.headlineFont)
+                        Text("用外部编辑器打开远端文件后，可在这里查看同步状态。")
+                            .font(ApexStyle.captionFont)
+                            .foregroundStyle(ApexStyle.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding(ApexStyle.s4)
+                }
+            }
 
             Divider()
 

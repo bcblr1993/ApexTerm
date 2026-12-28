@@ -420,15 +420,11 @@ public struct SFTPFolderCompareSheet: View {
     private var headerBar: some View {
         HStack(spacing: 12) {
             Image(systemName: "arrow.left.arrow.right.square.fill")
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(ApexStyle.accent)
-                .frame(width: 34, height: 34)
-                .background(ApexStyle.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                .apexHeaderIcon()
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("目录对比与选择性同步")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(ApexStyle.primary)
+                    .apexHeaderTitle()
                 Text("远端目录：\(viewModel.remotePath)")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(ApexStyle.secondary)

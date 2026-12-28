@@ -140,15 +140,11 @@ public struct GroupShareImportSheet: View {
     private var headerBar: some View {
         HStack(spacing: ApexStyle.s3) {
             Image(systemName: "square.and.arrow.down.fill")
-                .font(.system(size: 20))
-                .foregroundColor(ApexStyle.accent)
-                .frame(width: 40, height: 40)
-                .background(ApexStyle.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: ApexStyle.radius))
+                .apexHeaderIcon()
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("导入连接分组分享包")
-                    .font(.headline)
-                    .foregroundColor(ApexStyle.primary)
+                    .apexHeaderTitle()
                     .lineLimit(1)
                 Text(loadedURL?.lastPathComponent ?? "支持 .aetherpack 加密分享包、.aetherpack.json 与历史会话 JSON")
                     .font(.subheadline)

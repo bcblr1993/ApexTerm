@@ -37,12 +37,10 @@ public struct ShortcutsSheetView: View {
             // Header
             HStack {
                 Image(systemName: "command")
-                    .font(.system(size: 20, weight: .bold))
-                    .foregroundColor(ApexStyle.accent)
-                    .accessibilityHidden(true)
+                    .apexHeaderIcon()
                 
                 Text(L10n.menuShortcuts)
-                    .font(.title2.bold())
+                    .apexHeaderTitle()
                     .accessibilityIdentifier("shortcuts.title")
                 
                 Spacer()

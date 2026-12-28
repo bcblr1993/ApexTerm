@@ -723,65 +723,71 @@ public struct SFTPView: View {
         }
     }
 
+    // A short split pane only has room for a single status line. Keep retry accessible there too.
+    private func filePanelStatus(_ title: String, icon: String? = nil, detail: String? = nil,
+                                 retry: (() -> Void)? = nil) -> some View {
+        ViewThatFits(in: .vertical) {
+            VStack(spacing: ApexStyle.s2) {
+                if let icon {
+                    Image(systemName: icon).apexHeaderIcon()
+                } else {
+                    ApexMiniSpinner(size: 18, lineWidth: 2, tint: ApexStyle.accent)
+                }
+                Text(title).font(ApexStyle.headlineFont)
+                if let detail {
+                    Text(verbatim: detail)
+                        .font(ApexStyle.captionFont)
+                        .foregroundStyle(ApexStyle.secondary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                }
+                if let retry { ApexActionButton("重试", action: retry) }
+            }
+            .padding(ApexStyle.s3)
+            HStack(spacing: ApexStyle.s2) {
+                if let icon {
+                    Image(systemName: icon).foregroundStyle(ApexStyle.accent)
+                } else {
+                    ApexMiniSpinner(size: 12, lineWidth: 1.5, tint: ApexStyle.accent)
+                }
+                Text(title).font(ApexStyle.captionFont).lineLimit(1)
+                if let retry { ApexActionButton("重试", action: retry) }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .help(detail ?? title)
+    }
+
     private var fileTableContainer: some View {
         ZStack {
                 if connectionState != .connected {
                     Group {
                         if case .connecting = connectionState {
-                            VStack(spacing: 8) {
-                                Spacer()
-                                ApexMiniSpinner(size: 18, lineWidth: 2, tint: ApexStyle.accent)
-                                Text("正在等待会话连接…")
-                                    .font(.caption)
-                                    .foregroundStyle(ApexStyle.secondary)
-                                Spacer()
-                            }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            filePanelStatus("正在等待会话连接…")
                         } else {
-                            ContentUnavailableView {
-                                Label("会话尚未连接", systemImage: "network.slash")
-                            } description: {
-                                Text("SSH 连接建立后将自动加载远程目录")
-                            }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            filePanelStatus("会话尚未连接", icon: "network.slash", detail: "SSH 连接建立后将自动加载远程目录")
                         }
                     }
                     .contentShape(Rectangle())
                 } else if items.isEmpty && isLoading {
-                    VStack(spacing: 8) {
-                        Spacer()
-                        ApexMiniSpinner(size: 18, lineWidth: 2, tint: ApexStyle.accent)
-                        Text(L10n.loadingFiles)
-                            .font(.caption)
-                            .foregroundStyle(ApexStyle.secondary)
-                        Spacer()
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    filePanelStatus(L10n.loadingFiles)
                     .contentShape(Rectangle())
                     .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
                         handleDropUpload(providers: providers)
                         return true
                     }
                 } else if let loadError {
-                    ContentUnavailableView {
-                        Label("无法读取远程文件", systemImage: "wifi.exclamationmark")
-                    } description: {
-                        Text(loadError).lineLimit(2)
-                    } actions: {
-                        Button("重试") { loadDirectory(path: currentPath) }
+                    filePanelStatus("无法读取远程文件", icon: "wifi.exclamationmark", detail: loadError) {
+                        loadDirectory(path: currentPath)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(Rectangle())
                     .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
                         handleDropUpload(providers: providers)
                         return true
                     }
                 } else if filteredItems.isEmpty {
-                    ContentUnavailableView(
-                        searchFilter.isEmpty ? "文件夹为空" : "没有匹配的文件",
-                        systemImage: searchFilter.isEmpty ? "folder" : "magnifyingglass"
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    filePanelStatus(searchFilter.isEmpty ? "文件夹为空" : "没有匹配的文件",
+                                    icon: searchFilter.isEmpty ? "folder" : "magnifyingglass")
                     .contentShape(Rectangle())
                     .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
                         handleDropUpload(providers: providers)
@@ -1324,8 +1330,10 @@ public struct SFTPView: View {
             let isValidMode = SFTPRemoteOperations.isValidOctalPermissions(trimmedMode)
             let supportsRecursive = (itemToChmod?.isDirectory ?? true)
             VStack(alignment: .leading, spacing: 14) {
-                Text("修改权限 (chmod)")
-                    .font(.headline)
+                HStack(spacing: ApexStyle.s3) {
+                    Image(systemName: "lock.doc").apexHeaderIcon()
+                    Text("修改权限 (chmod)").apexHeaderTitle()
+                }
 
                 Text(itemToChmod.map { "修改「\($0.name)」的访问权限（例如：文件夹推荐 755，普通文件推荐 644）" }
                      ?? "修改当前目录 (\(currentPath)) 的访问权限（推荐 755 赋予读写与遍历权限）")
@@ -1350,11 +1358,11 @@ public struct SFTPView: View {
 
                 HStack {
                     Spacer()
-                    Button("取消", role: .cancel) {
+                    ApexActionButton("取消", tint: ApexStyle.secondary, size: .regular) {
                         isShowingChmodAlert = false
                     }
                     .keyboardShortcut(.cancelAction)
-                    Button("确定") {
+                    ApexActionButton("应用权限", icon: "checkmark", size: .regular, isProminent: true) {
                         let target = itemToChmod?.path ?? currentPath
                         let recursive = supportsRecursive && chmodRecursive
                         isShowingChmodAlert = false

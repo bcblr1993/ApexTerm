@@ -212,13 +212,11 @@ public struct ProcessInspectorView: View {
     private var headerBar: some View {
         HStack(spacing: 12) {
             Image(systemName: "list.bullet.rectangle.portrait")
-                .font(.system(size: 15, weight: .bold))
-                .foregroundColor(ApexStyle.accent)
+                .apexHeaderIcon()
             
             VStack(alignment: .leading, spacing: 2) {
                 Text("进程与服务监视中心")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(ApexStyle.primary)
+                    .apexHeaderTitle()
                     .lineLimit(1)
                 let hostSubtitle = session.isLocal
                     ? "本机 Shell (\(session.username)) · \(session.name)"

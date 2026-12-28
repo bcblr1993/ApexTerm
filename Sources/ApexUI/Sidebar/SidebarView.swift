@@ -550,7 +550,9 @@ public struct SidebarView: View {
                                         Image(systemName: folderMeta?.icon ?? folderIcon(for: folder))
                                             .foregroundColor(iconTint)
                                         Text(folder)
-                                            .font(.system(size: 12, weight: .medium))
+                                            .help(folder)
+                                            .truncationMode(.middle)
+                                            .font(ApexStyle.calloutFont)
                                             .foregroundColor(ApexStyle.primary)
                                             .lineLimit(1)
                                             .truncationMode(.tail)
@@ -1745,7 +1747,7 @@ private struct SidebarFilterPillButton: View {
     }
 }
 
-private struct SidebarFolderStyleSheet: View {
+struct SidebarFolderStyleSheet: View {
     @ObservedObject var store: SessionStore
     let folderName: String
     @Environment(\.dismiss) private var dismiss
@@ -1764,73 +1766,45 @@ private struct SidebarFolderStyleSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("分组样式：\(folderName)")
-                    .font(.headline)
+                VStack(alignment: .leading, spacing: ApexStyle.sMicro) {
+                    Text("分组样式").apexHeaderTitle()
+                    Text(folderName)
+                        .font(ApexStyle.captionFont)
+                        .foregroundStyle(ApexStyle.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(folderName)
+                }
                 Spacer()
                 ApexIconButton(icon: "xmark", label: "关闭", size: 22, iconSize: 10) {
                     dismiss()
                 }
             }
 
-            Text("图标")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(ApexStyle.secondary)
+            FolderStylePickerContent(
+                defaultIcon: SessionFolder.defaultIcon(for: folderName),
+                selectedIcon: selectedIcon,
+                selectedColorHex: selectedColorHex,
+                showsResetButton: false,
+                includesPadding: false,
+                onSelect: { icon, hex in
+                    selectedIcon = icon
+                    selectedColorHex = hex
+                },
+                onReset: {}
+            )
 
-            LazyVGrid(columns: Array(repeating: GridItem(.fixed(32), spacing: 8), count: 6), spacing: 8) {
-                ForEach(SessionFolder.presetIcons, id: \.symbol) { item in
-                    let isSelected = selectedIcon == item.symbol
-                    Button {
-                        selectedIcon = item.symbol
-                    } label: {
-                        Image(systemName: item.symbol)
-                            .font(.system(size: 14))
-                            .foregroundStyle(isSelected ? ApexStyle.accent : ApexStyle.primary)
-                            .frame(width: 32, height: 32)
-                            .background(
-                                RoundedRectangle(cornerRadius: 7)
-                                    .fill(isSelected ? ApexStyle.accent.opacity(0.16) : ApexStyle.subtleSurface)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .help(item.label)
-                    .accessibilityLabel("图标 \(item.label)")
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-                }
-            }
-
-            Text("强调色")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(ApexStyle.secondary)
-
-            HStack(spacing: 10) {
-                ForEach(SessionFolder.presetColors, id: \.hex) { swatch in
-                    let isSelected = selectedColorHex?.caseInsensitiveCompare(swatch.hex) == .orderedSame
-                    let color = Color(hex: swatch.hex) ?? ApexStyle.accent
-                    Button {
-                        selectedColorHex = swatch.hex
-                    } label: {
-                        Circle()
-                            .fill(color)
-                            .frame(width: 20, height: 20)
-                            .padding(2)
-                            .overlay(
-                                Circle()
-                                    .stroke(isSelected ? ApexStyle.primary : Color.clear, lineWidth: 1.5)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .help(swatch.label)
-                    .accessibilityLabel("强调色 \(swatch.label)")
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-                }
-            }
+            Divider()
 
             HStack {
                 Button("恢复默认") {
                     store.updateFolderStyle(name: folderName, icon: nil, colorHex: nil)
                     dismiss()
                 }
-                .buttonStyle(.link)
+                .buttonStyle(.plain)
+                .font(.caption.weight(.medium))
+                .foregroundStyle((selectedIcon != nil || selectedColorHex != nil) ? ApexStyle.accent : ApexStyle.secondary.opacity(0.5))
+                .disabled(selectedIcon == nil && selectedColorHex == nil)
                 Spacer()
                 ApexActionButton("取消", tint: ApexStyle.secondary, size: .regular) {
                     dismiss()
@@ -1843,7 +1817,7 @@ private struct SidebarFolderStyleSheet: View {
             }
         }
         .padding(16)
-        .frame(width: 280)
+        .frame(width: FolderStylePickerContent.iconGridWidth + 32)
         .background(ApexStyle.surface)
         .onExitCommand { dismiss() }
     }
@@ -1874,8 +1848,7 @@ struct SessionRow: View {
                     Circle()
                         .stroke(Color.primary.opacity(isSelected ? 0.5 : 0), lineWidth: 1)
                 )
-                .shadow(color: dotColor.opacity(isOnline || isHovered ? 0.65 : 0.35), radius: isOnline || isHovered ? 3.5 : 2)
-                .scaleEffect(isHovered ? 1.15 : 1.0)
+                .background(Circle().fill(dotColor.opacity(isOnline ? 0.16 : 0)).padding(-3))
             
             VStack(alignment: .leading, spacing: ApexStyle.sMicro) {
                 HStack(spacing: 5) {
@@ -1887,7 +1860,8 @@ struct SessionRow: View {
                     }
 
                     Text(session.name)
-                        .font(.subheadline)
+                        .font(ApexStyle.calloutFont)
+                        .help(session.name)
                         .foregroundColor(isSelected ? .primary : ApexStyle.primary)
                         .lineLimit(1)
 
@@ -1908,8 +1882,10 @@ struct SessionRow: View {
                     }
                 }
                 
-                Text(session.isLocal ? "\(L10n.localTerminalSubtitle) (\(session.username))" : "\(session.username)@\(session.host)")
-                    .font(.caption.monospaced())
+                Text(session.isLocal ? L10n.localTerminalSubtitle : "\(session.username)@\(session.host)")
+                    .help(session.isLocal ? session.username : "\(session.username)@\(session.host)")
+                    .font(ApexStyle.caption2Font)
+                    .truncationMode(.middle)
                     .foregroundColor(isSelected ? .secondary : ApexStyle.secondary)
                     .lineLimit(1)
             }

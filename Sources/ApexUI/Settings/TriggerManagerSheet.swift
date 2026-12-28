@@ -144,15 +144,11 @@ public struct TriggerManagerSheet: View {
     private var headerBar: some View {
         HStack(spacing: ApexStyle.s3) {
             Image(systemName: "wand.and.stars")
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(ApexStyle.accent)
-                .frame(width: 36, height: 36)
-                .background(ApexStyle.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: ApexStyle.cardRadius))
+                .apexHeaderIcon()
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(L10n.triggerManagerTitle)
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(ApexStyle.primary)
+                    .apexHeaderTitle()
                 Text(L10n.triggerManagerSubtitle)
                     .font(.caption)
                     .foregroundStyle(ApexStyle.secondary)
@@ -463,7 +459,7 @@ public struct TriggerManagerSheet: View {
     }
 }
 
-private struct TriggerRuleEditorSheet: View {
+struct TriggerRuleEditorSheet: View {
     enum ActionKind: String, CaseIterable, Identifiable {
         case highlight
         case notify
@@ -507,8 +503,9 @@ private struct TriggerRuleEditorSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
+                Image(systemName: "wand.and.stars").apexHeaderIcon()
                 Text(existingTrigger == nil ? L10n.triggerCreateTitle : L10n.triggerEditTitle)
-                    .font(.headline)
+                    .apexHeaderTitle()
                 Spacer()
                 ApexIconButton(icon: "xmark", label: L10n.closeWindow, size: 24, iconSize: 11) {
                     dismiss()
@@ -580,12 +577,16 @@ private struct TriggerRuleEditorSheet: View {
                                 ApexMenuTrigger(icon: "folder", label: L10n.triggerScopeAllGroups, size: 24, iconSize: 11)
                             }
                             .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .tint(ApexStyle.secondary)
                             .fixedSize()
                         }
                     }
                 }
             }
             .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .background(ApexStyle.surface)
 
             Divider()
 

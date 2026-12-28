@@ -206,18 +206,19 @@ public struct KubernetesOpsView: View {
 
     // MARK: - Table Header
 
+    // Keep the header and pod rows within the 720 pt inspector, including insets and action buttons.
     private var podTableHeader: some View {
         HStack(spacing: 8) {
             Text("Pod / 命名空间")
-                .frame(minWidth: 170, maxWidth: .infinity, alignment: .leading)
+                .frame(minWidth: 118, maxWidth: .infinity, alignment: .leading)
             Text("阶段")
-                .frame(width: 96, alignment: .leading)
+                .frame(width: 84, alignment: .leading)
             Text("就绪")
                 .frame(width: 48, alignment: .leading)
             Text("重启")
-                .frame(width: 46, alignment: .trailing)
+                .frame(width: 36, alignment: .trailing)
             Text("节点")
-                .frame(width: 105, alignment: .leading)
+                .frame(width: 78, alignment: .leading)
             Text("Pod IP")
                 .frame(width: 104, alignment: .leading)
             Text("存活")
@@ -586,7 +587,7 @@ private struct KubernetesPodRowView: View {
                     }
                 }
             }
-            .frame(minWidth: 170, maxWidth: .infinity, alignment: .leading)
+            .frame(minWidth: 118, maxWidth: .infinity, alignment: .leading)
             .help("\(pod.namespace)/\(pod.name)")
 
             HStack(spacing: 5) {
@@ -602,7 +603,7 @@ private struct KubernetesPodRowView: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(phaseColor.opacity(0.12), in: Capsule())
-            .frame(width: 96, alignment: .leading)
+            .frame(width: 84, alignment: .leading)
             .help(pod.phase)
 
             Text(pod.ready)
@@ -615,14 +616,14 @@ private struct KubernetesPodRowView: View {
                 .font(.system(size: 11, weight: pod.restarts > 0 ? .semibold : .regular, design: .monospaced))
                 .monospacedDigit()
                 .foregroundColor(pod.restarts > 0 ? ApexStyle.warning : ApexStyle.secondary)
-                .frame(width: 46, alignment: .trailing)
+                .frame(width: 36, alignment: .trailing)
 
             Text(pod.nodeName)
                 .font(.system(size: 10.5, design: .monospaced))
                 .foregroundColor(ApexStyle.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .frame(width: 105, alignment: .leading)
+                .frame(width: 78, alignment: .leading)
                 .help(pod.nodeName)
 
             Text(pod.podIP)
@@ -770,14 +771,11 @@ public struct KubernetesPodLogsSheet: View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Image(systemName: "doc.plaintext")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundColor(ApexStyle.accent)
-                    .accessibilityHidden(true)
+                    .apexHeaderIcon()
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Pod 日志 · \(pod.name)")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundColor(ApexStyle.primary)
+                        .apexHeaderTitle()
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Text("命名空间: \(pod.namespace) · 状态: \(pod.phase) · 节点: \(pod.nodeName)")

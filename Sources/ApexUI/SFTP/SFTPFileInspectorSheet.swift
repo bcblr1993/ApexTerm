@@ -51,13 +51,11 @@ public struct SFTPFileInspectorSheet: View {
             // Header
             HStack(spacing: 12) {
                 Image(systemName: item.isDirectory ? "folder.fill" : (item.isSymlink ? "link" : "doc.text.fill"))
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundColor(item.isDirectory ? ApexStyle.accent : ApexStyle.primary)
+                    .apexHeaderIcon()
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.name)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(ApexStyle.primary)
+                        .apexHeaderTitle()
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Text(item.path)

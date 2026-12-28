@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Render 2x Retina visual audit previews of all core AetherTerm UI surfaces
-# (Cloud Sync 4 sources, SFTP Settings, SSH Key Import, New SSH Session,
-# About Dialog, Redesigned Sidebar Light/Dark, and Update Sheet Light/Dark).
+# Render local Retina previews for the workspace, groups, settings, SFTP,
+# operations, security, sharing and updater, including compact and large-type states.
+# Review paths and account metadata before sharing any individual captures.
 #
 # Usage:
 #   ./scripts/capture_ui_previews.sh [OUTPUT_DIR]

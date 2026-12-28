@@ -67,10 +67,7 @@ public struct RemoteLogTailSheet: View {
     private func headerBar(visibleCount: Int) -> some View {
         HStack(spacing: 12) {
             Image(systemName: "waveform.path.ecg")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(ApexStyle.accent)
-                .frame(width: 34, height: 34)
-                .background(ApexStyle.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                .apexHeaderIcon()
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {

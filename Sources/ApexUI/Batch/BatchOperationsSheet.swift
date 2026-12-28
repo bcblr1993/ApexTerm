@@ -350,15 +350,11 @@ public struct BatchOperationsSheet: View {
     private var headerBar: some View {
         HStack(spacing: ApexStyle.s3) {
             Image(systemName: "square.stack.3d.up.fill")
-                .font(.system(size: 19, weight: .semibold))
-                .foregroundColor(ApexStyle.accent)
-                .frame(width: 36, height: 36)
-                .background(ApexStyle.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
+                .apexHeaderIcon()
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("多主机批量命令执行与文件分发")
-                    .font(.headline)
-                    .foregroundColor(ApexStyle.primary)
+                    .apexHeaderTitle()
                     .lineLimit(1)
 
                 Text("支持按并发上限向多台主机并发执行 SSH 命令或通过 SCP 分发本地文件")
@@ -1424,8 +1420,10 @@ public struct BatchOperationsSheet: View {
 
     private var saveTemplateSheet: some View {
         VStack(alignment: .leading, spacing: ApexStyle.s3) {
-            Text("保存批量命令模板")
-                .font(.headline)
+            HStack(spacing: ApexStyle.s3) {
+                Image(systemName: "square.and.arrow.down").apexHeaderIcon()
+                Text("保存批量命令模板").apexHeaderTitle()
+            }
             VStack(alignment: .leading, spacing: 4) {
                 Text("模板名称")
                     .font(.caption.weight(.semibold))
@@ -1469,8 +1467,10 @@ public struct BatchOperationsSheet: View {
     private var variablePromptSheet: some View {
         let vars = detectedCommandVariables
         return VStack(alignment: .leading, spacing: ApexStyle.s3) {
-            Text("填写命令模板变量")
-                .font(.headline)
+            HStack(spacing: ApexStyle.s3) {
+                Image(systemName: "slider.horizontal.3").apexHeaderIcon()
+                Text("填写命令模板变量").apexHeaderTitle()
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: ApexStyle.s2) {
                     ForEach(vars, id: \.self) { varName in

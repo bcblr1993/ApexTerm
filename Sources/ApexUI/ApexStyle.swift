@@ -136,6 +136,24 @@ public enum ApexStyle {
 }
 
 public extension View {
+    func apexHeaderIcon(compact: Bool = false) -> some View {
+        let edge: CGFloat = compact ? 28 : 36
+        let tile = RoundedRectangle(cornerRadius: compact ? ApexStyle.cardRadius : ApexStyle.radius, style: .continuous)
+        return self.font(.system(size: compact ? 14 : 18, weight: .medium))
+            .foregroundStyle(ApexStyle.accent)
+            .frame(width: edge, height: edge)
+            .background(ApexStyle.accent.opacity(0.10), in: tile)
+            .overlay(tile.strokeBorder(ApexStyle.accent.opacity(0.14), lineWidth: 0.75))
+            .accessibilityHidden(true)
+    }
+
+    func apexHeaderTitle() -> some View {
+        font(ApexStyle.titleFont)
+            .foregroundStyle(ApexStyle.primary)
+            .lineLimit(2)
+            .truncationMode(.middle)
+    }
+
     func apexTheme() -> some View { modifier(ApexThemeModifier()) }
     func apexProminentButton() -> some View { modifier(ApexProminentModifier()) }
     func apexPanel() -> some View {
@@ -191,6 +209,7 @@ public struct ApexGlassCardModifier: ViewModifier {
     
     public func body(content: Content) -> some View {
         content
+            .background(ApexStyle.surface.opacity(0.80))
             .background(material, in: RoundedRectangle(cornerRadius: cornerRadius))
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
             .overlay(
@@ -322,14 +341,13 @@ public struct ApexPillButton: View {
             .padding(.vertical, 4)
             .background(
                 Capsule()
-                    .fill(isSelected ? ApexStyle.accent.opacity(0.18) : (isHovered ? ApexStyle.primary.opacity(0.06) : ApexStyle.surface.opacity(0.6)))
+                    .fill(isSelected ? ApexStyle.accent.opacity(0.12) : (isHovered ? ApexStyle.primary.opacity(0.06) : ApexStyle.surface.opacity(0.6)))
             )
             .overlay(
                 Capsule()
                     .stroke(isSelected ? ApexStyle.accent.opacity(0.4) : (isHovered ? ApexStyle.border : ApexStyle.border.opacity(0.5)), lineWidth: 0.75)
             )
             .foregroundColor(isSelected ? ApexStyle.accent : (isHovered ? ApexStyle.primary : ApexStyle.secondary))
-            .scaleEffect(isHovered ? 1.02 : 1.0)
             .animation(ApexStyle.springSnappy, value: isSelected)
             .animation(ApexStyle.hoverTransition, value: isHovered)
         }
@@ -401,7 +419,7 @@ public struct ApexActionButton: View {
             return ApexStyle.primary.opacity(isProminent ? 0.07 : 0.04)
         }
         if isProminent { return isActiveHover ? prominentTint.opacity(0.88) : prominentTint }
-        return tint.opacity(isActiveHover ? 0.18 : 0.10)
+        return ApexStyle.primary.opacity(isActiveHover ? 0.09 : 0.045)
     }
 
     private var strokeColor: Color {
@@ -409,13 +427,12 @@ public struct ApexActionButton: View {
             return ApexStyle.border.opacity(0.75)
         }
         if isProminent { return Color.white.opacity(isActiveHover ? 0.35 : 0.15) }
-        return tint.opacity(isActiveHover ? 0.48 : 0.22)
+        return ApexStyle.primary.opacity(isActiveHover ? 0.20 : 0.11)
     }
 
     private var shadowColor: Color {
         guard isEnabled else { return Color.clear }
-        if isActiveHover { return isProminent ? prominentTint.opacity(0.35) : tint.opacity(0.18) }
-        return isProminent ? prominentTint.opacity(0.18) : Color.clear
+        return isProminent ? Color.black.opacity(isActiveHover ? 0.14 : 0.08) : .clear
     }
 
     public var body: some View {
@@ -440,12 +457,14 @@ public struct ApexActionButton: View {
                     .lineLimit(1)
             }
             .padding(.horizontal, size == .small ? 9 : 13)
-            .padding(.vertical, size == .small ? 4.5 : 6.5)
+            .padding(.vertical, size == .small ? 3 : 5)
+            .frame(minHeight: size == .small ? 24 : 30)
+            .contentShape(Rectangle())
             .background(RoundedRectangle(cornerRadius: ApexStyle.controlRadius).fill(fillColor))
             .overlay(RoundedRectangle(cornerRadius: ApexStyle.controlRadius).stroke(strokeColor, lineWidth: 0.75))
             .foregroundColor(isProminent ? prominentForeground : tint)
-            .shadow(color: shadowColor, radius: isProminent ? 4 : 3, x: 0, y: 1)
-            .opacity(isEnabled ? 1.0 : (isProminent ? 0.85 : 0.58))
+            .shadow(color: shadowColor, radius: 2, x: 0, y: 1)
+            .opacity(isEnabled ? 1 : 0.78)
         }
         .buttonStyle(.plain)
         .disabled(!isEnabled || isLoading)

@@ -71,16 +71,12 @@ public struct ConnectionDoctorSheet: View {
     private var headerBar: some View {
         HStack(spacing: ApexStyle.s3) {
             Image(systemName: "stethoscope")
-                .font(.system(size: 17, weight: .bold))
-                .foregroundColor(ApexStyle.accent)
-                .frame(width: 32, height: 32)
-                .background(ApexStyle.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                .apexHeaderIcon()
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
                     Text("SSH 连接诊断医生")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(ApexStyle.primary)
+                        .apexHeaderTitle()
 
                     overallStatusPill
                 }

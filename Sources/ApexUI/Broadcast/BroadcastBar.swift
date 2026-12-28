@@ -140,8 +140,11 @@ public struct BroadcastBar: View {
                     }
                 }
                 .toggleStyle(.button)
-                .controlSize(.small)
-                .tint(isBroadcastActive ? ApexStyle.error : ApexStyle.warning)
+                .buttonStyle(.plain)
+                .padding(.horizontal, ApexStyle.s2)
+                .frame(height: 24)
+                .background(isBroadcastActive ? ApexStyle.error : ApexStyle.surface,
+                            in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
                 .fixedSize()
                 .disabled(resolvedTargetCount == 0 && !isBroadcastActive)
                 .help(isBroadcastActive ? "关闭多终端命令广播模式" : "开启后将输入实时广播到 \(resolvedTargetCount) 个已选会话")

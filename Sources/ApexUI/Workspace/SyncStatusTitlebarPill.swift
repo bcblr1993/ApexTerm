@@ -102,7 +102,7 @@ public struct SyncStatusTitlebarPill: View {
         .accessibilityLabel(accessibilityLabelText)
         .accessibilityIdentifier("titlebar.syncStatusPill")
         .popover(isPresented: $isPopoverPresented, arrowEdge: .bottom) {
-            popoverContent
+            popoverContent(isManualSyncing: isManualSyncing)
                 .apexTheme()
         }
     }
@@ -233,15 +233,12 @@ public struct SyncStatusTitlebarPill: View {
 
     // MARK: - Detail Popover
 
-    private var popoverContent: some View {
+    func popoverContent(isManualSyncing: Bool) -> some View {
         VStack(alignment: .leading, spacing: ApexStyle.s3) {
             // Header
             HStack(spacing: ApexStyle.s2) {
                 Image(systemName: syncManager.sourceConfiguration.sourceType.iconName)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(ApexStyle.accent)
-                    .frame(width: 28, height: 28)
-                    .background(ApexStyle.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                    .apexHeaderIcon(compact: true)
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(syncManager.activeSourceDisplayName)

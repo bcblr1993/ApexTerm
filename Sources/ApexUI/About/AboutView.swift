@@ -34,10 +34,10 @@ public struct AboutView: View {
     
     public var body: some View {
         ZStack(alignment: .topTrailing) {
-            VStack(spacing: 18) {
+            VStack(spacing: ApexStyle.s4) {
                 // Hero: Centered App Icon, Title, Version & Tagline
                 VStack(spacing: 10) {
-                    if let appIcon = NSApp.applicationIconImage {
+                    if Bundle.main.bundleURL.pathExtension == "app", let appIcon = NSApp.applicationIconImage {
                         Image(nsImage: appIcon)
                             .resizable()
                             .aspectRatio(contentMode: .fit)
@@ -46,7 +46,7 @@ public struct AboutView: View {
                     } else {
                         ZStack {
                             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .fill(ApexStyle.accent)
+                                .fill(ApexStyle.buttonAccent.gradient)
                                 .frame(width: 76, height: 76)
                             Image(systemName: "terminal.fill")
                                 .font(.system(size: 34))

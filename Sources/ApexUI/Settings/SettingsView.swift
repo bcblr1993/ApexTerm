@@ -438,6 +438,8 @@ private struct GeneralSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .background(ApexStyle.surface)
         .alert("恢复默认设置", isPresented: $isShowingResetConfirm) {
             Button("取消", role: .cancel) {}
             Button("恢复默认", role: .destructive) {
@@ -809,6 +811,8 @@ private struct AppearanceSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .background(ApexStyle.surface)
     }
 }
 
@@ -1032,6 +1036,8 @@ private struct BehaviorSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .background(ApexStyle.surface)
         .onReceive(NotificationCenter.default.publisher(for: AppLockManager.appDidLockNotification)) { _ in
             isShowingAuditLogViewer = false
             isShowingTriggerManager = false
@@ -1134,6 +1140,8 @@ private struct SFTPSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .background(ApexStyle.surface)
         .onAppear {
             installedEditors = ExternalEditSessionManager.installedEditors()
         }
@@ -1235,6 +1243,8 @@ private struct BackupSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .background(ApexStyle.surface)
         .onReceive(NotificationCenter.default.publisher(for: AppLockManager.appDidLockNotification)) { _ in
             showingGroupExportSheet = false
             showingGroupImportSheet = false

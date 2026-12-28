@@ -428,14 +428,11 @@ public struct SFTPDirectoryDiffSheet: View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Image(systemName: "arrow.left.arrow.right.square.fill")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(ApexStyle.accent)
-                    .frame(width: 34, height: 34)
-                    .background(ApexStyle.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                    .apexHeaderIcon()
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("本地与远端目录差异预览")
-                        .font(.system(size: 15, weight: .semibold))
+                        .apexHeaderTitle()
                     Text("本地 \(localDirectory)  ⇄  远端 \(remoteDirectory)")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(ApexStyle.secondary)

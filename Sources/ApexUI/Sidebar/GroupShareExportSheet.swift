@@ -145,15 +145,11 @@ public struct GroupShareExportSheet: View {
     private var headerBar: some View {
         HStack(spacing: ApexStyle.s3) {
             Image(systemName: "shippingbox.and.arrow.backward.fill")
-                .font(.system(size: 20))
-                .foregroundColor(ApexStyle.accent)
-                .frame(width: 40, height: 40)
-                .background(ApexStyle.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: ApexStyle.radius))
+                .apexHeaderIcon()
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("导出连接分组 (.aetherpack)")
-                    .font(.headline)
-                    .foregroundColor(ApexStyle.primary)
+                    .apexHeaderTitle()
                     .lineLimit(1)
                 Text("打包发给他人后，对方在 AetherTerm 中导入或双击文件即可直接使用")
                     .font(.subheadline)

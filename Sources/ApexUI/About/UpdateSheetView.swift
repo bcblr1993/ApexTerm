@@ -144,13 +144,11 @@ public struct UpdateSheetView: View {
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 14) {
                 Image(systemName: "arrow.down.circle.fill")
-                    .font(.system(size: 38))
-                    .foregroundColor(ApexStyle.accent)
+                    .apexHeaderIcon()
                 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(L10n.updateAvailableTitle)
-                        .font(.system(size: 15.5, weight: .semibold))
-                        .foregroundStyle(ApexStyle.primary)
+                        .apexHeaderTitle()
                     HStack(spacing: 6) {
                         Text(L10n.updateNewVersion(release.version))
                             .font(.subheadline.weight(.medium))
@@ -284,9 +282,12 @@ public struct UpdateSheetView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(L10n.downloadingUpdate)
                         .font(.headline)
-                    Text(L10n.updateVersionLabel(updateManager.latestRelease?.version ?? ""))
-                        .font(.caption)
-                        .foregroundColor(ApexStyle.secondary)
+                    if let version = updateManager.latestRelease?.version.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !version.isEmpty {
+                        Text(L10n.updateVersionLabel(version))
+                            .font(.caption)
+                            .foregroundColor(ApexStyle.secondary)
+                    }
                 }
                 Spacer()
             }

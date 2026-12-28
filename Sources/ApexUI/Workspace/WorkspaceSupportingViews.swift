@@ -919,7 +919,7 @@ struct StatusBarTunnelCapsule: View {
     }
 }
 
-private struct WorkspaceTunnelPopoverContent: View {
+struct WorkspaceTunnelPopoverContent: View {
     @ObservedObject var tunnelManager: SSHTunnelManager
     @ObservedObject var store: SessionStore
     let activeSessionID: UUID?
@@ -943,9 +943,7 @@ private struct WorkspaceTunnelPopoverContent: View {
         VStack(alignment: .leading, spacing: ApexStyle.s2) {
             HStack(spacing: ApexStyle.s2) {
                 Image(systemName: "arrow.triangle.swap")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(ApexStyle.accent)
-                    .accessibilityHidden(true)
+                    .apexHeaderIcon(compact: true)
                 Text("SSH 隧道快捷控制")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(ApexStyle.primary)
@@ -1059,6 +1057,7 @@ private struct WorkspaceTunnelPopoverContent: View {
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
+                .tint(ApexStyle.secondary)
                 .fixedSize()
                 .help("打开 \(httpURL.absoluteString)")
                 .accessibilityLabel("在浏览器打开 \(httpURL.absoluteString)")
@@ -1444,9 +1443,7 @@ struct SessionNotesPopoverButton: View {
             VStack(alignment: .leading, spacing: ApexStyle.s2) {
                 HStack(spacing: ApexStyle.s2) {
                     Image(systemName: "note.text")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(ApexStyle.accent)
-                        .accessibilityHidden(true)
+                        .apexHeaderIcon(compact: true)
                     Text("\(sessionName) · 主机备注")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundColor(ApexStyle.primary)

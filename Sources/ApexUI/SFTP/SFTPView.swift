@@ -788,10 +788,11 @@ public struct SFTPView: View {
                 } else if filteredItems.isEmpty {
                     filePanelStatus(searchFilter.isEmpty ? "文件夹为空" : "没有匹配的文件",
                                     icon: searchFilter.isEmpty ? "folder" : "magnifyingglass")
-                    .contentShape(Rectangle())
-                    .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-                        handleDropUpload(providers: providers)
-                        return true
+                    .overlay {
+                        SFTPFileDropTarget(targeted: $isDropTargeted) { urls in
+                            requestBatchUpload(urls, targetDirectory: currentPath)
+                        }
+                        .accessibilityHidden(true)
                     }
                 } else {
                     Table(of: SFTPItem.self, selection: $selectedPaths, sortOrder: $tableSortOrder) {

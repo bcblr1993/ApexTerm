@@ -39,6 +39,18 @@ final class InterfaceConsistencyTests: XCTestCase {
         XCTAssertFalse(source.contains(#"updateVersionLabel(updateManager.latestRelease?.version ?? "")"#))
     }
 
+    func testEmptyFolderDropAcceptsOnlyLocalFileURLs() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        XCTAssertTrue(SFTPFileDropTarget.files(on: board).isEmpty)
+        board.writeObjects([try XCTUnwrap(NSURL(string: "https://example.invalid/file"))])
+        XCTAssertTrue(SFTPFileDropTarget.files(on: board).isEmpty)
+        board.clearContents()
+        let file = URL(fileURLWithPath: "/tmp/drag test.txt")
+        board.writeObjects([file as NSURL])
+        XCTAssertEqual(SFTPFileDropTarget.files(on: board), [file])
+    }
+
     func testFilePanelUsesCompactStatusWhenShort() throws {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()

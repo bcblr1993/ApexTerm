@@ -1123,3 +1123,43 @@ private actor SFTPExportDownload {
         task?.cancel()
     }
 }
+
+/// Empty directories have no NSOutlineView to receive Finder's file pasteboard.
+struct SFTPFileDropTarget: NSViewRepresentable {
+    @Binding var targeted: Bool
+    let upload: ([URL]) -> Void
+
+    static func files(on board: NSPasteboard) -> [URL] {
+        let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        return urls?.filter { $0.isFileURL && ($0.host == nil || $0.host == "" || $0.host == "localhost") } ?? []
+    }
+
+    final class Receiver: NSView {
+        var target: SFTPFileDropTarget?
+        override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+            guard sender.draggingSourceOperationMask.contains(.copy),
+                  !SFTPFileDropTarget.files(on: sender.draggingPasteboard).isEmpty else { return [] }
+            target?.targeted = true
+            return .copy
+        }
+
+        override func draggingExited(_ sender: NSDraggingInfo?) { target?.targeted = false }
+        override func draggingEnded(_ sender: NSDraggingInfo) { target?.targeted = false }
+
+        override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+            target?.targeted = false
+            let urls = SFTPFileDropTarget.files(on: sender.draggingPasteboard)
+            guard let target, !urls.isEmpty else { return false }
+            target.upload(urls)
+            return true
+        }
+    }
+
+    func makeNSView(context: Context) -> Receiver {
+        let receiver = Receiver()
+        receiver.registerForDraggedTypes([.fileURL])
+        return receiver
+    }
+
+    func updateNSView(_ view: Receiver, context: Context) { view.target = self }
+}

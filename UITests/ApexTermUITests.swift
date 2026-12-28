@@ -1376,22 +1376,20 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
         let window = finder.windows[local.lastPathComponent]
         XCTAssertTrue(window.waitForExistence(timeout: 10))
         dragFinderWindow = window
+        // A precise Finder origin is unreliable under macOS window snapping.
+        // Require actual uncovered content on both sides of the gesture below.
         if !download {
-            // Leave a visible portion of the file browser for a real upload.
-            // Finder retains its geometry, so move its actual title strip.
-            let screen = try XCTUnwrap(NSScreen.main)
             let frame = window.frame
-            let desiredX = max(frame.minX, screen.frame.maxX - frame.width)
-            let title = window.coordinate(withNormalizedOffset: .zero)
-                .withOffset(CGVector(dx: frame.width * 0.45, dy: 26))
-            title.click(forDuration: 0.2,
-                        thenDragTo: title.withOffset(CGVector(dx: desiredX - frame.minX, dy: 0)),
-                        withVelocity: .slow, thenHoldForDuration: 0.2)
-            let moved = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-                abs(window.frame.minX - desiredX) <= 4
-            }, object: window)
-            XCTAssertEqual(XCTWaiter.wait(for: [moved], timeout: 5), .completed,
-                           "Finder must move beside the actual upload target")
+            let appFrame = app.windows.firstMatch.frame
+            let visibleEdge = appFrame.minX + appFrame.width * 0.3
+            if frame.minX <= visibleEdge && frame.maxY >= appFrame.maxY - 60 {
+                let screen = try XCTUnwrap(NSScreen.main)
+                let title = window.coordinate(withNormalizedOffset: .zero)
+                    .withOffset(CGVector(dx: frame.width * 0.45, dy: 8))
+                title.click(forDuration: 0.2,
+                            thenDragTo: title.withOffset(CGVector(dx: screen.frame.maxX - frame.maxX, dy: 0)),
+                            withVelocity: .slow, thenHoldForDuration: 0.2)
+            }
         }
         // Finder retains window positions across runs. Choose a content point
         // beyond the app's right edge instead of moving Finder via its toolbar.
@@ -1469,8 +1467,8 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
             let appFrame = app.windows.firstMatch.frame
             // All candidates lie in the file browser's empty content area.
             let uploadCandidates = [
-                CGPoint(x: appFrame.minX + appFrame.width * 0.3, y: emptyFrame.midY),
                 CGPoint(x: emptyFrame.midX, y: emptyFrame.midY),
+                CGPoint(x: appFrame.minX + appFrame.width * 0.3, y: emptyFrame.midY),
                 CGPoint(x: appFrame.maxX - 30, y: emptyFrame.midY),
                 CGPoint(x: appFrame.minX + appFrame.width * 0.3, y: appFrame.maxY - 60),
                 CGPoint(x: appFrame.maxX - 30, y: appFrame.maxY - 60)
@@ -1520,14 +1518,11 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
                 thenDragTo: window.coordinate(withNormalizedOffset: .zero).withOffset(
                     CGVector(dx: uploadPoint.x - window.frame.minX, dy: uploadPoint.y - window.frame.minY)),
                 withVelocity: .slow, thenHoldForDuration: 1.0)
-            // A real upload opens its progress sheet. Inspect it before returning
-            // to the underlying directory; querying behind a sheet hides AX rows.
-            XCTAssertTrue(app.sheets.firstMatch.waitForExistence(timeout: 15))
-            XCTAssertTrue(staticText(name).waitForExistence(timeout: 5))
-            XCTAssertTrue(staticText("传输完成").waitForExistence(timeout: 30))
-            capture("real-finder-upload-automatic-completed-record")
-            clickVisibleCenter(app.windows.buttons["收起传输任务"].firstMatch)
-            XCTAssertTrue(app.sheets.firstMatch.waitForNonExistence(timeout: 5))
+            // TransferPanelUXTests requires a non-modal transfer. Verify the live
+            // listing here, then check the hash and the user-opened drawer below.
+            capture("finder-upload-after-drop")
+            XCTAssertFalse(app.sheets.firstMatch.exists)
+            XCTAssertFalse(app.buttons["收起传输任务"].firstMatch.exists)
             // SwiftUI's macOS Table is exposed as AXOutline, not AXTable.
             let listedFile = app.outlines.staticTexts.matching(NSPredicate(format: "label == %@ OR value == %@", name, name)).firstMatch
             XCTAssertTrue(listedFile.waitForExistence(timeout: 30), "The remote file table must contain the upload; a failure record cannot substitute for listing")

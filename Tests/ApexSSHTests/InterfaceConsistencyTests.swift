@@ -51,6 +51,20 @@ final class InterfaceConsistencyTests: XCTestCase {
         XCTAssertEqual(SFTPFileDropTarget.files(on: board), [file])
     }
 
+    func testFinderDragKeepsTargetWhileApplicationActivates() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/ApexUI/SFTP/SFTPView.swift")
+        let source = try String(contentsOf: file, encoding: .utf8)
+        let activation = try XCTUnwrap(source.components(separatedBy: "NSApplication.didBecomeActiveNotification").last)
+        XCTAssertTrue(activation.prefix(250).contains("!isDropTargeted"))
+        let status = try XCTUnwrap(source.range(of: "if items.isEmpty && isLoading"))
+        let receiver = try XCTUnwrap(source[status.lowerBound...].range(of: "SFTPFileDropTarget(targeted:"))
+        let content = source[status.lowerBound..<receiver.lowerBound]
+        XCTAssertTrue(content.contains("文件夹为空"))
+        XCTAssertFalse(content.contains(".onDrop("), "Loading must not replace the active Finder target")
+    }
+
     func testFilePanelUsesCompactStatusWhenShort() throws {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()

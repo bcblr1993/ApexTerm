@@ -769,13 +769,6 @@ public struct SFTPView: View {
                         }
                     }
                     .contentShape(Rectangle())
-                } else if items.isEmpty && isLoading {
-                    filePanelStatus(L10n.loadingFiles)
-                    .contentShape(Rectangle())
-                    .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-                        handleDropUpload(providers: providers)
-                        return true
-                    }
                 } else if let loadError {
                     filePanelStatus("无法读取远程文件", icon: "wifi.exclamationmark", detail: loadError) {
                         loadDirectory(path: currentPath)
@@ -786,8 +779,17 @@ public struct SFTPView: View {
                         return true
                     }
                 } else if filteredItems.isEmpty {
-                    filePanelStatus(searchFilter.isEmpty ? "文件夹为空" : "没有匹配的文件",
-                                    icon: searchFilter.isEmpty ? "folder" : "magnifyingglass")
+                    // Finder can activate the app mid-drag. Preserve one native
+                    // destination across refreshes until the directory has rows.
+                    ZStack {
+                        if items.isEmpty && isLoading {
+                            filePanelStatus(L10n.loadingFiles)
+                        } else {
+                            filePanelStatus(searchFilter.isEmpty ? "文件夹为空" : "没有匹配的文件",
+                                            icon: searchFilter.isEmpty ? "folder" : "magnifyingglass")
+                        }
+                    }
+                    .opacity(isDropTargeted ? 0 : 1)
                     .overlay {
                         SFTPFileDropTarget(targeted: $isDropTargeted) { urls in
                             requestBatchUpload(urls, targetDirectory: currentPath)
@@ -1091,7 +1093,7 @@ public struct SFTPView: View {
             loadDirectory(path: currentPath)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            if isLinkageEnabled && isTabActive && Date().timeIntervalSince(lastDidBecomeActiveReloadAt) >= 5.0 {
+            if !isDropTargeted && isLinkageEnabled && isTabActive && Date().timeIntervalSince(lastDidBecomeActiveReloadAt) >= 5.0 {
                 lastDidBecomeActiveReloadAt = Date()
                 loadDirectory(path: currentPath)
             }

@@ -2,6 +2,20 @@
 
 本项目的版本记录严格遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 与 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/) 规范。
 
+## [v2.0.2] - 2026-12-28 (Build 2026122802)
+
+### 🐞 问题修复 (Bug Fixes)
+- **修复应用内更新弹窗上下边缘裁切 (`UpdateSheetView`)**：
+  - 将 `UpdateSheetView` 统一为固定尺寸 `468 × 392pt`，彻底解决弹窗以「正在检查更新」（`220pt` 高）弹出后切换至「发现新版本可用」状态时 macOS sheet 高度未同步扩展、导致顶部图标/标题与底部按钮被上下裁切的问题。
+- **修复应用内更新日志原样暴露隐藏同步元数据 (`UpdateManager`, `UpdateSheetView`)**：
+  - 新增 `ReleaseInfo.sanitizedReleaseNotes(_:)`，在 GitHub Release 解析层与弹窗渲染层双重剥离 `<!-- aethernative ... -->` 等 HTML 注释块，避免内部官网双语同步 YAML 出现在用户可见的更新日志中。
+
+### ⚡️ 体验优化 (Improvements)
+- **更新日志结构化 Markdown 排版 (`UpdateSheetView`)**：将更新弹窗内的更新日志由原等宽纯文本升级为清晰的标题、项目符号与行内加粗样式，阅读体验更直观易扫读。
+
+### 🧪 质量门禁与性能对比 (Verification & Benchmarks)
+- **新增更新弹窗元数据剥离与固定尺寸回归测试 (`UILayoutPolishRegressionTests`, `TC-UI-POLISH-07`)**：全量 XCTest **1,118 项**（`0` 失败），Swift 6 严格并发模式 **0 警告**，8 大 Release 性能基准全部通过。
+
 ## [v2.0.1] - 2026-12-28 (Build 2026122801)
 
 ### ⚡️ 体验优化 (Improvements)

@@ -1215,6 +1215,7 @@ final class MultiSourceSyncAndReliabilityTests: XCTestCase {
                     case .githubRepo: return githubBackend
                     case .customSFTP: return sftpBackend
                     case .webdav: return webdavBackend
+                    case .bitwarden: return webdavBackend
                     }
                 }
             )

@@ -212,7 +212,8 @@ final class SyncSwitchControlTests: XCTestCase {
             .iCloud: SpyCloudStorageBackend(name: "iCloud"),
             .customSFTP: SpyCloudStorageBackend(name: "SFTP"),
             .githubRepo: SpyCloudStorageBackend(name: "GitHub"),
-            .webdav: SpyCloudStorageBackend(name: "WebDAV")
+            .webdav: SpyCloudStorageBackend(name: "WebDAV"),
+            .bitwarden: SpyCloudStorageBackend(name: "Bitwarden")
         ]
 
         let manager = iCloudSyncManager(
@@ -316,7 +317,8 @@ final class SyncSwitchControlTests: XCTestCase {
             .iCloud: SpyCloudStorageBackend(name: "iCloud Drive"),
             .customSFTP: SpyCloudStorageBackend(name: "Custom SFTP"),
             .githubRepo: SpyCloudStorageBackend(name: "GitHub Repo"),
-            .webdav: SpyCloudStorageBackend(name: "WebDAV")
+            .webdav: SpyCloudStorageBackend(name: "WebDAV"),
+            .bitwarden: SpyCloudStorageBackend(name: "Bitwarden")
         ]
 
         let manager = iCloudSyncManager(
@@ -361,7 +363,8 @@ final class SyncSwitchControlTests: XCTestCase {
             .iCloud: SpyCloudStorageBackend(name: "iCloud Drive"),
             .customSFTP: SpyCloudStorageBackend(name: "Custom SFTP"),
             .githubRepo: SpyCloudStorageBackend(name: "GitHub Repo", failWriteError: iCloudSyncError.writeFailed("HTTP 401 Token 无效")),
-            .webdav: SpyCloudStorageBackend(name: "WebDAV")
+            .webdav: SpyCloudStorageBackend(name: "WebDAV"),
+            .bitwarden: SpyCloudStorageBackend(name: "Bitwarden")
         ]
 
         let manager = iCloudSyncManager(
@@ -427,7 +430,8 @@ final class SyncSwitchControlTests: XCTestCase {
             .iCloud: SpyCloudStorageBackend(name: "iCloud"),
             .customSFTP: SpyCloudStorageBackend(name: "SFTP"),
             .githubRepo: SpyCloudStorageBackend(name: "GitHub"),
-            .webdav: SpyCloudStorageBackend(name: "WebDAV")
+            .webdav: SpyCloudStorageBackend(name: "WebDAV"),
+            .bitwarden: SpyCloudStorageBackend(name: "Bitwarden")
         ]
 
         let manager = iCloudSyncManager(

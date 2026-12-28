@@ -306,12 +306,13 @@ final class UILayoutPolishRegressionTests: XCTestCase {
         settings.followsSystemAppearance = false
         settings.themePreset = .nativeLight
 
-        // 1-4: Cloud Sync Settings across all 4 sources
+        // 1-5: Cloud Sync Settings across all 5 sources (including Bitwarden / Vaultwarden)
         for (filename, sourceType) in [
             ("01_sync_sftp.png", SyncSourceType.customSFTP),
             ("03_sync_github.png", SyncSourceType.githubRepo),
             ("04_sync_webdav.png", SyncSourceType.webdav),
-            ("06_sync_icloud.png", SyncSourceType.iCloud)
+            ("06_sync_icloud.png", SyncSourceType.iCloud),
+            ("17_sync_bitwarden.png", SyncSourceType.bitwarden)
         ] {
             let defaults = InMemoryTestUserDefaults()
             let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("apex_preview_\(UUID().uuidString)")

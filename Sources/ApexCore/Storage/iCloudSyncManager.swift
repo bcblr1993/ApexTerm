@@ -146,11 +146,23 @@ public final class iCloudSyncManager: ObservableObject {
     private let stateStorageURL: URL?
     private let userDefaults: UserDefaults
     private let credentialStore: SyncCredentialStore
+    private let sshSecretStore: SyncCredentialStore
+    private let sshKeyVaultManager: SSHKeyVaultManager?
     private let hasExplicitStorageBackend: Bool
     private let backendFactory: (@Sendable (SyncSourceConfiguration) -> CloudStorageBackend)?
     private var dynamicBackend: CloudStorageBackend
     private let sessionSnapshotCache = OSAllocatedUnfairLock<[UUID: Session]>(initialState: [:])
     private let applyingRemoteChangesLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private let transientBitwardenTOTPLock = OSAllocatedUnfairLock<String?>(initialState: nil)
+
+    /// In-memory-only one-time TOTP code used only during Bitwarden password-grant authentication. Never persisted.
+    public var transientBitwardenTOTP: String? {
+        get { transientBitwardenTOTPLock.withLock { $0 } }
+        set {
+            let trimmed = newValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            transientBitwardenTOTPLock.withLock { $0 = (trimmed?.isEmpty == false) ? trimmed : nil }
+        }
+    }
     private var lastCommittedLocalDigest: String? = nil
     private var autoSyncTask: Task<Void, Never>? = nil
     private var debouncedSyncTask: Task<Void, Never>? = nil
@@ -178,12 +190,22 @@ public final class iCloudSyncManager: ObservableObject {
         stateStorageURL: URL? = nil,
         userDefaults: UserDefaults = .standard,
         credentialStore: SyncCredentialStore = KeychainSyncCredentialStore.shared,
+        sshKeyVaultManager: SSHKeyVaultManager? = nil,
+        sshSecretStore: SyncCredentialStore? = nil,
         debounceIntervalOverride: TimeInterval? = nil,
         successPulseDuration: TimeInterval = 4.0,
         backendFactory: (@Sendable (SyncSourceConfiguration) -> CloudStorageBackend)? = nil
     ) {
         self.userDefaults = userDefaults
         self.credentialStore = credentialStore
+        self.sshSecretStore = sshSecretStore ?? credentialStore
+        if let sshKeyVaultManager {
+            self.sshKeyVaultManager = sshKeyVaultManager
+        } else if storageBackend == nil && backendFactory == nil {
+            self.sshKeyVaultManager = SSHKeyVaultManager.shared
+        } else {
+            self.sshKeyVaultManager = nil
+        }
         self.debounceIntervalOverride = debounceIntervalOverride
         self.successPulseDuration = max(0.02, successPulseDuration)
         self.backendFactory = backendFactory
@@ -367,6 +389,13 @@ public final class iCloudSyncManager: ObservableObject {
             return GitHubSyncBackend(config: config.github, credentialStore: credentialStore)
         case .webdav:
             return WebDAVSyncBackend(config: config.webdav, credentialStore: credentialStore)
+        case .bitwarden:
+            let totpLock = transientBitwardenTOTPLock
+            return BitwardenSyncBackend(
+                config: config.bitwarden,
+                credentialStore: credentialStore,
+                totpProvider: { totpLock.withLock { $0 } }
+            )
         case .customSFTP:
             let cache = sessionSnapshotCache
             return SFTPSyncBackend(
@@ -975,25 +1004,46 @@ public final class iCloudSyncManager: ObservableObject {
             }
         }
 
+        var finalResult = result
+        if let bitwardenBackend = backend as? BitwardenSyncBackend,
+           sourceConfiguration.bitwarden.syncCredentials {
+            let credOutcome = try await syncBitwardenEncryptedCredentials(
+                using: bitwardenBackend,
+                strategy: strategy
+            )
+            if let fragment = credOutcome.summaryFragment {
+                finalResult = iCloudSyncResult(
+                    timestamp: result.timestamp,
+                    uploadedSessionsCount: result.uploadedSessionsCount,
+                    downloadedSessionsCount: result.downloadedSessionsCount,
+                    totalSessionsCount: result.totalSessionsCount,
+                    uploadedSnippetsCount: result.uploadedSnippetsCount,
+                    downloadedSnippetsCount: result.downloadedSnippetsCount,
+                    totalSnippetsCount: result.totalSnippetsCount,
+                    message: "\(result.message) · \(fragment)"
+                )
+            }
+        }
+
         perSourceStatus[source] = SyncSourceStatusSnapshot(
             source: source,
             isSuccess: true,
-            timestamp: result.timestamp,
-            summary: "已同步 · \(result.totalSessionsCount) 主机 / \(result.totalSnippetsCount) 片段",
-            detail: result.message
+            timestamp: finalResult.timestamp,
+            summary: "已同步 · \(finalResult.totalSessionsCount) 主机 / \(finalResult.totalSnippetsCount) 片段",
+            detail: finalResult.message
         )
         if recordGlobalStatus {
-            recordSyncSuccess(result, sourceName: sourceName)
+            recordSyncSuccess(finalResult, sourceName: sourceName)
         } else {
             appendActivityLog(SyncActivityLogEntry(
-                timestamp: result.timestamp,
+                timestamp: finalResult.timestamp,
                 sourceName: sourceName,
                 isSuccess: true,
                 summary: "\(sourceName) 已同步",
-                detail: result.message
+                detail: finalResult.message
             ))
         }
-        return result
+        return finalResult
     }
 
     private func recordSyncSuccess(_ result: iCloudSyncResult, sourceName: String) {
@@ -1395,6 +1445,173 @@ public final class iCloudSyncManager: ObservableObject {
             totalSnippetsCount: finalSnippets.count,
             message: "双向智能合并完成 (本地新增/更新 \(outcome.downloadedSessionsCount) 项，移除 \(outcome.deletedSessionsCount) 项，同步云端 \(finalSessions.count) 项)"
         )
+    }
+
+    /// Synchronizes SSH session passwords/passphrases and SSH Key Vault private keys strictly to/from
+    /// the user's end-to-end encrypted Bitwarden / Vaultwarden vault when `bitwarden.syncCredentials == true`.
+    /// Never writes plaintext secrets into `iCloudSyncPayload` or any other sync backend.
+    private func syncBitwardenEncryptedCredentials(
+        using backend: BitwardenSyncBackend,
+        strategy: iCloudConflictStrategy
+    ) async throws -> BitwardenCredentialSyncOutcome {
+        // 1. Collect local SSH session secrets via managed Keychain references on `Session.authMethod`.
+        var sessionInputs: [BitwardenSessionCredentialInput] = []
+        for session in sessionStore.sessions where !session.isLocal {
+            var resolvedPassword: String?
+            var resolvedPassphrase: String?
+
+            switch session.authMethod {
+            case .password(let pwRef) where !pwRef.isEmpty:
+                if KeychainStore.isManagedReference(pwRef) {
+                    resolvedPassword = try? sshSecretStore.readSecret(forKey: pwRef)
+                } else {
+                    resolvedPassword = pwRef
+                }
+            case .privateKey(_, let passRef), .certificate(_, _, let passRef):
+                if let passRef, !passRef.isEmpty {
+                    if KeychainStore.isManagedReference(passRef) {
+                        resolvedPassphrase = try? sshSecretStore.readSecret(forKey: passRef)
+                    } else {
+                        resolvedPassphrase = passRef
+                    }
+                }
+            default:
+                break
+            }
+
+            sessionInputs.append(BitwardenSessionCredentialInput(
+                sessionId: session.id,
+                sessionName: session.name,
+                host: session.host,
+                port: session.port,
+                username: session.username,
+                password: resolvedPassword,
+                keyPassphrase: resolvedPassphrase,
+                updatedAt: baselineState.itemUpdatedAt[session.id] ?? session.lastConnectedAt
+            ))
+        }
+
+        // 2. Collect local SSH Key Vault private keys & passphrases.
+        var vaultKeyRecords: [BitwardenSSHKeyCredentialRecord] = []
+        if let keyVault = sshKeyVaultManager {
+            for key in keyVault.keys {
+                guard let privateKeyMaterial = try? sshSecretStore.readSecret(forKey: key.keychainPrivateKeyRef),
+                      !privateKeyMaterial.isEmpty else {
+                    continue
+                }
+                let passphrase = key.keychainPassphraseRef.flatMap { try? sshSecretStore.readSecret(forKey: $0) }
+                vaultKeyRecords.append(BitwardenSSHKeyCredentialRecord(
+                    id: key.id,
+                    name: key.name,
+                    keyTypeRawValue: key.algorithm.rawValue,
+                    publicKeyContent: key.publicKeyOpenSSH,
+                    fingerprintSHA256: key.fingerprintSHA256,
+                    privateKeyMaterial: privateKeyMaterial,
+                    passphrase: passphrase,
+                    createdAt: key.createdAt
+                ))
+            }
+        }
+
+        // 3. Exchange encrypted credentials with Bitwarden / Vaultwarden.
+        let outcome = try await backend.syncEncryptedCredentials(
+            localSessions: sessionInputs,
+            localVaultKeys: vaultKeyRecords,
+            strategy: strategy
+        )
+
+        // 4. Restore downloaded SSH session passwords/passphrases into local Keychain & SessionStore.
+        if !outcome.restoredSessionCredentials.isEmpty {
+            var updatedSessions = sessionStore.sessions
+            var didMutateSessions = false
+            for restored in outcome.restoredSessionCredentials {
+                guard let idx = updatedSessions.firstIndex(where: { $0.id == restored.sessionId }) else {
+                    continue
+                }
+                var session = updatedSessions[idx]
+                if let password = restored.password, !password.isEmpty {
+                    let existingRef: String? = {
+                        if case .password(let ref) = session.authMethod, KeychainStore.isManagedReference(ref) {
+                            return ref
+                        }
+                        return nil
+                    }()
+                    let ref = existingRef ?? "ssh_\(session.id.uuidString)"
+                    try sshSecretStore.saveSecret(password, forKey: ref)
+                    if session.authMethod != .password(keychainRef: ref) {
+                        session.authMethod = .password(keychainRef: ref)
+                        didMutateSessions = true
+                    }
+                }
+                if let passphrase = restored.keyPassphrase, !passphrase.isEmpty {
+                    switch session.authMethod {
+                    case .privateKey(let kRef, let existingPass):
+                        let ref = (existingPass.flatMap { KeychainStore.isManagedReference($0) ? $0 : nil })
+                            ?? "passphrase_\(session.id.uuidString)"
+                        try sshSecretStore.saveSecret(passphrase, forKey: ref)
+                        if existingPass != ref {
+                            session.authMethod = .privateKey(keychainRef: kRef, passphraseRef: ref)
+                            didMutateSessions = true
+                        }
+                    case .certificate(let kRef, let certPath, let existingPass):
+                        let ref = (existingPass.flatMap { KeychainStore.isManagedReference($0) ? $0 : nil })
+                            ?? "passphrase_\(session.id.uuidString)"
+                        try sshSecretStore.saveSecret(passphrase, forKey: ref)
+                        if existingPass != ref {
+                            session.authMethod = .certificate(keychainRef: kRef, certificatePath: certPath, passphraseRef: ref)
+                            didMutateSessions = true
+                        }
+                    default:
+                        break
+                    }
+                }
+                updatedSessions[idx] = session
+            }
+            if didMutateSessions {
+                withApplyingRemoteChanges {
+                    sessionStore.replaceAllSessions(updatedSessions)
+                }
+            }
+        }
+
+        // 5. Restore downloaded SSH Key Vault private keys into local Keychain & SSHKeyVaultManager.
+        if let keyVault = sshKeyVaultManager, !outcome.restoredVaultKeys.isEmpty {
+            for restoredKey in outcome.restoredVaultKeys {
+                let privRef = "vault.priv.\(restoredKey.id.uuidString)"
+                try sshSecretStore.saveSecret(restoredKey.privateKeyMaterial, forKey: privRef)
+                var passRef: String? = nil
+                var hasPass = false
+                if let passphrase = restoredKey.passphrase, !passphrase.isEmpty {
+                    let candidate = "vault.pass.\(restoredKey.id.uuidString)"
+                    try sshSecretStore.saveSecret(passphrase, forKey: candidate)
+                    passRef = candidate
+                    hasPass = true
+                }
+                let algorithm = SSHKeyAlgorithm(rawValue: restoredKey.keyTypeRawValue)
+                    ?? SSHKeyIdentity.detectAlgorithm(from: restoredKey.publicKeyContent)
+                let fingerprint = restoredKey.fingerprintSHA256.isEmpty
+                    ? SSHKeyIdentity.computeFingerprint(from: restoredKey.publicKeyContent)
+                    : restoredKey.fingerprintSHA256
+                let identity = SSHKeyIdentity(
+                    id: restoredKey.id,
+                    name: restoredKey.name,
+                    algorithm: algorithm,
+                    fingerprintSHA256: fingerprint,
+                    publicKeyOpenSSH: restoredKey.publicKeyContent,
+                    keychainPrivateKeyRef: privRef,
+                    hasPassphrase: hasPass,
+                    keychainPassphraseRef: passRef,
+                    createdAt: restoredKey.createdAt
+                )
+                if keyVault.keys.contains(where: { $0.id == identity.id }) {
+                    try? keyVault.updateKey(identity)
+                } else {
+                    try? keyVault.addKey(identity)
+                }
+            }
+        }
+
+        return outcome
     }
 
     // MARK: - Pure v2 Merge & Diff Engine

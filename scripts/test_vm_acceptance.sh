@@ -220,13 +220,14 @@ if ! grep -Fq "V36CoreSecurityAndFeaturesTests' passed" "${REPORT_DIR}/v36_mains
     exit 1
 fi
 
-echo "🧪 [Release Regression RG-19] Verifying Multi-Source Cloud Sync Reliability, Master/Per-Source Switches & Typography/UI Font Scale Gate..."
-swift test --jobs 2 --filter "MultiSourceSyncAndReliabilityTests|SyncSwitchControlTests|TypographyAndFontScaleTests" \
+echo "🧪 [Release Regression RG-19] Verifying Multi-Source Cloud Sync Reliability, Master/Per-Source Switches, Bitwarden E2EE Sync & Typography/UI Font Scale Gate..."
+swift test --jobs 2 --filter "MultiSourceSyncAndReliabilityTests|SyncSwitchControlTests|BitwardenSyncTests|TypographyAndFontScaleTests" \
     2>&1 | tee "${REPORT_DIR}/v36_sync_typography_regression.log"
 if ! grep -Fq "MultiSourceSyncAndReliabilityTests' passed" "${REPORT_DIR}/v36_sync_typography_regression.log" || \
    ! grep -Fq "SyncSwitchControlTests' passed" "${REPORT_DIR}/v36_sync_typography_regression.log" || \
+   ! grep -Fq "BitwardenSyncTests' passed" "${REPORT_DIR}/v36_sync_typography_regression.log" || \
    ! grep -Fq "TypographyAndFontScaleTests' passed" "${REPORT_DIR}/v36_sync_typography_regression.log"; then
-    echo "❌ Required Multi-Source Cloud Sync, Sync Switches & Typography regression (RG-19) did not pass."
+    echo "❌ Required Multi-Source Cloud Sync, Sync Switches, Bitwarden E2EE & Typography regression (RG-19) did not pass."
     exit 1
 fi
 

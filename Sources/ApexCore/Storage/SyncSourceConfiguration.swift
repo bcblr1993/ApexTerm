@@ -6,6 +6,7 @@ public enum SyncSourceType: String, Codable, CaseIterable, Sendable, Identifiabl
     case customSFTP = "custom_sftp"
     case githubRepo = "github_repo"
     case webdav = "webdav"
+    case bitwarden = "bitwarden"
 
     public var id: String { rawValue }
 
@@ -15,6 +16,7 @@ public enum SyncSourceType: String, Codable, CaseIterable, Sendable, Identifiabl
         case .customSFTP: return "自定义 SFTP 服务器"
         case .githubRepo: return "GitHub 仓库"
         case .webdav: return "WebDAV / 私有云"
+        case .bitwarden: return "Bitwarden / Vaultwarden"
         }
     }
 
@@ -24,6 +26,7 @@ public enum SyncSourceType: String, Codable, CaseIterable, Sendable, Identifiabl
         case .customSFTP: return "SFTP"
         case .githubRepo: return "GitHub"
         case .webdav: return "WebDAV"
+        case .bitwarden: return "Bitwarden"
         }
     }
 
@@ -33,6 +36,7 @@ public enum SyncSourceType: String, Codable, CaseIterable, Sendable, Identifiabl
         case .customSFTP: return "server.rack"
         case .githubRepo: return "arrow.triangle.branch"
         case .webdav: return "externaldrive.badge.icloud"
+        case .bitwarden: return "lock.shield.fill"
         }
     }
 
@@ -46,6 +50,8 @@ public enum SyncSourceType: String, Codable, CaseIterable, Sendable, Identifiabl
             return "通过 GitHub REST API 同步至个人私有仓库（支持 SHA 乐观并发锁）"
         case .webdav:
             return "同步至 Nextcloud、坚果云、群晖 NAS 或自建 HTTPS WebDAV（支持 ETag 乐观并发锁）"
+        case .bitwarden:
+            return "纯原生端到端加密直连自托管 Vaultwarden / Bitwarden（可选同步 SSH 密码与私钥）"
         }
     }
 }
@@ -246,6 +252,88 @@ public struct WebDAVSyncConfig: Codable, Equatable, Sendable {
     }
 }
 
+/// Authentication mode for pure-native Bitwarden / self-hosted Vaultwarden synchronization.
+public enum BitwardenAuthMode: String, Codable, CaseIterable, Sendable, Identifiable {
+    case apiKey = "api_key"
+    case masterPassword = "master_password"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .apiKey: return "个人 API Key（推荐，免 2FA）"
+        case .masterPassword: return "邮箱 + 主密码（支持 TOTP）"
+        }
+    }
+}
+
+/// Non-secret configuration for the pure-native Bitwarden / Vaultwarden sync backend.
+/// Client ID, Client Secret, and Master Password are strictly stored in macOS Keychain via `SyncCredentialStore`.
+public struct BitwardenSyncConfig: Codable, Equatable, Sendable {
+    public static let defaultItemName = "AetherTerm Cloud Vault"
+    public static let defaultFolderName = "AetherTerm"
+    public static let defaultClientIdKeychainRef = "sync.bitwarden.client_id"
+    public static let defaultClientSecretKeychainRef = "sync.bitwarden.client_secret"
+    public static let defaultMasterPasswordKeychainRef = "sync.bitwarden.master_password"
+
+    /// Self-hosted Vaultwarden / Bitwarden URL (e.g. `https://vault.example.com`) or official Bitwarden URL.
+    public var serverURLString: String
+    /// Account email (also used as KDF salt for decrypting the end-to-end encrypted vault key).
+    public var email: String
+    /// Login grant mode (`apiKey` or `masterPassword`).
+    public var authMode: BitwardenAuthMode
+    /// Secure Note name storing the synced AetherTerm configuration JSON.
+    public var itemName: String
+    /// Optional folder name in Bitwarden (auto-created if absent; empty stores in vault root).
+    public var folderName: String
+    /// Opt-in: also encrypt & sync SSH session passwords/passphrases and SSH Key Vault private keys
+    /// into dedicated Bitwarden items. Disabled by default; never leaks secrets to other sync sources.
+    public var syncCredentials: Bool
+    /// Stable device UUID sent in Bitwarden `/identity/connect/token` requests.
+    public var deviceIdentifier: String
+    public var keychainClientIdRef: String
+    public var keychainClientSecretRef: String
+    public var keychainMasterPasswordRef: String
+
+    public init(
+        serverURLString: String = "",
+        email: String = "",
+        authMode: BitwardenAuthMode = .apiKey,
+        itemName: String = BitwardenSyncConfig.defaultItemName,
+        folderName: String = BitwardenSyncConfig.defaultFolderName,
+        syncCredentials: Bool = false,
+        deviceIdentifier: String = "aetherterm-macos-vault-sync",
+        keychainClientIdRef: String = BitwardenSyncConfig.defaultClientIdKeychainRef,
+        keychainClientSecretRef: String = BitwardenSyncConfig.defaultClientSecretKeychainRef,
+        keychainMasterPasswordRef: String = BitwardenSyncConfig.defaultMasterPasswordKeychainRef
+    ) {
+        self.serverURLString = serverURLString
+        self.email = email
+        self.authMode = authMode
+        self.itemName = itemName
+        self.folderName = folderName
+        self.syncCredentials = syncCredentials
+        self.deviceIdentifier = deviceIdentifier
+        self.keychainClientIdRef = keychainClientIdRef
+        self.keychainClientSecretRef = keychainClientSecretRef
+        self.keychainMasterPasswordRef = keychainMasterPasswordRef
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.serverURLString = try container.decodeIfPresent(String.self, forKey: .serverURLString) ?? ""
+        self.email = try container.decodeIfPresent(String.self, forKey: .email) ?? ""
+        self.authMode = try container.decodeIfPresent(BitwardenAuthMode.self, forKey: .authMode) ?? .apiKey
+        self.itemName = try container.decodeIfPresent(String.self, forKey: .itemName) ?? Self.defaultItemName
+        self.folderName = try container.decodeIfPresent(String.self, forKey: .folderName) ?? Self.defaultFolderName
+        self.syncCredentials = try container.decodeIfPresent(Bool.self, forKey: .syncCredentials) ?? false
+        self.deviceIdentifier = try container.decodeIfPresent(String.self, forKey: .deviceIdentifier) ?? "aetherterm-macos-vault-sync"
+        self.keychainClientIdRef = try container.decodeIfPresent(String.self, forKey: .keychainClientIdRef) ?? Self.defaultClientIdKeychainRef
+        self.keychainClientSecretRef = try container.decodeIfPresent(String.self, forKey: .keychainClientSecretRef) ?? Self.defaultClientSecretKeychainRef
+        self.keychainMasterPasswordRef = try container.decodeIfPresent(String.self, forKey: .keychainMasterPasswordRef) ?? Self.defaultMasterPasswordKeychainRef
+    }
+}
+
 /// Result of testing connectivity and write access to the configured sync backend.
 public struct SyncConnectionTestResult: Equatable, Sendable {
     public let isSuccess: Bool
@@ -311,6 +399,7 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
     private static let sftpConfigKey = "sync.source.sftp.config"
     private static let githubConfigKey = "sync.source.github.config"
     private static let webdavConfigKey = "sync.source.webdav.config"
+    private static let bitwardenConfigKey = "sync.source.bitwarden.config"
 
     /// Master switch controlling whether cloud synchronization is enabled at all.
     public var isSyncEnabled: Bool
@@ -338,6 +427,7 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
     public var sftp: SFTPSyncConfig
     public var github: GitHubSyncConfig
     public var webdav: WebDAVSyncConfig
+    public var bitwarden: BitwardenSyncConfig
 
     private var hasExplicitEnabledSources: Bool
     private var isSyncingSourceTypeInternally: Bool = false
@@ -351,7 +441,8 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
         debounceSeconds: TimeInterval = 4.0,
         sftp: SFTPSyncConfig = SFTPSyncConfig(),
         github: GitHubSyncConfig = GitHubSyncConfig(),
-        webdav: WebDAVSyncConfig = WebDAVSyncConfig()
+        webdav: WebDAVSyncConfig = WebDAVSyncConfig(),
+        bitwarden: BitwardenSyncConfig = BitwardenSyncConfig()
     ) {
         self.isSyncEnabled = isSyncEnabled
         self.sourceType = sourceType
@@ -368,6 +459,7 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
         self.sftp = sftp
         self.github = github
         self.webdav = webdav
+        self.bitwarden = bitwarden
     }
 
     public static func == (lhs: SyncSourceConfiguration, rhs: SyncSourceConfiguration) -> Bool {
@@ -380,6 +472,7 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
             && lhs.sftp == rhs.sftp
             && lhs.github == rhs.github
             && lhs.webdav == rhs.webdav
+            && lhs.bitwarden == rhs.bitwarden
     }
 
     public func isSourceEnabled(_ source: SyncSourceType) -> Bool {
@@ -439,6 +532,12 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
                 return "WebDAV · \(host)"
             }
             return SyncSourceType.webdav.displayName
+        case .bitwarden:
+            if let endpoints = try? BitwardenSyncBackend.resolveEndpoints(from: bitwarden.serverURLString),
+               let host = endpoints.serverURL.host, !host.isEmpty {
+                return "Bitwarden · \(host)"
+            }
+            return SyncSourceType.bitwarden.displayName
         }
     }
 
@@ -508,6 +607,13 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
         } else {
             webdav = WebDAVSyncConfig()
         }
+        let bitwarden: BitwardenSyncConfig
+        if let data = defaults.data(forKey: bitwardenConfigKey),
+           let decoded = try? JSONDecoder().decode(BitwardenSyncConfig.self, from: data) {
+            bitwarden = decoded
+        } else {
+            bitwarden = BitwardenSyncConfig()
+        }
         return SyncSourceConfiguration(
             isSyncEnabled: isSyncEnabled,
             enabledSources: explicitEnabledSources,
@@ -517,7 +623,8 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
             debounceSeconds: debounce,
             sftp: sftp,
             github: github,
-            webdav: webdav
+            webdav: webdav,
+            bitwarden: bitwarden
         )
     }
 
@@ -542,6 +649,9 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
         if let webdavData = try? JSONEncoder().encode(webdav) {
             defaults.set(webdavData, forKey: Self.webdavConfigKey)
         }
+        if let bitwardenData = try? JSONEncoder().encode(bitwarden) {
+            defaults.set(bitwardenData, forKey: Self.bitwardenConfigKey)
+        }
     }
 
     public static func reset(in defaults: UserDefaults = .standard) {
@@ -554,6 +664,7 @@ public struct SyncSourceConfiguration: Equatable, Sendable {
         defaults.removeObject(forKey: sftpConfigKey)
         defaults.removeObject(forKey: githubConfigKey)
         defaults.removeObject(forKey: webdavConfigKey)
+        defaults.removeObject(forKey: bitwardenConfigKey)
     }
 }
 
@@ -580,6 +691,42 @@ public extension SyncCredentialStore {
     /// Deletes the WebDAV Basic password/app-password or Bearer token from Keychain under `config.activeKeychainRef`.
     func deleteWebDAVSecret(for config: WebDAVSyncConfig = WebDAVSyncConfig()) throws {
         try deleteSecret(forKey: config.activeKeychainRef)
+    }
+
+    func saveBitwardenClientId(_ clientId: String, for config: BitwardenSyncConfig = BitwardenSyncConfig()) throws {
+        try saveSecret(clientId, forKey: config.keychainClientIdRef)
+    }
+
+    func readBitwardenClientId(for config: BitwardenSyncConfig = BitwardenSyncConfig()) throws -> String? {
+        try readSecret(forKey: config.keychainClientIdRef)
+    }
+
+    func deleteBitwardenClientId(for config: BitwardenSyncConfig = BitwardenSyncConfig()) throws {
+        try deleteSecret(forKey: config.keychainClientIdRef)
+    }
+
+    func saveBitwardenClientSecret(_ clientSecret: String, for config: BitwardenSyncConfig = BitwardenSyncConfig()) throws {
+        try saveSecret(clientSecret, forKey: config.keychainClientSecretRef)
+    }
+
+    func readBitwardenClientSecret(for config: BitwardenSyncConfig = BitwardenSyncConfig()) throws -> String? {
+        try readSecret(forKey: config.keychainClientSecretRef)
+    }
+
+    func deleteBitwardenClientSecret(for config: BitwardenSyncConfig = BitwardenSyncConfig()) throws {
+        try deleteSecret(forKey: config.keychainClientSecretRef)
+    }
+
+    func saveBitwardenMasterPassword(_ masterPassword: String, for config: BitwardenSyncConfig = BitwardenSyncConfig()) throws {
+        try saveSecret(masterPassword, forKey: config.keychainMasterPasswordRef)
+    }
+
+    func readBitwardenMasterPassword(for config: BitwardenSyncConfig = BitwardenSyncConfig()) throws -> String? {
+        try readSecret(forKey: config.keychainMasterPasswordRef)
+    }
+
+    func deleteBitwardenMasterPassword(for config: BitwardenSyncConfig = BitwardenSyncConfig()) throws {
+        try deleteSecret(forKey: config.keychainMasterPasswordRef)
     }
 }
 

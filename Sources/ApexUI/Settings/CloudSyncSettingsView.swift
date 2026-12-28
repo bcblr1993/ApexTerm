@@ -38,6 +38,13 @@ public struct CloudSyncSettingsContent: View {
     @State private var hasStoredSFTPSecret: Bool = false
     @State private var webdavSecretInput: String = ""
     @State private var hasStoredWebDAVSecret: Bool = false
+    @State private var bitwardenClientIdInput: String = ""
+    @State private var hasStoredBitwardenClientId: Bool = false
+    @State private var bitwardenClientSecretInput: String = ""
+    @State private var hasStoredBitwardenClientSecret: Bool = false
+    @State private var bitwardenMasterPasswordInput: String = ""
+    @State private var hasStoredBitwardenMasterPassword: Bool = false
+    @State private var bitwardenTOTPInput: String = ""
 
     @State private var isTestingConnection = false
     @State private var connectionTestResult: SyncConnectionTestResult?
@@ -124,7 +131,7 @@ public struct CloudSyncSettingsContent: View {
                 ApexFormFieldRow("同步源", labelWidth: Self.formLabelWidth) {
                     Picker("同步源", selection: $draftConfig.sourceType) {
                         ForEach(SyncSourceType.allCases) { source in
-                            Text(source.displayName).tag(source)
+                            Text(source.shortName).tag(source)
                         }
                     }
                     .pickerStyle(.segmented)
@@ -331,6 +338,9 @@ public struct CloudSyncSettingsContent: View {
         if enabledCount == 0 {
             return "总开关已开启，请在下方至少开启一个同步源开关"
         }
+        if draftConfig.isSourceEnabled(.bitwarden) && draftConfig.bitwarden.syncCredentials {
+            return "已启用 \(enabledCount) 个同步源 · 仅 Bitwarden 端到端加密同步 SSH 凭据"
+        }
         return "已启用 \(enabledCount) 个同步源 · 明文密码与私钥绝不离开本机钥匙串"
     }
 
@@ -434,6 +444,13 @@ public struct CloudSyncSettingsContent: View {
         case .webdav:
             let url = draftConfig.webdav.baseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
             return url.isEmpty ? "未配置 WebDAV 服务地址" : url
+        case .bitwarden:
+            let url = draftConfig.bitwarden.serverURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+            if url.isEmpty {
+                return "未配置自托管 Bitwarden / Vaultwarden 地址"
+            }
+            let credSuffix = draftConfig.bitwarden.syncCredentials ? " · 含 SSH 凭据" : ""
+            return "\(url)\(credSuffix)"
         }
     }
 
@@ -451,6 +468,8 @@ public struct CloudSyncSettingsContent: View {
             return "令牌仅保存在 macOS 系统钥匙串，绝不写入偏好设置或导出文件。建议使用私有仓库并开启 Fine-grained PAT (Contents: Read & Write)。"
         case .webdav:
             return "远端强制要求 HTTPS 传输，凭据仅存于 macOS 钥匙串；支持幂等 MKCOL 自动建目录与 ETag (If-Match / HTTP 412) 并发乐观锁。坚果云与开启 2FA 的 Nextcloud 请填写应用专用密码。"
+        case .bitwarden:
+            return "纯原生端到端加密（支持 PBKDF2 与 Argon2id），无需安装 bw CLI；API Key、主密码仅存于本机钥匙串且 API Key 模式下主密码绝不发送至服务器。自托管 Vaultwarden / Bitwarden 请填写站点根地址。"
         }
     }
 
@@ -478,6 +497,9 @@ public struct CloudSyncSettingsContent: View {
 
         case .webdav:
             webdavFields
+
+        case .bitwarden:
+            bitwardenFields
         }
     }
 
@@ -798,6 +820,214 @@ public struct CloudSyncSettingsContent: View {
             .onChange(of: draftConfig.webdav.writeBackupCopy) { _, _ in applyDraftConfiguration() }
     }
 
+    @ViewBuilder
+    private var bitwardenFields: some View {
+        ApexFormFieldRow("服务地址", labelWidth: Self.formLabelWidth, alignment: .top) {
+            VStack(alignment: .leading, spacing: 6) {
+                TextField("", text: $draftConfig.bitwarden.serverURLString, prompt: Text(verbatim: "https://vault.example.com"))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.leading)
+                    .font(.system(.body, design: .monospaced))
+                    .accessibilityLabel("Bitwarden 服务地址")
+                    .accessibilityIdentifier("settings.sync.bitwarden.serverURL")
+                    .onChange(of: draftConfig.bitwarden.serverURLString) { _, _ in applyDraftConfiguration() }
+
+                HStack(spacing: 6) {
+                    Text("常用模板:")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(ApexStyle.secondary)
+
+                    webdavTemplateButton("自建 Vaultwarden") {
+                        draftConfig.bitwarden.serverURLString = "https://vault.example.com"
+                        draftConfig.bitwarden.authMode = .apiKey
+                        applyDraftConfiguration()
+                    }
+                    webdavTemplateButton("Bitwarden 美区") {
+                        draftConfig.bitwarden.serverURLString = "https://vault.bitwarden.com"
+                        applyDraftConfiguration()
+                    }
+                    webdavTemplateButton("Bitwarden 欧区") {
+                        draftConfig.bitwarden.serverURLString = "https://vault.bitwarden.eu"
+                        applyDraftConfiguration()
+                    }
+                }
+            }
+        }
+
+        ApexFormFieldRow("账号邮箱", labelWidth: Self.formLabelWidth) {
+            TextField("", text: $draftConfig.bitwarden.email, prompt: Text(verbatim: "you@example.com"))
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+                .multilineTextAlignment(.leading)
+                .accessibilityLabel("Bitwarden 账号邮箱")
+                .accessibilityIdentifier("settings.sync.bitwarden.email")
+                .onChange(of: draftConfig.bitwarden.email) { _, _ in applyDraftConfiguration() }
+        }
+
+        Picker("认证方式", selection: $draftConfig.bitwarden.authMode) {
+            ForEach(BitwardenAuthMode.allCases) { mode in
+                Text(mode.displayName).tag(mode)
+            }
+        }
+        .onChange(of: draftConfig.bitwarden.authMode) { _, _ in
+            refreshStoredCredentialFlags()
+            applyDraftConfiguration()
+        }
+
+        if draftConfig.bitwarden.authMode == .apiKey {
+            ApexFormFieldRow("Client ID", labelWidth: Self.formLabelWidth) {
+                HStack(spacing: ApexStyle.s2) {
+                    SecureField(
+                        "",
+                        text: $bitwardenClientIdInput,
+                        prompt: Text(
+                            hasStoredBitwardenClientId
+                                ? "Client ID 已存于钥匙串（输入新值可覆盖）"
+                                : "user.xxxxxxxx-xxxx-...（个人 API Key）"
+                        )
+                    )
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.leading)
+                    .accessibilityLabel("Bitwarden Client ID")
+
+                    ApexActionButton("保存", icon: "key.fill", tint: ApexStyle.accent, size: .small) {
+                        saveCredential(secret: bitwardenClientIdInput, key: draftConfig.bitwarden.keychainClientIdRef) {
+                            bitwardenClientIdInput = ""
+                            refreshStoredCredentialFlags()
+                        }
+                    }
+                    .disabled(bitwardenClientIdInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if hasStoredBitwardenClientId {
+                        ApexActionButton("清除", icon: "trash", tint: ApexStyle.error, size: .small) {
+                            deleteCredential(key: draftConfig.bitwarden.keychainClientIdRef) {
+                                refreshStoredCredentialFlags()
+                            }
+                        }
+                    }
+                }
+            }
+
+            ApexFormFieldRow("Client Secret", labelWidth: Self.formLabelWidth) {
+                HStack(spacing: ApexStyle.s2) {
+                    SecureField(
+                        "",
+                        text: $bitwardenClientSecretInput,
+                        prompt: Text(
+                            hasStoredBitwardenClientSecret
+                                ? "Client Secret 已存于钥匙串（输入新值可覆盖）"
+                                : "个人 API Key 的 client_secret（仅存钥匙串）"
+                        )
+                    )
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.leading)
+                    .accessibilityLabel("Bitwarden Client Secret")
+
+                    ApexActionButton("保存", icon: "key.fill", tint: ApexStyle.accent, size: .small) {
+                        saveCredential(secret: bitwardenClientSecretInput, key: draftConfig.bitwarden.keychainClientSecretRef) {
+                            bitwardenClientSecretInput = ""
+                            refreshStoredCredentialFlags()
+                        }
+                    }
+                    .disabled(bitwardenClientSecretInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if hasStoredBitwardenClientSecret {
+                        ApexActionButton("清除", icon: "trash", tint: ApexStyle.error, size: .small) {
+                            deleteCredential(key: draftConfig.bitwarden.keychainClientSecretRef) {
+                                refreshStoredCredentialFlags()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        ApexFormFieldRow("主密码", labelWidth: Self.formLabelWidth) {
+            HStack(spacing: ApexStyle.s2) {
+                SecureField(
+                    "",
+                    text: $bitwardenMasterPasswordInput,
+                    prompt: Text(
+                        hasStoredBitwardenMasterPassword
+                            ? "主密码已存于钥匙串（用于本地解密保险库）"
+                            : "Bitwarden 主密码（仅存本机钥匙串）"
+                    )
+                )
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+                .multilineTextAlignment(.leading)
+                .accessibilityLabel("Bitwarden 主密码")
+
+                ApexActionButton("保存主密码", icon: "lock.fill", tint: ApexStyle.accent, size: .small) {
+                    saveCredential(secret: bitwardenMasterPasswordInput, key: draftConfig.bitwarden.keychainMasterPasswordRef) {
+                        bitwardenMasterPasswordInput = ""
+                        refreshStoredCredentialFlags()
+                    }
+                }
+                .disabled(bitwardenMasterPasswordInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                if hasStoredBitwardenMasterPassword {
+                    ApexActionButton("清除", icon: "trash", tint: ApexStyle.error, size: .small) {
+                        deleteCredential(key: draftConfig.bitwarden.keychainMasterPasswordRef) {
+                            refreshStoredCredentialFlags()
+                        }
+                    }
+                }
+            }
+        }
+
+        if draftConfig.bitwarden.authMode == .masterPassword {
+            ApexFormFieldRow("TOTP 动态码", labelWidth: Self.formLabelWidth) {
+                TextField("", text: $bitwardenTOTPInput, prompt: Text("如开启 2FA 请填 6 位验证码（仅内存使用不落盘）"))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.leading)
+                    .font(.system(.body, design: .monospaced))
+                    .accessibilityLabel("Bitwarden TOTP 动态码")
+                    .onChange(of: bitwardenTOTPInput) { _, newValue in
+                        syncManager.transientBitwardenTOTP = newValue
+                    }
+            }
+        }
+
+        ApexFormFieldRow("安全笔记名称", labelWidth: Self.formLabelWidth) {
+            HStack(spacing: ApexStyle.s2) {
+                TextField("", text: $draftConfig.bitwarden.itemName, prompt: Text(BitwardenSyncConfig.defaultItemName))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.leading)
+                    .accessibilityLabel("Bitwarden 安全笔记名称")
+                    .onChange(of: draftConfig.bitwarden.itemName) { _, _ in applyDraftConfiguration() }
+
+                Text("文件夹")
+                    .font(ApexStyle.bodyFont)
+                    .foregroundStyle(ApexStyle.secondary)
+                    .fixedSize()
+
+                TextField("", text: $draftConfig.bitwarden.folderName, prompt: Text(BitwardenSyncConfig.defaultFolderName))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.leading)
+                    .frame(width: 132)
+                    .accessibilityLabel("Bitwarden 文件夹")
+                    .onChange(of: draftConfig.bitwarden.folderName) { _, _ in applyDraftConfiguration() }
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle("同时端到端加密同步 SSH 密码与密钥保险库", isOn: $draftConfig.bitwarden.syncCredentials)
+                .accessibilityIdentifier("settings.sync.bitwarden.syncCredentials")
+                .onChange(of: draftConfig.bitwarden.syncCredentials) { _, _ in applyDraftConfiguration() }
+            Text("开启后，SSH 登录密码、私钥口令与密钥保险库私钥将分别加密存入 Bitwarden 独立条目（绝不写入 iCloud / SFTP / GitHub / WebDAV）。")
+                .font(.caption)
+                .foregroundStyle(ApexStyle.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     private func webdavTemplateButton(_ title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
@@ -949,6 +1179,15 @@ public struct CloudSyncSettingsContent: View {
 
         let webdavSec = (try? credentialStore.readWebDAVSecret(for: draftConfig.webdav)) ?? ""
         hasStoredWebDAVSecret = !webdavSec.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        let bwCid = (try? credentialStore.readBitwardenClientId(for: draftConfig.bitwarden)) ?? ""
+        hasStoredBitwardenClientId = !bwCid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        let bwCSec = (try? credentialStore.readBitwardenClientSecret(for: draftConfig.bitwarden)) ?? ""
+        hasStoredBitwardenClientSecret = !bwCSec.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        let bwMaster = (try? credentialStore.readBitwardenMasterPassword(for: draftConfig.bitwarden)) ?? ""
+        hasStoredBitwardenMasterPassword = !bwMaster.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func saveCredential(secret: String, key: String, onSuccess: () -> Void) {

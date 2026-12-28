@@ -259,6 +259,16 @@ if ! grep -Fq "V39WebDAVSyncTests' passed" "${REPORT_DIR}/v39_webdav_portmap_doc
     exit 1
 fi
 
+echo "🧪 [Release Regression RG-23] Verifying Core UI Layout Polish, Sidebar Width/Hover Stability, Settings/Modal Alignment & UpdateSheet Non-Clipping Gate..."
+swift test --jobs 2 --filter "UILayoutPolishRegressionTests|UIQualityOverhaulTests|V321UpdaterSignatureTests" \
+    2>&1 | tee "${REPORT_DIR}/rg23_core_ui_polish_regression.log"
+if ! grep -Fq "UILayoutPolishRegressionTests' passed" "${REPORT_DIR}/rg23_core_ui_polish_regression.log" || \
+   ! grep -Fq "UIQualityOverhaulTests' passed" "${REPORT_DIR}/rg23_core_ui_polish_regression.log" || \
+   ! grep -Fq "V321UpdaterSignatureTests' passed" "${REPORT_DIR}/rg23_core_ui_polish_regression.log"; then
+    echo "❌ Required Core UI Layout Polish & Updater Non-Clipping regression (RG-23) did not pass."
+    exit 1
+fi
+
 echo "======================================================="
 echo "🎉 [Tart VM Gate] Quality Gate Cleared! Ready for Release Build."
 echo "======================================================="

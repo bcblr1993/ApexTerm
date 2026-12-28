@@ -178,6 +178,105 @@ final class UILayoutPolishRegressionTests: XCTestCase {
 
         XCTAssertGreaterThanOrEqual(UpdateSheetView.sheetWidth, 440)
         XCTAssertGreaterThanOrEqual(UpdateSheetView.sheetHeight, 360)
+
+        // Verify ALL 8 UpdateSheetView states maintain exact uniform sheet dimensions (no top/bottom clipping on transition)
+        let originalStatus = UpdateManager.shared.status
+        let originalVersion = UpdateManager.shared.customCurrentVersion
+        defer {
+            UpdateManager.shared.status = originalStatus
+            UpdateManager.shared.customCurrentVersion = originalVersion
+        }
+        UpdateManager.shared.customCurrentVersion = "2.0.1"
+        let sampleRelease = ReleaseInfo(
+            version: "2.0.2",
+            releaseDate: "2026-12-28",
+            title: "AetherTerm v2.0.2",
+            notes: rawBody,
+            downloadUrl: "https://github.com/bcblr1993/ApexTerm/releases/tag/v2.0.2",
+            packageSize: 9_800_000
+        )
+        let allStates: [UpdateCheckStatus] = [
+            .idle,
+            .checking,
+            .updateAvailable(sampleRelease),
+            .downloading(progress: 0.42, totalBytes: 9_800_000, receivedBytes: 4_116_000),
+            .preparing(message: "正在校验签名与解压更新包..."),
+            .readyToRestart(version: "2.0.2", stagingAppURL: FileManager.default.temporaryDirectory),
+            .upToDate(currentVersion: "2.0.2"),
+            .failed("网络连接超时，请稍后重试。")
+        ]
+        for state in allStates {
+            UpdateManager.shared.status = state
+            let host = NSHostingView(rootView: UpdateSheetView().apexTheme())
+            host.frame = NSRect(x: 0, y: 0, width: UpdateSheetView.sheetWidth, height: UpdateSheetView.sheetHeight)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertEqual(host.fittingSize.width, UpdateSheetView.sheetWidth, accuracy: 1.0, "Width must stay uniform in state \(state)")
+            XCTAssertEqual(host.fittingSize.height, UpdateSheetView.sheetHeight, accuracy: 1.0, "Height must stay uniform in state \(state)")
+            XCTAssertGreaterThan(host.subviews.count, 0)
+        }
+    }
+
+    // MARK: - 5d. Core screens render cleanly across all modes/sources/widths without overflow
+
+    func testCoreScreensMultiStateLayoutSmokeMatrix() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("apex_rg23_matrix_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = SessionStore(baseDirectory: tempDir)
+        let sampleSession = Session(
+            name: "prod-web-01",
+            host: "198.51.100.10",
+            port: 22,
+            username: "ops",
+            authMethod: .password(keychainRef: ""),
+            folder: "常用会话",
+            environmentTier: .prod
+        )
+        store.sessions = [sampleSession]
+
+        // 1. Sidebar across min (200pt), ideal (252pt), and max (300pt) widths
+        let sidebar = SidebarView(store: store, selectedSession: .constant(nil), onConnect: { _ in }).apexTheme()
+        for width in [ApexStyle.minSidebarWidth, ApexStyle.idealSidebarWidth, ApexStyle.maxSidebarWidth] {
+            let host = NSHostingView(rootView: sidebar)
+            host.frame = NSRect(x: 0, y: 0, width: width, height: 560)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(host.subviews.count, 0, "Sidebar must lay out cleanly at \(width)pt")
+            XCTAssertLessThanOrEqual(host.fittingSize.width, 260, "Sidebar must not overflow horizontally at \(width)pt")
+        }
+
+        // 2. Cloud Sync across all 4 sync sources
+        for sourceType in SyncSourceType.allCases {
+            let defaults = InMemoryTestUserDefaults()
+            let manager = iCloudSyncManager(
+                storageBackend: nil,
+                sessionStore: store,
+                stateStorageURL: tempDir.appendingPathComponent("state_\(sourceType.rawValue).json"),
+                userDefaults: defaults
+            )
+            var cfg = manager.sourceConfiguration
+            cfg.sourceType = sourceType
+            manager.updateSourceConfiguration(cfg)
+            let host = NSHostingView(rootView: CloudSyncSettingsView(syncManager: manager, sessionStore: store).apexTheme())
+            host.frame = NSRect(x: 0, y: 0, width: SettingsView.contentWidth, height: 540)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(host.subviews.count, 0, "CloudSyncSettingsView must lay out cleanly for \(sourceType)")
+        }
+
+        // 3. SessionEditModal across create, edit (password/key/cert/agent), and clone modes
+        let modalVariants: [Session?] = [
+            nil,
+            sampleSession,
+            Session(name: "key-host", host: "198.51.100.20", username: "ops", authMethod: .privateKey(keychainRef: "~/.ssh/id_ed25519", passphraseRef: nil)),
+            Session(name: "cert-host", host: "198.51.100.30", username: "ops", authMethod: .certificate(keychainRef: "~/.ssh/id_ed25519", certificatePath: "~/.ssh/id_ed25519-cert.pub", passphraseRef: nil)),
+            Session(name: "agent-host", host: "198.51.100.40", username: "ops", authMethod: .agent)
+        ]
+        for (idx, session) in modalVariants.enumerated() {
+            let host = NSHostingView(rootView: SessionEditModal(session: session, isCloning: idx == 1) { _ in }.apexTheme())
+            host.frame = NSRect(x: 0, y: 0, width: 580, height: 590)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(host.subviews.count, 0, "SessionEditModal variant \(idx) must lay out cleanly")
+        }
     }
 
     // MARK: - 6. Optional Visual Preview Renderer (only runs when APEX_CAPTURE_PREVIEW_DIR is set)

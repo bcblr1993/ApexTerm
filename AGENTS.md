@@ -99,6 +99,7 @@ swift test
 18. **菜单栏快捷连接、本地 Shell 档案与 SFTP 预览对比门禁 (RG-20 - 每版必测)**：须通过 `V37MenuBarAndLocalShellTests`（本地 Shell 预设/路径安全回退、应用锁防护菜单栏面板与单次事件消费）与 `V37SFTPQuickLookAndCompareTests`（`TC-V37-SFTP-01 ~ 08`：Quick Look 缓存隔离清理、O(N) 目录差异对比同步及万级列表 `<15ms` 极速解析）。
 19. **VT220/xterm 协议完备性、提示符巡航、动态标题与命令块排障门禁 (RG-21 - 每版必测)**：须通过 `V38VTCompletenessAndPromptNavTests`（`DEC ?1004` 焦点报告去重隔离、`DEC ?7` `DECAWM`、`DEC ?6` `DECOM`、`HTS`/`TBC`/`CHT`/`CBT` 位图制表位、`OSC 0/2` 动态标题与 `⌘↑`/`⌘↓` 提示符跳转）与 `V38TerminalTitleAndOutputFilterTests`（动态标题净化/重复抑制、`CommandBlockInspectorModel` 失败筛选/跨输出检索/收藏与脱敏排障 Markdown 导出）。
 20. **WebDAV 私有云同步、一键端口转发与五阶段 SSH 连接诊断门禁 (RG-22 - 每版必测)**：须通过 `V39WebDAVSyncTests`（`TC01 ~ 10`：HTTPS/回环校验、防穿越、Basic/Bearer 钥匙串隔离、幂等 `MKCOL`、`ETag`/`If-Match` `412` 乐观锁、`.corrupted` 备份与双设备 Smart Merge）与 `V39PortForwardAndDoctorTests`（`TC-V39-01 ~ 11`：通配符地址归一、无冲突本地端口分配与复用、安全浏览器 URL、五阶段非阻塞 SSH 诊断与脱敏 Markdown 报告）。
+21. **核心 UI 排版、侧边栏约束与更新弹窗防裁切门禁 (RG-23 - 每版必测)**：须通过 `UILayoutPolishRegressionTests`（`TC-UI-POLISH-01 ~ 09`）、`UIQualityOverhaulTests` 与 `V321UpdaterSignatureTests`，覆盖多源云同步四源两栏对齐与 `Text(verbatim:)` 防占位蓝链、SFTP/操作习惯 `ApexStepperRow`、`SSHKeyImportSheetView` 零重复标签、`SessionEditModal` 四种认证模式与克隆态、`AboutView` 特性胶囊单行等高、`SidebarView` `.collapsible(false)` 零悬停漂移与 `.navigationSplitViewColumnWidth(min: 200, ideal: 252, max: 300)`，以及 `UpdateSheetView` 全 8 状态固定尺寸零裁切与 `ReleaseInfo.sanitizedReleaseNotes` 剥离 `<!-- aethernative ... -->` 隐藏元数据；涉及界面变更发布前须运行 `./scripts/capture_ui_previews.sh` 完成核心页面实机截图自检（验证完成后清理临时截图目录）。
 
 ---
 

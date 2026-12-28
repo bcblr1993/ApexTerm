@@ -188,9 +188,12 @@ private struct GeneralSettingsTab: View {
                 if settings.localShellPreset == .custom {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {
-                            TextField("/opt/homebrew/bin/nu", text: $settings.customLocalShellPath)
+                            TextField("", text: $settings.customLocalShellPath, prompt: Text("/opt/homebrew/bin/nu"))
+                                .labelsHidden()
                                 .textFieldStyle(.roundedBorder)
+                                .multilineTextAlignment(.leading)
                                 .font(.system(.body, design: .monospaced))
+                                .accessibilityLabel("自定义本地 Shell 路径")
                                 .accessibilityIdentifier("settings.general.customLocalShellPathField")
 
                             ApexActionButton("选择…", icon: "folder", tint: ApexStyle.accent, size: .small) {
@@ -229,9 +232,12 @@ private struct GeneralSettingsTab: View {
                 if settings.localStartupDirectoryPolicy == .custom {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {
-                            TextField("~/Projects", text: $settings.customLocalStartupDirectory)
+                            TextField("", text: $settings.customLocalStartupDirectory, prompt: Text("~/Projects"))
+                                .labelsHidden()
                                 .textFieldStyle(.roundedBorder)
+                                .multilineTextAlignment(.leading)
                                 .font(.system(.body, design: .monospaced))
+                                .accessibilityLabel("自定义本地终端启动目录")
                                 .accessibilityIdentifier("settings.general.customLocalStartupDirectoryField")
 
                             ApexActionButton("选择目录…", icon: "folder", tint: ApexStyle.accent, size: .small) {
@@ -885,11 +891,13 @@ private struct BehaviorSettingsTab: View {
             }
             
             Section {
-                HStack {
-                    Text(L10n.scrollbackBuffer)
-                    Spacer()
-                    Stepper("\(settings.scrollbackMaxLines) 行", value: $settings.scrollbackMaxLines, in: 1000...50000, step: 1000)
-                }
+                ApexStepperRow(
+                    L10n.scrollbackBuffer,
+                    valueText: "\(settings.scrollbackMaxLines) 行",
+                    value: $settings.scrollbackMaxLines,
+                    in: 1000...50000,
+                    step: 1000
+                )
             } header: {
                 Text("终端缓冲区")
             }
@@ -996,11 +1004,13 @@ private struct BehaviorSettingsTab: View {
                         }
                     }
                     
-                    HStack {
-                        Text("单文件自动切分上限")
-                        Spacer()
-                        Stepper("\(settings.sessionLogMaxFileSizeMB) MB", value: $settings.sessionLogMaxFileSizeMB, in: 10...500, step: 10)
-                    }
+                    ApexStepperRow(
+                        "单文件自动切分上限",
+                        valueText: "\(settings.sessionLogMaxFileSizeMB) MB",
+                        value: $settings.sessionLogMaxFileSizeMB,
+                        in: 10...500,
+                        step: 10
+                    )
                 }
 
                 HStack {
@@ -1061,11 +1071,11 @@ private struct SFTPSettingsTab: View {
             }
             
             Section {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: ApexStyle.s3) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text(L10n.defaultDownloadPath)
                         Text(settings.defaultDownloadDirectory)
-                            .font(.caption)
+                            .font(.system(size: 11.5, design: .monospaced))
                             .foregroundColor(ApexStyle.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -1083,11 +1093,12 @@ private struct SFTPSettingsTab: View {
                     }
                 }
                 
-                HStack {
-                    Text("最大并发文件传输数")
-                    Spacer()
-                    Stepper("\(settings.maxConcurrentTransfers)", value: $settings.maxConcurrentTransfers, in: 1...8)
-                }
+                ApexStepperRow(
+                    "最大并发文件传输数",
+                    valueText: "\(settings.maxConcurrentTransfers)",
+                    value: $settings.maxConcurrentTransfers,
+                    in: 1...8
+                )
 
                 VStack(alignment: .leading, spacing: 4) {
                     Toggle(L10n.zmodemEnabledLabel, isOn: $settings.zmodemEnabled)

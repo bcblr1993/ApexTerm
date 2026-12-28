@@ -1,0 +1,284 @@
+import XCTest
+import SwiftUI
+import AppKit
+@testable import ApexCore
+@testable import ApexUI
+
+@MainActor
+final class UILayoutPolishRegressionTests: XCTestCase {
+    private func repoRoot() -> URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+    }
+
+    // MARK: - 1. CloudSyncSettingsView uses aligned rows & avoids URL links in TextField labels
+
+    func testCloudSyncSettingsAvoidsWrappedURLLabelsAndUsesAlignedFormRows() throws {
+        let source = try String(
+            contentsOf: repoRoot().appendingPathComponent("Sources/ApexUI/Settings/CloudSyncSettingsView.swift"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(source.contains("ApexFormFieldRow("), "CloudSyncSettingsView must use ApexFormFieldRow for consistent two-column alignment")
+        XCTAssertFalse(source.contains("TextField(\n                \"仓库地址 (owner/repo 或 https://github.com/owner/repo)\""),
+                       "GitHub repo TextField must put URL example in prompt, never in the label")
+        XCTAssertFalse(source.contains("TextField(\n                \"WebDAV 服务地址 (如 https://dav.jianguoyun.com/dav/)\""),
+                       "WebDAV URL TextField must put URL example in prompt, never in the label")
+        XCTAssertTrue(source.contains(".pickerStyle(.segmented)\n                    .labelsHidden()"),
+                      "Source segmented picker should hide redundant inner label inside ApexFormFieldRow")
+        XCTAssertTrue(source.contains("prompt: Text(verbatim: \"owner/repo 或 https://github.com/owner/repo\")"),
+                      "GitHub prompt must use Text(verbatim:) so SwiftUI does not turn URL into a blue link")
+        XCTAssertTrue(source.contains("prompt: Text(verbatim: \"https://dav.jianguoyun.com/dav/\")"),
+                      "WebDAV prompt must use Text(verbatim:) so SwiftUI does not turn URL into a blue link")
+    }
+
+    // MARK: - 2. SFTP & Behavior Settings use ApexStepperRow (no floating mid-row numbers)
+
+    func testSettingsStepperRowsKeepValueAdjacentToStepper() throws {
+        let source = try String(
+            contentsOf: repoRoot().appendingPathComponent("Sources/ApexUI/Settings/SettingsView.swift"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(source.contains("ApexStepperRow(\n                    \"最大并发文件传输数\""),
+                      "SFTP maxConcurrentTransfers must use ApexStepperRow")
+        XCTAssertTrue(source.contains("ApexStepperRow(\n                    L10n.scrollbackBuffer"),
+                      "Behavior scrollbackBuffer must use ApexStepperRow")
+        XCTAssertFalse(source.contains("Stepper(\"\\(settings.maxConcurrentTransfers)\""),
+                       "Must not place a labelled Stepper inside an HStack in grouped Form")
+    }
+
+    // MARK: - 3. SSH Key Vault Import Sheet uses clean stacked layout with zero duplicate labels
+
+    func testSSHKeyImportSheetUsesDedicatedStackedModalWithoutDuplicateLabels() throws {
+        let source = try String(
+            contentsOf: repoRoot().appendingPathComponent("Sources/ApexUI/Settings/SSHKeyVaultSettingsView.swift"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(source.contains("public struct SSHKeyImportSheetView"))
+        XCTAssertFalse(source.contains("TextField(\"公钥内容\", text: $importPublicKey)"),
+                       "Must not render duplicate public-key labels inside a columns Form")
+
+        let view = SSHKeyImportSheetView(
+            name: .constant(""),
+            privateKey: .constant(""),
+            publicKey: .constant(""),
+            passphrase: .constant(""),
+            onCancel: {},
+            onSubmit: {}
+        ).apexTheme()
+        let host = NSHostingView(rootView: view)
+        host.frame = NSRect(x: 0, y: 0, width: 520, height: 500)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(host.subviews.count, 0)
+    }
+
+    // MARK: - 4. SessionEditModal uses ApexFormFieldRow for leading-aligned rounded inputs
+
+    func testSessionEditModalUsesAlignedFormRows() throws {
+        let source = try String(
+            contentsOf: repoRoot().appendingPathComponent("Sources/ApexUI/Sidebar/SessionEditModal.swift"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(source.contains("ApexFormFieldRow(L10n.sessionNameLabel"),
+                      "SessionEditModal must use ApexFormFieldRow for consistent leading-aligned inputs")
+        XCTAssertTrue(source.contains("ApexFormFieldRow(L10n.passwordLabel"),
+                      "Password row must use ApexFormFieldRow with rounded bordered input")
+        XCTAssertTrue(source.contains(".multilineTextAlignment(.leading)"),
+                      "SessionEditModal inputs must be explicitly leading-aligned")
+    }
+
+    // MARK: - 5. AboutView badges stay strictly single-line and fit within 520pt width
+
+    func testAboutViewBadgesNeverWrapAndLayoutCleanly() throws {
+        let source = try String(
+            contentsOf: repoRoot().appendingPathComponent("Sources/ApexUI/About/AboutView.swift"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(source.contains(".fixedSize(horizontal: true, vertical: false)"),
+                      "AboutView tech badges must never wrap to 2 lines")
+        XCTAssertTrue(source.contains(".lineLimit(1)"),
+                      "AboutView tech badges must stay single-line")
+
+        let host = NSHostingView(rootView: AboutView().apexTheme())
+        let fit = host.fittingSize
+        XCTAssertLessThanOrEqual(fit.width, 520.5, "AboutView must fit cleanly inside 520pt width")
+        XCTAssertGreaterThan(fit.height, 260)
+    }
+
+    // MARK: - 5b. Sidebar sections disable macOS hover-only collapse chevrons so header buttons never shift
+
+    func testSidebarSectionsAreNonCollapsibleSoHeaderIconsNeverShiftOnHover() throws {
+        let source = try String(
+            contentsOf: repoRoot().appendingPathComponent("Sources/ApexUI/Sidebar/SidebarView.swift"),
+            encoding: .utf8
+        )
+        let nonCollapsibleCount = source.components(separatedBy: ".collapsible(false)").count - 1
+        XCTAssertGreaterThanOrEqual(
+            nonCollapsibleCount,
+            2,
+            "Both Local and Sessions sidebar sections must use .collapsible(false) so macOS hover chevrons do not shift header buttons"
+        )
+
+        let appSource = try String(
+            contentsOf: repoRoot().appendingPathComponent("Sources/ApexTerm/ApexTermApp.swift"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(
+            appSource.contains(".navigationSplitViewColumnWidth("),
+            "Sidebar must constrain its NavigationSplitView column width directly so it cannot stretch wildly with empty side margins"
+        )
+        XCTAssertLessThanOrEqual(ApexStyle.maxSidebarWidth, 300, "Sidebar max width should stay restrained (<= 300pt)")
+    }
+
+    // MARK: - 6. Optional Visual Preview Renderer (only runs when APEX_CAPTURE_PREVIEW_DIR is set)
+
+    func testCaptureVisualPreviewsIfRequested() throws {
+        guard let outputDirPath = ProcessInfo.processInfo.environment["APEX_CAPTURE_PREVIEW_DIR"],
+              !outputDirPath.isEmpty else {
+            return
+        }
+
+        _ = NSApplication.shared
+        let outDir = URL(fileURLWithPath: outputDirPath, isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        let settings = AppSettings.shared
+        let originalFollowsSystem = settings.followsSystemAppearance
+        let originalTheme = settings.themePreset
+        defer {
+            settings.followsSystemAppearance = originalFollowsSystem
+            settings.themePreset = originalTheme
+        }
+
+        settings.followsSystemAppearance = false
+        settings.themePreset = .nativeLight
+
+        // 1-4: Cloud Sync Settings across all 4 sources
+        for (filename, sourceType) in [
+            ("01_sync_sftp.png", SyncSourceType.customSFTP),
+            ("03_sync_github.png", SyncSourceType.githubRepo),
+            ("04_sync_webdav.png", SyncSourceType.webdav),
+            ("06_sync_icloud.png", SyncSourceType.iCloud)
+        ] {
+            let defaults = InMemoryTestUserDefaults()
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("apex_preview_\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            let store = SessionStore(baseDirectory: tempDir)
+            let manager = iCloudSyncManager(
+                storageBackend: nil,
+                sessionStore: store,
+                stateStorageURL: tempDir.appendingPathComponent("sync_state.json"),
+                userDefaults: defaults
+            )
+            var cfg = manager.sourceConfiguration
+            cfg.sourceType = sourceType
+            manager.updateSourceConfiguration(cfg)
+
+            let view = CloudSyncSettingsView(syncManager: manager, sessionStore: store)
+                .frame(width: 720, height: 540)
+                .apexTheme()
+            try renderSnapshot(view, size: CGSize(width: 720, height: 540), dark: false, to: outDir.appendingPathComponent(filename))
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        // 2: SSH Key Import Sheet
+        let importSheet = SSHKeyImportSheetView(
+            name: .constant(""),
+            privateKey: .constant(""),
+            publicKey: .constant(""),
+            passphrase: .constant(""),
+            onCancel: {},
+            onSubmit: {}
+        ).apexTheme()
+        try renderSnapshot(importSheet, size: CGSize(width: 520, height: 504), dark: false, to: outDir.appendingPathComponent("02_import_ssh_key.png"))
+
+        // 5: SFTP Settings Tab
+        let sftpSettings = SettingsView(initialTab: 3).apexTheme()
+        try renderSnapshot(sftpSettings, size: CGSize(width: 720, height: 512), dark: false, to: outDir.appendingPathComponent("05_sftp_settings.png"))
+
+        // 7: New SSH Session Modal
+        let newSession = SessionEditModal(session: nil) { _ in }.apexTheme()
+        try renderSnapshot(newSession, size: CGSize(width: 580, height: 590), dark: false, to: outDir.appendingPathComponent("07_new_ssh_session.png"))
+
+        // 8: About Dialog
+        let aboutView = AboutView().apexTheme()
+        try renderSnapshot(aboutView, size: CGSize(width: 520, height: 390), dark: false, to: outDir.appendingPathComponent("08_about_dialog.png"))
+
+        // 11: Redesigned Sidebar (Light & Dark at ideal 252pt width)
+        let sidebarTempDir = FileManager.default.temporaryDirectory.appendingPathComponent("apex_sidebar_preview_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: sidebarTempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sidebarTempDir) }
+        let sidebarStore = SessionStore(baseDirectory: sidebarTempDir)
+        sidebarStore.sessions = [
+            Session(name: "k8s-prod-01", host: "10.0.1.10", username: "ops", folder: "常用会话", environmentTier: .prod),
+            Session(name: "db-primary", host: "10.0.1.20", username: "postgres", folder: "常用会话", environmentTier: .prod),
+            Session(name: "gateway-edge", host: "10.0.1.30", username: "root", folder: "常用会话"),
+            Session(name: "qa-runner-01", host: "10.8.8.71", username: "deploy", folder: "公司测试机器", environmentTier: .staging)
+        ]
+        let sidebarPreview = SidebarView(
+            store: sidebarStore,
+            selectedSession: .constant(nil),
+            onConnect: { _ in }
+        ).apexTheme()
+        try renderSnapshot(sidebarPreview, size: CGSize(width: 252, height: 560), dark: false, to: outDir.appendingPathComponent("11_sidebar_light.png"))
+
+        // Dark mode spot checks
+        settings.themePreset = .modern
+        try renderSnapshot(importSheet, size: CGSize(width: 520, height: 504), dark: true, to: outDir.appendingPathComponent("09_dark_import_ssh_key.png"))
+        try renderSnapshot(aboutView, size: CGSize(width: 520, height: 390), dark: true, to: outDir.appendingPathComponent("10_dark_about_dialog.png"))
+        try renderSnapshot(sidebarPreview, size: CGSize(width: 252, height: 560), dark: true, to: outDir.appendingPathComponent("12_sidebar_dark.png"))
+    }
+
+    private func renderSnapshot<V: View>(_ view: V, size: CGSize, dark: Bool, to url: URL) throws {
+        let appearanceName: NSAppearance.Name = dark ? .darkAqua : .aqua
+        let appearance = NSAppearance(named: appearanceName)
+
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled, .closable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = appearance
+        window.isReleasedWhenClosed = false
+        window.backgroundColor = dark ? NSColor(calibratedWhite: 0.11, alpha: 1) : .windowBackgroundColor
+
+        let hosting = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
+        hosting.appearance = appearance
+        hosting.frame = NSRect(origin: .zero, size: size)
+        window.contentView = hosting
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        hosting.layoutSubtreeIfNeeded()
+
+        let scale: CGFloat = 2.0
+        let pixelWidth = Int(size.width * scale)
+        let pixelHeight = Int(size.height * scale)
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixelWidth,
+            pixelsHigh: pixelHeight,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            XCTFail("Failed to allocate bitmap rep")
+            return
+        }
+        rep.size = size
+        hosting.cacheDisplay(in: hosting.bounds, to: rep)
+
+        guard let pngData = rep.representation(using: .png, properties: [:]) else {
+            XCTFail("Failed to encode PNG")
+            return
+        }
+        try pngData.write(to: url)
+        window.close()
+    }
+}

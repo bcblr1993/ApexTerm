@@ -484,21 +484,52 @@ public struct SessionEditModal: View {
             Form {
                 // 1. 主机与连接信息
                 Section(L10n.hostDetailsSection) {
-                    TextField(L10n.sessionNameLabel, text: $name, prompt: Text(L10n.sessionNamePlaceholder))
-                    .accessibilityLabel(L10n.sessionNameLabel)
-                    
-                    TextField(L10n.hostLabel, text: $host, prompt: Text(L10n.hostPlaceholder))
-                    .accessibilityLabel(L10n.hostLabel)
-                    TextField(L10n.portLabel, text: $port)
-                    .accessibilityLabel(L10n.portLabel)
-                    if !port.isEmpty && !isValidPort {
-                        Text("端口请输入 1–65535 之间的数字")
-                            .font(.caption)
-                            .foregroundStyle(ApexStyle.error)
+                    ApexFormFieldRow(L10n.sessionNameLabel, labelWidth: 104) {
+                        TextField("", text: $name, prompt: Text(L10n.sessionNamePlaceholder))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .multilineTextAlignment(.leading)
+                            .accessibilityLabel(L10n.sessionNameLabel)
                     }
-                    
-                    TextField(L10n.usernameLabel, text: $username)
-                    .accessibilityLabel(L10n.usernameLabel)
+
+                    ApexFormFieldRow(L10n.hostLabel, labelWidth: 104, alignment: (!port.isEmpty && !isValidPort) ? .top : .center) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: ApexStyle.s2) {
+                                TextField("", text: $host, prompt: Text(L10n.hostPlaceholder))
+                                    .labelsHidden()
+                                    .textFieldStyle(.roundedBorder)
+                                    .multilineTextAlignment(.leading)
+                                    .accessibilityLabel(L10n.hostLabel)
+
+                                Text("端口")
+                                    .font(ApexStyle.bodyFont)
+                                    .foregroundStyle(ApexStyle.secondary)
+                                    .fixedSize()
+
+                                TextField("", text: $port, prompt: Text("22"))
+                                    .labelsHidden()
+                                    .textFieldStyle(.roundedBorder)
+                                    .multilineTextAlignment(.leading)
+                                    .monospacedDigit()
+                                    .frame(width: 68)
+                                    .accessibilityLabel(L10n.portLabel)
+                            }
+
+                            if !port.isEmpty && !isValidPort {
+                                Text("端口请输入 1–65535 之间的数字")
+                                    .font(.caption)
+                                    .foregroundStyle(ApexStyle.error)
+                            }
+                        }
+                    }
+
+                    ApexFormFieldRow(L10n.usernameLabel, labelWidth: 104) {
+                        TextField("", text: $username, prompt: Text("root"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .multilineTextAlignment(.leading)
+                            .accessibilityLabel(L10n.usernameLabel)
+                    }
 
                     let otherSessions = Self.jumpHostCandidates(from: SessionStore.shared.sessions, excluding: isCloning ? nil : initialSession?.id)
                     if !otherSessions.isEmpty {
@@ -597,47 +628,58 @@ public struct SessionEditModal: View {
                     .tint(ApexStyle.buttonAccent)
                     
                     if authType == .password {
-                        HStack {
-                            if isPasswordVisible {
-                                TextField(L10n.passwordLabel, text: $password, prompt: Text(L10n.passwordPlaceholder))
-                                .accessibilityLabel(L10n.passwordLabel)
-                                    .font(.system(.body, design: .monospaced))
-                            } else {
-                                SecureField(L10n.passwordLabel, text: $password, prompt: Text(L10n.passwordPlaceholder))
-                                .accessibilityLabel(L10n.passwordLabel)
-                                    .font(.system(.body, design: .monospaced))
+                        ApexFormFieldRow(L10n.passwordLabel, labelWidth: 104) {
+                            HStack(spacing: ApexStyle.sCompact) {
+                                if isPasswordVisible {
+                                    TextField("", text: $password, prompt: Text(L10n.passwordPlaceholder))
+                                        .labelsHidden()
+                                        .textFieldStyle(.roundedBorder)
+                                        .multilineTextAlignment(.leading)
+                                        .accessibilityLabel(L10n.passwordLabel)
+                                        .font(.system(.body, design: .monospaced))
+                                } else {
+                                    SecureField("", text: $password, prompt: Text(L10n.passwordPlaceholder))
+                                        .labelsHidden()
+                                        .textFieldStyle(.roundedBorder)
+                                        .multilineTextAlignment(.leading)
+                                        .accessibilityLabel(L10n.passwordLabel)
+                                        .font(.system(.body, design: .monospaced))
+                                }
+                                
+                                ApexIconButton(
+                                    icon: isPasswordVisible ? "eye.slash" : "eye",
+                                    label: isPasswordVisible ? "隐藏密码" : "显示明文密码",
+                                    size: 24,
+                                    iconSize: 11
+                                ) {
+                                    togglePasswordVisibility()
+                                }
+                                .disabled(isAuthorizingSecretReveal)
                             }
-                            
-                            ApexIconButton(
-                                icon: isPasswordVisible ? "eye.slash" : "eye",
-                                label: isPasswordVisible ? "隐藏密码" : "显示明文密码",
-                                size: 22,
-                                iconSize: 11
-                            ) {
-                                togglePasswordVisibility()
-                            }
-                            .disabled(isAuthorizingSecretReveal)
                         }
                     } else if authType == .privateKey {
-                        VStack(alignment: .leading, spacing: 8) {
-                            if !SSHKeyVaultManager.shared.keys.isEmpty {
-                                Picker("密钥保险库", selection: $selectedVaultKeyId) {
-                                    Text("手动指定路径 / 文件").tag(UUID?.none)
-                                    ForEach(SSHKeyVaultManager.shared.keys) { vk in
-                                        Text("\(vk.name) [\(vk.algorithm.rawValue)]").tag(UUID?.some(vk.id))
-                                    }
-                                }
-                                .onChange(of: selectedVaultKeyId) { _, newId in
-                                    privateKeyPath = Self.resolvedPrivateKeyPathAfterPickerChange(
-                                        selectedVaultKeyId: newId,
-                                        currentPath: privateKeyPath,
-                                        keys: SSHKeyVaultManager.shared.keys
-                                    )
+                        if !SSHKeyVaultManager.shared.keys.isEmpty {
+                            Picker("密钥保险库", selection: $selectedVaultKeyId) {
+                                Text("手动指定路径 / 文件").tag(UUID?.none)
+                                ForEach(SSHKeyVaultManager.shared.keys) { vk in
+                                    Text("\(vk.name) [\(vk.algorithm.rawValue)]").tag(UUID?.some(vk.id))
                                 }
                             }
-                            
-                            HStack {
-                                TextField("私钥路径 (如 ~/.ssh/id_ed25519 或保险库标识)", text: $privateKeyPath)
+                            .onChange(of: selectedVaultKeyId) { _, newId in
+                                privateKeyPath = Self.resolvedPrivateKeyPathAfterPickerChange(
+                                    selectedVaultKeyId: newId,
+                                    currentPath: privateKeyPath,
+                                    keys: SSHKeyVaultManager.shared.keys
+                                )
+                            }
+                        }
+                        
+                        ApexFormFieldRow("私钥路径", labelWidth: 104) {
+                            HStack(spacing: ApexStyle.sCompact) {
+                                TextField("", text: $privateKeyPath, prompt: Text("~/.ssh/id_ed25519 或保险库标识"))
+                                    .labelsHidden()
+                                    .textFieldStyle(.roundedBorder)
+                                    .multilineTextAlignment(.leading)
                                     .accessibilityLabel("私钥路径")
                                     .accessibilityIdentifier("session.privateKeyPath")
                                     .font(.system(.body, design: .monospaced))
@@ -670,31 +712,34 @@ public struct SessionEditModal: View {
                                 }
                                 .controlSize(.small)
                             }
-                            passphraseFieldRow
                         }
+                        passphraseFieldRow
                     } else if authType == .certificate {
-                        VStack(alignment: .leading, spacing: 8) {
-                            if !SSHKeyVaultManager.shared.keys.isEmpty {
-                                Picker("密钥保险库", selection: $selectedVaultKeyId) {
-                                    Text("手动指定私钥文件").tag(UUID?.none)
-                                    ForEach(SSHKeyVaultManager.shared.keys) { vk in
-                                        Text("\(vk.name) [\(vk.algorithm.rawValue)]").tag(UUID?.some(vk.id))
-                                    }
-                                }
-                                .onChange(of: selectedVaultKeyId) { _, newId in
-                                    privateKeyPath = Self.resolvedPrivateKeyPathAfterPickerChange(
-                                        selectedVaultKeyId: newId,
-                                        currentPath: privateKeyPath,
-                                        keys: SSHKeyVaultManager.shared.keys
-                                    )
-                                    if newId != nil {
-                                        autoDiscoverCertificateIfNeeded()
-                                    }
+                        if !SSHKeyVaultManager.shared.keys.isEmpty {
+                            Picker("密钥保险库", selection: $selectedVaultKeyId) {
+                                Text("手动指定私钥文件").tag(UUID?.none)
+                                ForEach(SSHKeyVaultManager.shared.keys) { vk in
+                                    Text("\(vk.name) [\(vk.algorithm.rawValue)]").tag(UUID?.some(vk.id))
                                 }
                             }
-                            
-                            HStack {
-                                TextField("私钥路径 (如 ~/.ssh/id_ed25519)", text: $privateKeyPath)
+                            .onChange(of: selectedVaultKeyId) { _, newId in
+                                privateKeyPath = Self.resolvedPrivateKeyPathAfterPickerChange(
+                                    selectedVaultKeyId: newId,
+                                    currentPath: privateKeyPath,
+                                    keys: SSHKeyVaultManager.shared.keys
+                                )
+                                if newId != nil {
+                                    autoDiscoverCertificateIfNeeded()
+                                }
+                            }
+                        }
+                        
+                        ApexFormFieldRow("私钥路径", labelWidth: 104) {
+                            HStack(spacing: ApexStyle.sCompact) {
+                                TextField("", text: $privateKeyPath, prompt: Text("~/.ssh/id_ed25519"))
+                                    .labelsHidden()
+                                    .textFieldStyle(.roundedBorder)
+                                    .multilineTextAlignment(.leading)
                                     .accessibilityLabel("私钥路径")
                                     .accessibilityIdentifier("session.privateKeyPath")
                                     .font(.system(.body, design: .monospaced))
@@ -729,49 +774,57 @@ public struct SessionEditModal: View {
                                 }
                                 .controlSize(.small)
                             }
-                            
-                            HStack {
-                                TextField("证书路径 (如 ~/.ssh/id_ed25519-cert.pub)", text: $certificatePath)
-                                    .accessibilityLabel("证书路径")
-                                    .accessibilityIdentifier("session.certificatePath")
-                                    .font(.system(.body, design: .monospaced))
-                                ApexActionButton(
-                                    "浏览...",
-                                    icon: "doc.badge.gearshape",
-                                    tint: ApexStyle.secondary,
-                                    size: .small
-                                ) {
-                                    let panel = NSOpenPanel()
-                                    panel.canChooseFiles = true
-                                    panel.canChooseDirectories = false
-                                    panel.allowsMultipleSelection = false
-                                    if panel.runModal() == .OK, let url = panel.url {
-                                        do {
-                                            if DistributionChannel.current == .appStore {
-                                                try FileAccessStore.shared.remember(url, readOnly: true)
+                        }
+                        
+                        ApexFormFieldRow("证书路径", labelWidth: 104, alignment: certificatePath.isEmpty ? .center : .top) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: ApexStyle.sCompact) {
+                                    TextField("", text: $certificatePath, prompt: Text("~/.ssh/id_ed25519-cert.pub"))
+                                        .labelsHidden()
+                                        .textFieldStyle(.roundedBorder)
+                                        .multilineTextAlignment(.leading)
+                                        .accessibilityLabel("证书路径")
+                                        .accessibilityIdentifier("session.certificatePath")
+                                        .font(.system(.body, design: .monospaced))
+                                    ApexActionButton(
+                                        "浏览...",
+                                        icon: "doc.badge.gearshape",
+                                        tint: ApexStyle.secondary,
+                                        size: .small
+                                    ) {
+                                        let panel = NSOpenPanel()
+                                        panel.canChooseFiles = true
+                                        panel.canChooseDirectories = false
+                                        panel.allowsMultipleSelection = false
+                                        if panel.runModal() == .OK, let url = panel.url {
+                                            do {
+                                                if DistributionChannel.current == .appStore {
+                                                    try FileAccessStore.shared.remember(url, readOnly: true)
+                                                }
+                                                certificatePath = url.path
+                                            } catch {
+                                                saveError = "无法保存证书文件授权：\(error.localizedDescription)"
                                             }
-                                            certificatePath = url.path
-                                        } catch {
-                                            saveError = "无法保存证书文件授权：\(error.localizedDescription)"
                                         }
                                     }
+                                    .controlSize(.small)
                                 }
-                                .controlSize(.small)
+
+                                if !certificatePath.isEmpty {
+                                    certificateStatusBanner
+                                }
                             }
-                            
-                            if !certificatePath.isEmpty {
-                                certificateStatusBanner
-                            }
-                            
-                            passphraseFieldRow
-                            
-                            Text("OpenSSH 证书通常由 CA 签发并以 -cert.pub 结尾，须与对应私钥配合使用。")
-                                .font(.caption2)
-                                .foregroundStyle(ApexStyle.secondary)
                         }
+                        
+                        passphraseFieldRow
+                        
+                        Text("OpenSSH 证书通常由 CA 签发并以 -cert.pub 结尾，须与对应私钥配合使用。")
+                            .font(.caption)
+                            .foregroundStyle(ApexStyle.secondary)
                     } else {
-                        HStack {
+                        HStack(spacing: 8) {
                             Image(systemName: "key.fill")
+                                .font(.system(size: 12))
                                 .foregroundColor(ApexStyle.secondary)
                             Text("使用 macOS 本机 SSH Agent 或 ~/.ssh 默认私钥自动鉴权")
                                 .font(.caption)
@@ -783,15 +836,26 @@ public struct SessionEditModal: View {
                 
                 // 3. 分组与组织
                 Section(L10n.organizationSection) {
-                    HStack(spacing: ApexStyle.sCompact) {
-                        TextField(L10n.folderLabel, text: $folder, prompt: Text("选择已有分组或输入新分组"))
-                            .accessibilityLabel(L10n.folderLabel)
-                            .accessibilityIdentifier("session.folder")
-                        ExistingFolderMenu(folder: $folder,
-                                           folders: Self.existingFolders(sessions: SessionStore.shared.sessions, extraFolders: SessionStore.shared.folders))
+                    ApexFormFieldRow(L10n.folderLabel, labelWidth: 104) {
+                        HStack(spacing: ApexStyle.sCompact) {
+                            TextField("", text: $folder, prompt: Text("选择已有分组或输入新分组"))
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
+                                .multilineTextAlignment(.leading)
+                                .accessibilityLabel(L10n.folderLabel)
+                                .accessibilityIdentifier("session.folder")
+                            ExistingFolderMenu(folder: $folder,
+                                               folders: Self.existingFolders(sessions: SessionStore.shared.sessions, extraFolders: SessionStore.shared.folders))
+                        }
                     }
-                    TextField(L10n.tagsLabel, text: $tags, prompt: Text(L10n.tagsPlaceholder))
-                    .accessibilityLabel(L10n.tagsLabel)
+
+                    ApexFormFieldRow("标签", labelWidth: 104) {
+                        TextField("", text: $tags, prompt: Text(L10n.tagsPlaceholder))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .multilineTextAlignment(.leading)
+                            .accessibilityLabel(L10n.tagsLabel)
+                    }
                     Picker("环境分级 (Environment Tier)", selection: $environmentTier) {
                         Text("未指定").tag(EnvironmentTier?.none)
                         ForEach(EnvironmentTier.allCases) { tier in
@@ -936,7 +1000,10 @@ public struct SessionEditModal: View {
                                     .accessibilityIdentifier("session.identityAgentPresetMenu")
                                 }
 
-                                TextField("留空使用系统默认 SSH_AUTH_SOCK，或填写 1Password / Secretive / 自定义路径", text: $identityAgentPath)
+                                TextField("", text: $identityAgentPath, prompt: Text("留空使用系统默认 SSH_AUTH_SOCK，或填写 1Password / Secretive / 自定义路径"))
+                                    .labelsHidden()
+                                    .textFieldStyle(.roundedBorder)
+                                    .multilineTextAlignment(.leading)
                                     .accessibilityLabel("IdentityAgent 路径")
                                     .accessibilityIdentifier("session.identityAgentPath")
                                     .font(.system(.body, design: .monospaced))
@@ -979,10 +1046,18 @@ public struct SessionEditModal: View {
                                 }
                             }
 
-                            TextField("自定义 ProxyCommand (如 nc -X 5 -x 127.0.0.1:1080 %h %p)", text: $proxyCommand)
-                                .accessibilityLabel("自定义 ProxyCommand")
-                                .accessibilityIdentifier("session.proxyCommand")
-                                .font(.system(.body, design: .monospaced))
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("自定义 ProxyCommand")
+                                    .font(.caption)
+                                    .foregroundStyle(ApexStyle.secondary)
+                                TextField("", text: $proxyCommand, prompt: Text("例如：nc -X 5 -x 127.0.0.1:1080 %h %p"))
+                                    .labelsHidden()
+                                    .textFieldStyle(.roundedBorder)
+                                    .multilineTextAlignment(.leading)
+                                    .accessibilityLabel("自定义 ProxyCommand")
+                                    .accessibilityIdentifier("session.proxyCommand")
+                                    .font(.system(.body, design: .monospaced))
+                            }
 
                             if let sandboxWarn = advancedSSHSandboxAdvisory {
                                 Label(sandboxWarn, systemImage: "exclamationmark.triangle.fill")
@@ -1001,14 +1076,24 @@ public struct SessionEditModal: View {
 
                 // 5. 登录启动与环境变量
                 Section("登录启动与环境变量") {
-                    TextField("初始工作目录 (如 /var/www/app 或 ~/workspace)", text: $initialWorkingDirectory)
-                        .accessibilityLabel("初始工作目录")
-                        .accessibilityIdentifier("session.initialWorkingDirectory")
-                        .font(.system(.body, design: .monospaced))
-                    TextField("登录后自动执行命令 (如 tmux attach -t main || tmux new -s main)", text: $startupCommand)
-                        .accessibilityLabel("登录后自动执行命令")
-                        .accessibilityIdentifier("session.startupCommand")
-                        .font(.system(.body, design: .monospaced))
+                    ApexFormFieldRow("初始工作目录", labelWidth: 104) {
+                        TextField("", text: $initialWorkingDirectory, prompt: Text("/var/www/app 或 ~/workspace"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .multilineTextAlignment(.leading)
+                            .accessibilityLabel("初始工作目录")
+                            .accessibilityIdentifier("session.initialWorkingDirectory")
+                            .font(.system(.body, design: .monospaced))
+                    }
+                    ApexFormFieldRow("登录后命令", labelWidth: 104) {
+                        TextField("", text: $startupCommand, prompt: Text("tmux attach -t main || tmux new -s main"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .multilineTextAlignment(.leading)
+                            .accessibilityLabel("登录后自动执行命令")
+                            .accessibilityIdentifier("session.startupCommand")
+                            .font(.system(.body, design: .monospaced))
+                    }
                     VStack(alignment: .leading, spacing: 4) {
                         Text("自定义环境变量 (每行 KEY=VALUE，如 APP_ENV=production)")
                             .font(.caption)
@@ -1164,26 +1249,34 @@ public struct SessionEditModal: View {
 
     @ViewBuilder
     private var passphraseFieldRow: some View {
-        HStack {
-            if isPassphraseVisible {
-                TextField("私钥口令 Passphrase (可选)", text: $passphrase)
-                    .accessibilityLabel("私钥口令")
-                    .font(.system(.body, design: .monospaced))
-            } else {
-                SecureField("私钥口令 Passphrase (可选)", text: $passphrase)
-                    .accessibilityLabel("私钥口令")
-                    .font(.system(.body, design: .monospaced))
-            }
+        ApexFormFieldRow("私钥口令", labelWidth: 104) {
+            HStack(spacing: ApexStyle.sCompact) {
+                if isPassphraseVisible {
+                    TextField("", text: $passphrase, prompt: Text("Passphrase（可选，留空表示无口令）"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.leading)
+                        .accessibilityLabel("私钥口令")
+                        .font(.system(.body, design: .monospaced))
+                } else {
+                    SecureField("", text: $passphrase, prompt: Text("Passphrase（可选，留空表示无口令）"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.leading)
+                        .accessibilityLabel("私钥口令")
+                        .font(.system(.body, design: .monospaced))
+                }
 
-            ApexIconButton(
-                icon: isPassphraseVisible ? "eye.slash" : "eye",
-                label: isPassphraseVisible ? "隐藏私钥口令" : "显示明文私钥口令",
-                size: 22,
-                iconSize: 11
-            ) {
-                togglePassphraseVisibility()
+                ApexIconButton(
+                    icon: isPassphraseVisible ? "eye.slash" : "eye",
+                    label: isPassphraseVisible ? "隐藏私钥口令" : "显示明文私钥口令",
+                    size: 24,
+                    iconSize: 11
+                ) {
+                    togglePassphraseVisibility()
+                }
+                .disabled(isAuthorizingSecretReveal)
             }
-            .disabled(isAuthorizingSecretReveal)
         }
     }
 

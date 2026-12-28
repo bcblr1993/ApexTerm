@@ -34,66 +34,67 @@ public struct AboutView: View {
     
     public var body: some View {
         ZStack(alignment: .topTrailing) {
-            VStack(spacing: 20) {
-                // Header: App Icon & Name
-                HStack(spacing: 20) {
+            VStack(spacing: 18) {
+                // Hero: Centered App Icon, Title, Version & Tagline
+                VStack(spacing: 10) {
                     if let appIcon = NSApp.applicationIconImage {
                         Image(nsImage: appIcon)
                             .resizable()
                             .aspectRatio(contentMode: .fit)
-                            .frame(width: 80, height: 80)
-                            .shadow(color: Color.black.opacity(0.2), radius: 6, x: 0, y: 3)
+                            .frame(width: 76, height: 76)
+                            .shadow(color: Color.black.opacity(0.14), radius: 8, x: 0, y: 4)
                     } else {
                         ZStack {
-                            Circle()
-                                .fill(LinearGradient(colors: [ApexStyle.accent, ApexStyle.buttonAccent], startPoint: .topLeading, endPoint: .bottomTrailing))
-                                .frame(width: 80, height: 80)
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .fill(ApexStyle.accent)
+                                .frame(width: 76, height: 76)
                             Image(systemName: "terminal.fill")
-                                .font(.system(size: 38))
+                                .font(.system(size: 34))
                                 .foregroundColor(.white)
                         }
                     }
-                    
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+
+                    VStack(spacing: 5) {
+                        HStack(alignment: .center, spacing: 8) {
                             Text(L10n.appName)
-                                .font(.system(size: 26, weight: .bold, design: .rounded))
-                            
+                                .font(.system(size: 24, weight: .bold, design: .rounded))
+                                .foregroundStyle(ApexStyle.primary)
+
                             Text("v\(updateManager.currentVersion)")
-                                .font(.system(size: 13, weight: .semibold))
+                                .font(.system(size: 12, weight: .semibold).monospacedDigit())
                                 .padding(.horizontal, 8)
-                                .padding(.vertical, 2)
-                                .background(ApexStyle.accent.opacity(0.15))
-                                .foregroundColor(ApexStyle.accent)
-                                .clipShape(Capsule())
+                                .padding(.vertical, 2.5)
+                                .background(ApexStyle.accent.opacity(0.14), in: Capsule())
+                                .foregroundStyle(ApexStyle.accent)
                         }
-                        
-                        Text("\(L10n.buildNumber) \(updateManager.currentBuild) • \(Self.hostArchitectureLabel)")
-                            .font(.system(size: 12))
-                            .foregroundColor(ApexStyle.secondary)
-                        
+
+                        Text("\(L10n.buildNumber) \(updateManager.currentBuild) · \(Self.hostArchitectureLabel)")
+                            .font(.system(size: 11.5).monospacedDigit())
+                            .foregroundStyle(ApexStyle.secondary)
+
                         Text(L10n.appTagline)
                             .font(.system(size: 12))
-                            .foregroundColor(ApexStyle.secondary)
+                            .foregroundStyle(ApexStyle.secondary)
+                            .multilineTextAlignment(.center)
                             .lineLimit(2)
                             .padding(.top, 2)
                     }
                 }
-                .padding(.top, 10)
-                
-                // Tech badges
-                HStack(spacing: 10) {
-                    techBadge(icon: "bolt.fill", title: Self.isArm64Architecture ? "Apple Silicon" : "Intel x86_64", color: ApexStyle.warning)
-                    techBadge(icon: "display", title: "CoreText 120Hz", color: ApexStyle.accent)
-                    techBadge(icon: "lock.shield.fill", title: "Native SSH / SFTP", color: ApexStyle.success)
-                    techBadge(icon: "swift", title: "Swift 6 Native", color: ApexStyle.error)
+                .padding(.top, 6)
+
+                // Restrained single-line capability pills (strictly single line, zero wrapping)
+                HStack(spacing: 8) {
+                    techBadge(icon: "bolt.fill", title: Self.isArm64Architecture ? "Apple Silicon" : "Intel x86_64")
+                    techBadge(icon: "display", title: "CoreText 120Hz")
+                    techBadge(icon: "lock.shield.fill", title: "Native SSH / SFTP")
+                    techBadge(icon: "swift", title: "Swift 6 Native")
                 }
-                
+
                 Divider()
-                    .padding(.horizontal, 10)
-                
-                // Action links
-                HStack(spacing: 12) {
+                    .padding(.horizontal, 8)
+
+                // Primary & Secondary Actions
+                HStack(spacing: 10) {
                     ApexActionButton(
                         L10n.checkUpdatesNow,
                         icon: "arrow.triangle.2.circlepath",
@@ -112,7 +113,7 @@ public struct AboutView: View {
                         }
                     }
                     .disabled(updateManager.isChecking)
-                    
+
                     ApexActionButton(
                         L10n.openGitHub,
                         icon: "network",
@@ -123,17 +124,8 @@ public struct AboutView: View {
                             NSWorkspace.shared.open(url)
                         }
                     }
-                    
-                    ApexActionButton(
-                        L10n.closeWindow,
-                        tint: ApexStyle.secondary,
-                        size: .regular
-                    ) {
-                        dismiss()
-                    }
-                    .keyboardShortcut(.cancelAction)
                 }
-                
+
                 // Inline update status notification
                 Group {
                     switch updateManager.status {
@@ -142,8 +134,9 @@ public struct AboutView: View {
                             .font(.caption)
                             .foregroundColor(ApexStyle.secondary)
                     case .upToDate(let ver):
-                        HStack(spacing: 4) {
+                        HStack(spacing: 5) {
                             Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 11.5))
                                 .foregroundColor(ApexStyle.success)
                             Text(String(format: L10n.upToDateDesc, ver as CVarArg))
                                 .font(.caption)
@@ -169,7 +162,7 @@ public struct AboutView: View {
                                     }
                                 }
                             }
-                            
+
                             ApexActionButton(
                                 L10n.aboutViewReleaseNotes,
                                 tint: ApexStyle.secondary,
@@ -246,26 +239,32 @@ public struct AboutView: View {
                     }
                 }
                 .transaction { $0.animation = nil }
-                
-                // Footer: Copyright
+
+                // Footer: Privacy & Copyright
                 VStack(spacing: 4) {
-                    if let privacyURL = URL(string: "https://www.aethernative.com/apps/aetherterm/privacy/") {
-                        Link(L10n.privacyPolicy, destination: privacyURL)
+                    HStack(spacing: 8) {
+                        if let privacyURL = URL(string: "https://www.aethernative.com/apps/aetherterm/privacy/") {
+                            Link(L10n.privacyPolicy, destination: privacyURL)
+                                .font(.system(size: 11))
+                                .accessibilityIdentifier("about.privacy")
+                            Text("·")
+                                .font(.system(size: 11))
+                                .foregroundStyle(ApexStyle.secondary.opacity(0.6))
+                        }
+                        Text(L10n.copyright)
                             .font(.system(size: 11))
-                            .accessibilityIdentifier("about.privacy")
+                            .foregroundStyle(ApexStyle.secondary)
                     }
-                    Text(L10n.copyright)
-                        .font(.system(size: 11))
-                        .foregroundColor(ApexStyle.secondary)
-                    
+
                     Text(L10n.aboutDesignedForFooter)
-                        .font(.system(size: 10))
-                        .foregroundColor(ApexStyle.secondary.opacity(0.8))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(ApexStyle.secondary.opacity(0.75))
                 }
-                .padding(.bottom, 6)
+                .padding(.top, 2)
             }
-            .padding(24)
-            
+            .padding(.horizontal, 28)
+            .padding(.vertical, 24)
+
             // Top-right Close Button (X)
             ApexIconButton(
                 icon: "xmark",
@@ -286,34 +285,36 @@ public struct AboutView: View {
             dismissedErrorText = nil
         }
         .background(
-            // Hidden button for Command+W shortcut
-            Button("") {
-                dismiss()
+            Group {
+                Button("") { dismiss() }
+                    .keyboardShortcut("w", modifiers: .command)
+                Button("") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
             }
-            .keyboardShortcut("w", modifiers: .command)
             .frame(width: 0, height: 0)
             .opacity(0)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
         )
     }
-    
-    private func techBadge(icon: String, title: String, color: Color) -> some View {
+
+    private func techBadge(icon: String, title: String) -> some View {
         HStack(spacing: 5) {
             Image(systemName: icon)
-                .font(.system(size: 10, weight: .bold))
-                .foregroundColor(color)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(ApexStyle.secondary)
             Text(title)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundColor(ApexStyle.primary.opacity(0.85))
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(ApexStyle.primary.opacity(0.88))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
         }
         .padding(.horizontal, 9)
-        .padding(.vertical, 4)
+        .padding(.vertical, 4.5)
         .background(ApexStyle.subtleSurface, in: Capsule())
         .overlay(
             Capsule()
-                .stroke(color.opacity(0.35), lineWidth: 0.75)
+                .stroke(ApexStyle.border.opacity(0.7), lineWidth: 0.75)
         )
-        .shadow(color: color.opacity(0.12), radius: 3, x: 0, y: 1)
     }
 }

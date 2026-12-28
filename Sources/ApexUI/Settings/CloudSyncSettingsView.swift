@@ -72,39 +72,49 @@ public struct CloudSyncSettingsContent: View {
         Group {
             // Section 1: Source Selection & Credentials
             Section {
-                VStack(alignment: .leading, spacing: ApexStyle.s3) {
-                    HStack(spacing: ApexStyle.s2) {
-                        Image(systemName: draftConfig.sourceType.iconName)
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(ApexStyle.accent)
-                            .frame(width: 32, height: 32)
-                            .background(ApexStyle.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                HStack(spacing: ApexStyle.s3) {
+                    Image(systemName: draftConfig.sourceType.iconName)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(ApexStyle.accent)
+                        .frame(width: 34, height: 34)
+                        .background(ApexStyle.accent.opacity(0.11), in: RoundedRectangle(cornerRadius: 8))
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("多源云端配置同步 (Cloud Vault)")
-                                .font(.headline)
-                            Text(draftConfig.sourceType.subtitle)
-                                .font(.caption)
-                                .foregroundStyle(ApexStyle.secondary)
-                        }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("多源云端配置同步 (Cloud Vault)")
+                            .font(.system(size: 13.5, weight: .semibold))
+                        Text(draftConfig.sourceType.subtitle)
+                            .font(.caption)
+                            .foregroundStyle(ApexStyle.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
+                }
+                .padding(.vertical, 2)
 
+                ApexFormFieldRow("同步源", labelWidth: Self.formLabelWidth) {
                     Picker("同步源", selection: $draftConfig.sourceType) {
                         ForEach(SyncSourceType.allCases) { source in
                             Text(source.displayName).tag(source)
                         }
                     }
                     .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .accessibilityLabel("同步源")
                     .onChange(of: draftConfig.sourceType) { _, _ in
                         connectionTestResult = nil
                         applyDraftConfiguration()
                     }
-
-                    sourceSpecificFields
                 }
-                .padding(.vertical, 4)
+
+                sourceSpecificFields
             } header: {
                 Text("同步源配置")
+            } footer: {
+                if let footerText = sourceFooterText {
+                    Text(footerText)
+                        .font(.caption)
+                        .foregroundStyle(ApexStyle.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             // Section 2: Scheduling & Sync Strategy
@@ -261,20 +271,36 @@ public struct CloudSyncSettingsContent: View {
 
     // MARK: - Source-Specific Configuration Fields
 
+    private static let formLabelWidth: CGFloat = 104
+
+    private var sourceFooterText: String? {
+        switch draftConfig.sourceType {
+        case .iCloud:
+            return nil
+        case .customSFTP:
+            return "写入采用原子临时文件 (.tmp.<UUID>) + 0600 权限 + .bak 备份 + mv -f 替换，断网不会损坏远端数据。"
+        case .githubRepo:
+            return "令牌仅保存在 macOS 系统钥匙串，绝不写入偏好设置或导出文件。建议使用私有仓库并开启 Fine-grained PAT (Contents: Read & Write)。"
+        case .webdav:
+            return "远端强制要求 HTTPS 传输，凭据仅存于 macOS 钥匙串；支持幂等 MKCOL 自动建目录与 ETag (If-Match / HTTP 412) 并发乐观锁。坚果云与开启 2FA 的 Nextcloud 请填写应用专用密码。"
+        }
+    }
+
     @ViewBuilder
     private var sourceSpecificFields: some View {
         switch draftConfig.sourceType {
         case .iCloud:
-            HStack(spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "checkmark.shield.fill")
+                    .font(.system(size: 13))
                     .foregroundStyle(ApexStyle.success)
+                    .padding(.top, 1)
                 Text("仅同步脱敏后的主机元数据、快捷命令、SFTP 书签与隧道拓扑，明文密码与私钥绝不离开本机钥匙串。")
                     .font(.caption)
                     .foregroundStyle(ApexStyle.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(ApexStyle.s2)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
+            .padding(.vertical, 2)
 
         case .customSFTP:
             sftpFields
@@ -287,35 +313,48 @@ public struct CloudSyncSettingsContent: View {
         }
     }
 
+    @ViewBuilder
     private var sftpFields: some View {
-        VStack(alignment: .leading, spacing: ApexStyle.s2) {
-            Picker("服务器来源", selection: Binding(
-                get: { draftConfig.sftp.sessionId },
-                set: { newId in
-                    draftConfig.sftp.sessionId = newId
-                    applyDraftConfiguration()
-                }
-            )) {
-                Text("手动填写自定义服务器").tag(UUID?.none)
-                if let missingID = draftConfig.sftp.sessionId,
-                   !sessionStore.sessions.contains(where: { !$0.isLocal && $0.id == missingID }) {
-                    Text("已删除的会话 (请重新选择)").tag(UUID?.some(missingID))
-                }
-                ForEach(sessionStore.sessions.filter { !$0.isLocal }) { session in
-                    Text("\(session.name) (\(session.username)@\(session.host):\(session.port))")
-                        .tag(UUID?.some(session.id))
-                }
+        Picker("服务器来源", selection: Binding(
+            get: { draftConfig.sftp.sessionId },
+            set: { newId in
+                draftConfig.sftp.sessionId = newId
+                applyDraftConfiguration()
             }
+        )) {
+            Text("手动填写自定义服务器").tag(UUID?.none)
+            if let missingID = draftConfig.sftp.sessionId,
+               !sessionStore.sessions.contains(where: { !$0.isLocal && $0.id == missingID }) {
+                Text("已删除的会话 (请重新选择)").tag(UUID?.some(missingID))
+            }
+            ForEach(sessionStore.sessions.filter { !$0.isLocal }) { session in
+                Text("\(session.name) (\(session.username)@\(session.host):\(session.port))")
+                    .tag(UUID?.some(session.id))
+            }
+        }
 
-            if draftConfig.sftp.sessionId == nil {
+        if draftConfig.sftp.sessionId == nil {
+            ApexFormFieldRow("主机地址", labelWidth: Self.formLabelWidth) {
                 HStack(spacing: ApexStyle.s2) {
-                    TextField("主机地址 (如 backup.example.com)", text: $draftConfig.sftp.host)
+                    TextField("", text: $draftConfig.sftp.host, prompt: Text("backup.example.com"))
+                        .labelsHidden()
                         .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.leading)
+                        .accessibilityLabel("主机地址")
                         .onChange(of: draftConfig.sftp.host) { _, _ in applyDraftConfiguration() }
 
-                    TextField("端口", value: $draftConfig.sftp.port, format: .number.grouping(.never))
+                    Text("端口")
+                        .font(ApexStyle.bodyFont)
+                        .foregroundStyle(ApexStyle.secondary)
+                        .fixedSize()
+
+                    TextField("", value: $draftConfig.sftp.port, format: .number.grouping(.never))
+                        .labelsHidden()
                         .textFieldStyle(.roundedBorder)
-                        .frame(width: 74)
+                        .multilineTextAlignment(.leading)
+                        .monospacedDigit()
+                        .frame(width: 68)
+                        .accessibilityLabel("端口")
                         .onChange(of: draftConfig.sftp.port) { _, newPort in
                             let clamped = min(65535, max(1, newPort))
                             if clamped != draftConfig.sftp.port {
@@ -324,41 +363,57 @@ public struct CloudSyncSettingsContent: View {
                             applyDraftConfiguration()
                         }
                 }
+            }
 
-                HStack(spacing: ApexStyle.s2) {
-                    TextField("用户名", text: $draftConfig.sftp.username)
-                        .textFieldStyle(.roundedBorder)
-                        .onChange(of: draftConfig.sftp.username) { _, _ in applyDraftConfiguration() }
+            ApexFormFieldRow("用户名", labelWidth: Self.formLabelWidth) {
+                TextField("", text: $draftConfig.sftp.username, prompt: Text("例如：root 或 backup"))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.leading)
+                    .accessibilityLabel("用户名")
+                    .onChange(of: draftConfig.sftp.username) { _, _ in applyDraftConfiguration() }
+            }
 
-                    Picker("认证方式", selection: $draftConfig.sftp.authMode) {
-                        ForEach(SFTPSyncAuthMode.allCases) { mode in
-                            Text(mode.displayName).tag(mode)
-                        }
-                    }
-                    .frame(width: 170)
-                    .onChange(of: draftConfig.sftp.authMode) { _, _ in
-                        refreshStoredCredentialFlags()
-                        applyDraftConfiguration()
-                    }
+            Picker("认证方式", selection: $draftConfig.sftp.authMode) {
+                ForEach(SFTPSyncAuthMode.allCases) { mode in
+                    Text(mode.displayName).tag(mode)
                 }
+            }
+            .onChange(of: draftConfig.sftp.authMode) { _, _ in
+                refreshStoredCredentialFlags()
+                applyDraftConfiguration()
+            }
 
-                if draftConfig.sftp.authMode == .privateKey {
-                    TextField("私钥路径 (如 ~/.ssh/id_ed25519)", text: $draftConfig.sftp.privateKeyPath)
+            if draftConfig.sftp.authMode == .privateKey {
+                ApexFormFieldRow("私钥路径", labelWidth: Self.formLabelWidth) {
+                    TextField("", text: $draftConfig.sftp.privateKeyPath, prompt: Text("~/.ssh/id_ed25519"))
+                        .labelsHidden()
                         .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.leading)
+                        .font(.system(.body, design: .monospaced))
+                        .accessibilityLabel("私钥路径")
                         .onChange(of: draftConfig.sftp.privateKeyPath) { _, _ in applyDraftConfiguration() }
                 }
+            }
 
-                if draftConfig.sftp.authMode == .password || draftConfig.sftp.authMode == .privateKey {
-                    let isPassphrase = draftConfig.sftp.authMode == .privateKey
-                    let refKey = isPassphrase ? draftConfig.sftp.keychainPassphraseRef : draftConfig.sftp.keychainPasswordRef
+            if draftConfig.sftp.authMode == .password || draftConfig.sftp.authMode == .privateKey {
+                let isPassphrase = draftConfig.sftp.authMode == .privateKey
+                let refKey = isPassphrase ? draftConfig.sftp.keychainPassphraseRef : draftConfig.sftp.keychainPasswordRef
+                ApexFormFieldRow(isPassphrase ? "私钥口令" : "登录密码", labelWidth: Self.formLabelWidth) {
                     HStack(spacing: ApexStyle.s2) {
                         SecureField(
-                            hasStoredSFTPSecret
-                                ? (isPassphrase ? "已在钥匙串保存口令（输入新值以更新）" : "已在钥匙串保存密码（输入新值以更新）")
-                                : (isPassphrase ? "私钥口令（可选，仅存钥匙串）" : "SSH 登录密码（仅存钥匙串）"),
-                            text: $sftpSecretInput
+                            "",
+                            text: $sftpSecretInput,
+                            prompt: Text(
+                                hasStoredSFTPSecret
+                                    ? (isPassphrase ? "已在钥匙串保存口令（输入新值以更新）" : "已在钥匙串保存密码（输入新值以更新）")
+                                    : (isPassphrase ? "私钥口令（可选，仅存钥匙串）" : "SSH 登录密码（仅存钥匙串）")
+                            )
                         )
+                        .labelsHidden()
                         .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.leading)
+                        .accessibilityLabel(isPassphrase ? "私钥口令" : "SSH 登录密码")
 
                         ApexActionButton("保存至钥匙串", icon: "key.fill", tint: ApexStyle.accent, size: .small) {
                             saveCredential(secret: sftpSecretInput, key: refKey) {
@@ -378,47 +433,72 @@ public struct CloudSyncSettingsContent: View {
                     }
                 }
             }
+        }
 
-            TextField("远端同步文件路径", text: $draftConfig.sftp.remotePath)
+        ApexFormFieldRow("远端路径", labelWidth: Self.formLabelWidth) {
+            TextField("", text: $draftConfig.sftp.remotePath, prompt: Text("~/.aetherterm/cloud_vault.json"))
+                .labelsHidden()
                 .textFieldStyle(.roundedBorder)
+                .multilineTextAlignment(.leading)
                 .font(.system(.body, design: .monospaced))
+                .accessibilityLabel("远端同步文件路径")
                 .onChange(of: draftConfig.sftp.remotePath) { _, _ in applyDraftConfiguration() }
-
-            Text("写入采用原子临时文件 (.tmp.<UUID>) + 0600 权限 + .bak 备份 + mv -f 替换，断网不会损坏远端数据。")
-                .font(.caption)
-                .foregroundStyle(ApexStyle.secondary)
         }
     }
 
+    @ViewBuilder
     private var githubFields: some View {
-        VStack(alignment: .leading, spacing: ApexStyle.s2) {
-            TextField(
-                "仓库地址 (owner/repo 或 https://github.com/owner/repo)",
-                text: $draftConfig.github.repositoryInput
-            )
-            .textFieldStyle(.roundedBorder)
-            .onChange(of: draftConfig.github.repositoryInput) { _, _ in applyDraftConfiguration() }
+        ApexFormFieldRow("仓库地址", labelWidth: Self.formLabelWidth) {
+            TextField("", text: $draftConfig.github.repositoryInput, prompt: Text(verbatim: "owner/repo 或 https://github.com/owner/repo"))
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+                .multilineTextAlignment(.leading)
+                .font(.system(.body, design: .monospaced))
+                .accessibilityLabel("仓库地址")
+                .onChange(of: draftConfig.github.repositoryInput) { _, _ in applyDraftConfiguration() }
+        }
 
+        ApexFormFieldRow("分支名称", labelWidth: Self.formLabelWidth) {
             HStack(spacing: ApexStyle.s2) {
-                TextField("分支 (默认 main)", text: $draftConfig.github.branch)
+                TextField("", text: $draftConfig.github.branch, prompt: Text("main"))
+                    .labelsHidden()
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 150)
+                    .multilineTextAlignment(.leading)
+                    .font(.system(.body, design: .monospaced))
+                    .frame(width: 140)
+                    .accessibilityLabel("分支名称")
                     .onChange(of: draftConfig.github.branch) { _, _ in applyDraftConfiguration() }
 
-                TextField("仓库文件路径 (默认 aetherterm/cloud_vault.json)", text: $draftConfig.github.filePath)
+                Text("文件路径")
+                    .font(ApexStyle.bodyFont)
+                    .foregroundStyle(ApexStyle.secondary)
+                    .fixedSize()
+
+                TextField("", text: $draftConfig.github.filePath, prompt: Text("aetherterm/cloud_vault.json"))
+                    .labelsHidden()
                     .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.leading)
                     .font(.system(.body, design: .monospaced))
+                    .accessibilityLabel("仓库文件路径")
                     .onChange(of: draftConfig.github.filePath) { _, _ in applyDraftConfiguration() }
             }
+        }
 
+        ApexFormFieldRow("访问令牌", labelWidth: Self.formLabelWidth) {
             HStack(spacing: ApexStyle.s2) {
                 SecureField(
-                    hasStoredGitHubToken
-                        ? "Personal Access Token 已安全存于钥匙串（输入新令牌可覆盖）"
-                        : "GitHub Personal Access Token (需 Contents 读写权限)",
-                    text: $githubTokenInput
+                    "",
+                    text: $githubTokenInput,
+                    prompt: Text(
+                        hasStoredGitHubToken
+                            ? "已安全存于钥匙串（输入新令牌可覆盖）"
+                            : "Fine-grained PAT（需 Contents 读写权限）"
+                    )
                 )
+                .labelsHidden()
                 .textFieldStyle(.roundedBorder)
+                .multilineTextAlignment(.leading)
+                .accessibilityLabel("GitHub Personal Access Token")
 
                 ApexActionButton("保存令牌", icon: "key.fill", tint: ApexStyle.accent, size: .small) {
                     saveCredential(secret: githubTokenInput, key: draftConfig.github.keychainTokenRef) {
@@ -436,84 +516,87 @@ public struct CloudSyncSettingsContent: View {
                     }
                 }
             }
-
-            Text("令牌仅保存在 macOS 系统钥匙串，绝不写入偏好设置或导出文件。建议使用私有仓库并开启 Fine-grained PAT (Contents: Read & Write)。")
-                .font(.caption)
-                .foregroundStyle(ApexStyle.secondary)
         }
     }
 
+    @ViewBuilder
     private var webdavFields: some View {
-        VStack(alignment: .leading, spacing: ApexStyle.s2) {
-            TextField(
-                "WebDAV 服务地址 (如 https://dav.jianguoyun.com/dav/)",
-                text: $draftConfig.webdav.baseURLString
-            )
-            .textFieldStyle(.roundedBorder)
-            .font(.system(.body, design: .monospaced))
-            .onChange(of: draftConfig.webdav.baseURLString) { _, _ in applyDraftConfiguration() }
+        ApexFormFieldRow("服务地址", labelWidth: Self.formLabelWidth, alignment: .top) {
+            VStack(alignment: .leading, spacing: ApexStyle.sCompact) {
+                TextField("", text: $draftConfig.webdav.baseURLString, prompt: Text(verbatim: "https://dav.jianguoyun.com/dav/"))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.leading)
+                    .font(.system(.body, design: .monospaced))
+                    .accessibilityLabel("WebDAV 服务地址")
+                    .onChange(of: draftConfig.webdav.baseURLString) { _, _ in applyDraftConfiguration() }
 
-            HStack(spacing: ApexStyle.s2) {
-                Text("常用模板:")
-                    .font(.caption)
-                    .foregroundStyle(ApexStyle.secondary)
+                HStack(spacing: 6) {
+                    Text("常用模板")
+                        .font(.caption)
+                        .foregroundStyle(ApexStyle.secondary)
 
-                Button("坚果云") {
-                    draftConfig.webdav.baseURLString = "https://dav.jianguoyun.com/dav/"
-                    draftConfig.webdav.authMode = .basic
-                    refreshStoredCredentialFlags()
-                    applyDraftConfiguration()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
+                    webdavTemplateButton("坚果云") {
+                        draftConfig.webdav.baseURLString = "https://dav.jianguoyun.com/dav/"
+                        draftConfig.webdav.authMode = .basic
+                        refreshStoredCredentialFlags()
+                        applyDraftConfiguration()
+                    }
 
-                Button("Nextcloud / ownCloud") {
-                    let userPlaceholder = draftConfig.webdav.username.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let userSegment = userPlaceholder.isEmpty ? "ops" : userPlaceholder
-                    draftConfig.webdav.baseURLString = "https://dav.example.com/remote.php/dav/files/\(userSegment)/"
-                    applyDraftConfiguration()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
+                    webdavTemplateButton("Nextcloud / ownCloud") {
+                        let userPlaceholder = draftConfig.webdav.username.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let userSegment = userPlaceholder.isEmpty ? "ops" : userPlaceholder
+                        draftConfig.webdav.baseURLString = "https://dav.example.com/remote.php/dav/files/\(userSegment)/"
+                        applyDraftConfiguration()
+                    }
 
-                Button("群晖 / 自建 HTTPS") {
-                    draftConfig.webdav.baseURLString = "https://dav.example.com:5006/webdav/"
-                    applyDraftConfiguration()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-            }
-
-            HStack(spacing: ApexStyle.s2) {
-                Picker("认证方式", selection: $draftConfig.webdav.authMode) {
-                    ForEach(WebDAVAuthMode.allCases) { mode in
-                        Text(mode.displayName).tag(mode)
+                    webdavTemplateButton("群晖 / 自建 HTTPS") {
+                        draftConfig.webdav.baseURLString = "https://dav.example.com:5006/webdav/"
+                        applyDraftConfiguration()
                     }
                 }
-                .frame(width: 240)
-                .onChange(of: draftConfig.webdav.authMode) { _, _ in
-                    webdavSecretInput = ""
-                    refreshStoredCredentialFlags()
-                    applyDraftConfiguration()
-                }
-
-                if draftConfig.webdav.authMode == .basic {
-                    TextField("WebDAV 用户名 / 邮箱", text: $draftConfig.webdav.username)
-                        .textFieldStyle(.roundedBorder)
-                        .onChange(of: draftConfig.webdav.username) { _, _ in applyDraftConfiguration() }
-                }
             }
+        }
 
-            let isBasic = draftConfig.webdav.authMode == .basic
-            let refKey = draftConfig.webdav.activeKeychainRef
+        Picker("认证方式", selection: $draftConfig.webdav.authMode) {
+            ForEach(WebDAVAuthMode.allCases) { mode in
+                Text(mode.displayName).tag(mode)
+            }
+        }
+        .onChange(of: draftConfig.webdav.authMode) { _, _ in
+            webdavSecretInput = ""
+            refreshStoredCredentialFlags()
+            applyDraftConfiguration()
+        }
+
+        if draftConfig.webdav.authMode == .basic {
+            ApexFormFieldRow("用户名 / 邮箱", labelWidth: Self.formLabelWidth) {
+                TextField("", text: $draftConfig.webdav.username, prompt: Text("WebDAV 登录账号或邮箱"))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.leading)
+                    .accessibilityLabel("WebDAV 用户名 / 邮箱")
+                    .onChange(of: draftConfig.webdav.username) { _, _ in applyDraftConfiguration() }
+            }
+        }
+
+        let isBasic = draftConfig.webdav.authMode == .basic
+        let refKey = draftConfig.webdav.activeKeychainRef
+        ApexFormFieldRow(isBasic ? "应用密码" : "访问令牌", labelWidth: Self.formLabelWidth) {
             HStack(spacing: ApexStyle.s2) {
                 SecureField(
-                    hasStoredWebDAVSecret
-                        ? (isBasic ? "应用密码已存于钥匙串（输入新值可覆盖）" : "Bearer 令牌已存于钥匙串（输入新值可覆盖）")
-                        : (isBasic ? "应用专用密码 / WebDAV 密码（仅存钥匙串）" : "WebDAV Bearer 访问令牌（仅存钥匙串）"),
-                    text: $webdavSecretInput
+                    "",
+                    text: $webdavSecretInput,
+                    prompt: Text(
+                        hasStoredWebDAVSecret
+                            ? (isBasic ? "应用密码已存于钥匙串（输入新值可覆盖）" : "Bearer 令牌已存于钥匙串（输入新值可覆盖）")
+                            : (isBasic ? "应用专用密码 / WebDAV 密码（仅存钥匙串）" : "WebDAV Bearer 访问令牌（仅存钥匙串）")
+                    )
                 )
+                .labelsHidden()
                 .textFieldStyle(.roundedBorder)
+                .multilineTextAlignment(.leading)
+                .accessibilityLabel(isBasic ? "应用专用密码" : "WebDAV 访问令牌")
 
                 ApexActionButton(isBasic ? "保存密码" : "保存令牌", icon: "key.fill", tint: ApexStyle.accent, size: .small) {
                     saveCredential(secret: webdavSecretInput, key: refKey) {
@@ -531,26 +614,37 @@ public struct CloudSyncSettingsContent: View {
                     }
                 }
             }
-
-            HStack(spacing: ApexStyle.s2) {
-                TextField(
-                    "远端相对文件路径 (默认 AetherTerm/cloud_vault.json)",
-                    text: $draftConfig.webdav.remoteFilePath
-                )
-                .textFieldStyle(.roundedBorder)
-                .font(.system(.body, design: .monospaced))
-                .onChange(of: draftConfig.webdav.remoteFilePath) { _, _ in applyDraftConfiguration() }
-
-                Toggle("更新前写入 .bak 备份", isOn: $draftConfig.webdav.writeBackupCopy)
-                    .toggleStyle(.checkbox)
-                    .font(.caption)
-                    .onChange(of: draftConfig.webdav.writeBackupCopy) { _, _ in applyDraftConfiguration() }
-            }
-
-            Text("远端强制要求 HTTPS 传输，凭据仅存于 macOS 钥匙串；支持幂等 MKCOL 自动建目录与 ETag (If-Match / HTTP 412) 并发乐观锁。坚果云与开启 2FA 的 Nextcloud 请填写应用专用密码。")
-                .font(.caption)
-                .foregroundStyle(ApexStyle.secondary)
         }
+
+        ApexFormFieldRow("远端路径", labelWidth: Self.formLabelWidth) {
+            TextField("", text: $draftConfig.webdav.remoteFilePath, prompt: Text("AetherTerm/cloud_vault.json"))
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+                .multilineTextAlignment(.leading)
+                .font(.system(.body, design: .monospaced))
+                .accessibilityLabel("远端相对文件路径")
+                .onChange(of: draftConfig.webdav.remoteFilePath) { _, _ in applyDraftConfiguration() }
+        }
+
+        Toggle("更新前写入 .bak 备份", isOn: $draftConfig.webdav.writeBackupCopy)
+            .onChange(of: draftConfig.webdav.writeBackupCopy) { _, _ in applyDraftConfiguration() }
+    }
+
+    private func webdavTemplateButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(ApexStyle.primary.opacity(0.85))
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(ApexStyle.subtleSurface, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .stroke(ApexStyle.border.opacity(0.75), lineWidth: 0.75)
+                )
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Status & Feedback Subviews

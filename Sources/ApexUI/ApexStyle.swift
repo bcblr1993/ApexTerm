@@ -90,8 +90,8 @@ public enum ApexStyle {
     public static let defaultWindowWidth: CGFloat = 1000
     public static let defaultWindowHeight: CGFloat = 680
     public static let minSidebarWidth: CGFloat = 200
-    public static let idealSidebarWidth: CGFloat = 260
-    public static let maxSidebarWidth: CGFloat = 360
+    public static let idealSidebarWidth: CGFloat = 252
+    public static let maxSidebarWidth: CGFloat = 300
 
     // MARK: - Scaled Interface Typography
     public static var uiFontScale: UIFontScale { AppSettings.shared.uiFontScale }
@@ -383,7 +383,9 @@ public struct ApexActionButton: View {
     }
 
     /// White unless the fill is too light for it (WCAG 4.5:1), e.g. pastel success/warning tints.
+    /// Disabled prominent buttons switch to muted secondary ink on a neutral disabled surface.
     private var prominentForeground: Color {
+        guard isEnabled else { return ApexStyle.secondary }
         guard let rgb = NSColor(prominentTint).usingColorSpace(.sRGB) else { return .white }
         func channel(_ c: CGFloat) -> Double {
             let v = Double(c)
@@ -395,16 +397,23 @@ public struct ApexActionButton: View {
     }
 
     private var fillColor: Color {
+        if !isEnabled {
+            return ApexStyle.primary.opacity(isProminent ? 0.07 : 0.04)
+        }
         if isProminent { return isActiveHover ? prominentTint.opacity(0.88) : prominentTint }
         return tint.opacity(isActiveHover ? 0.18 : 0.10)
     }
 
     private var strokeColor: Color {
+        if !isEnabled {
+            return ApexStyle.border.opacity(0.75)
+        }
         if isProminent { return Color.white.opacity(isActiveHover ? 0.35 : 0.15) }
         return tint.opacity(isActiveHover ? 0.48 : 0.22)
     }
 
     private var shadowColor: Color {
+        guard isEnabled else { return Color.clear }
         if isActiveHover { return isProminent ? prominentTint.opacity(0.35) : tint.opacity(0.18) }
         return isProminent ? prominentTint.opacity(0.18) : Color.clear
     }
@@ -430,13 +439,13 @@ public struct ApexActionButton: View {
                     .font(ApexStyle.scaledFont(size: size == .small ? 11 : 12.5, weight: isProminent ? .semibold : .medium))
                     .lineLimit(1)
             }
-            .padding(.horizontal, size == .small ? 8 : 12)
-            .padding(.vertical, size == .small ? 4 : 6.5)
+            .padding(.horizontal, size == .small ? 9 : 13)
+            .padding(.vertical, size == .small ? 4.5 : 6.5)
             .background(RoundedRectangle(cornerRadius: ApexStyle.controlRadius).fill(fillColor))
             .overlay(RoundedRectangle(cornerRadius: ApexStyle.controlRadius).stroke(strokeColor, lineWidth: 0.75))
             .foregroundColor(isProminent ? prominentForeground : tint)
             .shadow(color: shadowColor, radius: isProminent ? 4 : 3, x: 0, y: 1)
-            .opacity(isEnabled ? 1.0 : 0.45)
+            .opacity(isEnabled ? 1.0 : (isProminent ? 0.85 : 0.58))
         }
         .buttonStyle(.plain)
         .disabled(!isEnabled || isLoading)
@@ -448,6 +457,92 @@ public struct ApexActionButton: View {
             } else {
                 isHovered = false
             }
+        }
+    }
+}
+
+/// Clean two-column aligned form row for macOS grouped `Form` sections.
+/// Prevents label wrapping, accidental URL link detection in labels, and trailing-aligned inputs.
+public struct ApexFormFieldRow<Content: View>: View {
+    public let label: String
+    public let labelWidth: CGFloat
+    public let alignment: VerticalAlignment
+    private let content: Content
+
+    public init(
+        _ label: String,
+        labelWidth: CGFloat = 112,
+        alignment: VerticalAlignment = .center,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.label = label
+        self.labelWidth = labelWidth
+        self.alignment = alignment
+        self.content = content()
+    }
+
+    public var body: some View {
+        HStack(alignment: alignment, spacing: ApexStyle.s3) {
+            Text(label)
+                .font(ApexStyle.bodyFont)
+                .foregroundStyle(ApexStyle.primary)
+                .lineLimit(1)
+                .frame(width: labelWidth, alignment: .leading)
+                .padding(.top, alignment == .top ? 4 : 0)
+
+            content
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+/// Grouped-form stepper row that keeps the monospaced numeric readout directly beside
+/// the stepper controls at the trailing edge instead of letting the label float mid-row.
+public struct ApexStepperRow: View {
+    public let title: String
+    public let valueText: String
+    @Binding public var value: Int
+    public let range: ClosedRange<Int>
+    public let step: Int
+
+    public init(
+        _ title: String,
+        valueText: String,
+        value: Binding<Int>,
+        in range: ClosedRange<Int>,
+        step: Int = 1
+    ) {
+        self.title = title
+        self.valueText = valueText
+        self._value = value
+        self.range = range
+        self.step = step
+    }
+
+    public var body: some View {
+        HStack(spacing: ApexStyle.s2) {
+            Text(title)
+                .foregroundStyle(ApexStyle.primary)
+
+            Spacer(minLength: ApexStyle.s3)
+
+            Text(valueText)
+                .font(ApexStyle.bodyFont.monospacedDigit())
+                .foregroundStyle(ApexStyle.primary)
+                .frame(minWidth: 26, alignment: .center)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3)
+                .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
+                .overlay(
+                    RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
+                        .stroke(ApexStyle.border.opacity(0.7), lineWidth: 0.75)
+                )
+
+            Stepper("", value: $value, in: range, step: step)
+                .labelsHidden()
+                .fixedSize()
+                .accessibilityLabel(title)
+                .accessibilityValue(valueText)
         }
     }
 }

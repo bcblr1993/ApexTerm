@@ -398,7 +398,11 @@ struct ApexTermApp: App {
                             runSnippet(snippet)
                         }
                     )
-                    .frame(minWidth: ApexStyle.minSidebarWidth, idealWidth: ApexStyle.idealSidebarWidth, maxWidth: ApexStyle.maxSidebarWidth)
+                    .navigationSplitViewColumnWidth(
+                        min: ApexStyle.minSidebarWidth,
+                        ideal: ApexStyle.idealSidebarWidth,
+                        max: ApexStyle.maxSidebarWidth
+                    )
                 } detail: {
                     WorkspaceView(
                         store: sessionStore,

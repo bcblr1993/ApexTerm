@@ -353,73 +353,15 @@ public struct SSHKeyVaultSettingsView: View {
     
     // MARK: - Import Sheet
     private var importKeySheet: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("导入 SSH 密钥到安全保险库")
-                .font(.system(size: 15, weight: .bold))
-                .foregroundColor(ApexStyle.primary)
-            
-            ScrollView {
-                Form {
-                    TextField("密钥名称 (如 Production Bastion)", text: $importName)
-                    
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("私钥内容 (PEM 格式)")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(ApexStyle.secondary)
-                        TextEditor(text: $importPrivateKey)
-                            .font(.system(size: 10, design: .monospaced))
-                            .scrollContentBackground(.hidden)
-                            .padding(4)
-                            .frame(height: 96)
-                            .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
-                                    .stroke(ApexStyle.border, lineWidth: 1)
-                            )
-                    }
-                    
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("公钥内容 (OpenSSH 格式，如 ssh-ed25519 AAAAC3...)")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(ApexStyle.secondary)
-                        TextField("公钥内容", text: $importPublicKey)
-                            .font(.system(size: 10, design: .monospaced))
-                    }
-                    
-                    SecureField("密钥口令 Passphrase (可选)", text: $importPassphrase)
-                }
-                .padding(.vertical, 2)
-            }
-            .frame(minHeight: 230, idealHeight: 265, maxHeight: 380)
-            
-            if let err = importError {
-                Text(err)
-                    .font(.system(size: 11))
-                    .foregroundColor(ApexStyle.error)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            
-            HStack(spacing: ApexStyle.s2) {
-                Spacer()
-                ApexActionButton("取消", tint: ApexStyle.secondary, size: .regular) {
-                    showingImportSheet = false
-                }
-                .keyboardShortcut(.cancelAction)
-                
-                ApexActionButton("导入并安全保存", tint: ApexStyle.accent, size: .regular, isProminent: true) {
-                    doImportKey()
-                }
-                .disabled(importPrivateKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                          importPublicKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(ApexStyle.s5)
-        .frame(width: 520)
-        .frame(minHeight: 360, maxHeight: 540)
-        .onExitCommand {
-            showingImportSheet = false
-        }
+        SSHKeyImportSheetView(
+            name: $importName,
+            privateKey: $importPrivateKey,
+            publicKey: $importPublicKey,
+            passphrase: $importPassphrase,
+            errorMessage: importError,
+            onCancel: { showingImportSheet = false },
+            onSubmit: { doImportKey() }
+        )
     }
     
     // MARK: - Deploy Sheet
@@ -982,6 +924,209 @@ public struct SSHKeyVaultSettingsView: View {
                     backupRestoreError = error.localizedDescription
                 }
             }
+        }
+    }
+}
+
+/// Clean full-width stacked modal for importing an SSH key pair into the Key Vault.
+public struct SSHKeyImportSheetView: View {
+    @ObservedObject private var themeSettings = AppSettings.shared
+    @Binding public var name: String
+    @Binding public var privateKey: String
+    @Binding public var publicKey: String
+    @Binding public var passphrase: String
+    public let errorMessage: String?
+    public let onCancel: () -> Void
+    public let onSubmit: () -> Void
+
+    public init(
+        name: Binding<String>,
+        privateKey: Binding<String>,
+        publicKey: Binding<String>,
+        passphrase: Binding<String>,
+        errorMessage: String? = nil,
+        onCancel: @escaping () -> Void,
+        onSubmit: @escaping () -> Void
+    ) {
+        self._name = name
+        self._privateKey = privateKey
+        self._publicKey = publicKey
+        self._passphrase = passphrase
+        self.errorMessage = errorMessage
+        self.onCancel = onCancel
+        self.onSubmit = onSubmit
+    }
+
+    private var canSubmit: Bool {
+        !privateKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !publicKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            // Modal Header
+            HStack(spacing: ApexStyle.s3) {
+                Image(systemName: "key.fill")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(ApexStyle.accent)
+                    .frame(width: 38, height: 38)
+                    .background(ApexStyle.accent.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("导入 SSH 密钥到安全保险库")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(ApexStyle.primary)
+                    Text("私钥将通过 macOS 系统钥匙串加密隔离存储，支持 PEM 与 OpenSSH 格式")
+                        .font(.caption)
+                        .foregroundStyle(ApexStyle.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                ApexIconButton(
+                    icon: "xmark",
+                    label: "关闭 (Esc)",
+                    size: 24,
+                    iconSize: 11
+                ) {
+                    onCancel()
+                }
+            }
+            .padding(ApexStyle.s4)
+            .background(ApexStyle.surface)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: ApexStyle.s4) {
+                    // 1. Key Name
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("密钥名称")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(ApexStyle.primary)
+
+                        TextField("", text: $name, prompt: Text("例如：Production Bastion"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .multilineTextAlignment(.leading)
+                            .accessibilityLabel("密钥名称")
+                    }
+
+                    // 2. Private Key PEM
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("私钥内容")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(ApexStyle.primary)
+                            Spacer()
+                            Text("PEM / OpenSSH 格式")
+                                .font(.caption)
+                                .foregroundStyle(ApexStyle.secondary)
+                        }
+
+                        ZStack(alignment: .topLeading) {
+                            TextEditor(text: $privateKey)
+                                .font(.system(size: 11, design: .monospaced))
+                                .scrollContentBackground(.hidden)
+                                .padding(6)
+                                .frame(height: 112)
+                                .accessibilityLabel("私钥内容")
+
+                            if privateKey.isEmpty {
+                                Text("-----BEGIN OPENSSH PRIVATE KEY-----\n粘贴完整私钥内容...")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(ApexStyle.secondary.opacity(0.6))
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 8)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
+                                .stroke(ApexStyle.border, lineWidth: 1)
+                        )
+                    }
+
+                    // 3. Public Key OpenSSH
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("公钥内容")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(ApexStyle.primary)
+                            Spacer()
+                            Text("OpenSSH 单行格式")
+                                .font(.caption)
+                                .foregroundStyle(ApexStyle.secondary)
+                        }
+
+                        TextField("", text: $publicKey, prompt: Text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5..."))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .multilineTextAlignment(.leading)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .accessibilityLabel("公钥内容")
+                    }
+
+                    // 4. Optional Passphrase
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("密钥口令 (Passphrase)")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(ApexStyle.primary)
+                            Spacer()
+                            Text("可选")
+                                .font(.caption)
+                                .foregroundStyle(ApexStyle.secondary)
+                        }
+
+                        SecureField("", text: $passphrase, prompt: Text("若私钥已加密，请输入解密口令"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .multilineTextAlignment(.leading)
+                            .accessibilityLabel("密钥口令")
+                    }
+                }
+                .padding(ApexStyle.s5)
+            }
+            .frame(minHeight: 310, idealHeight: 368, maxHeight: 440)
+
+            Divider()
+
+            HStack(spacing: ApexStyle.s2) {
+                if let err = errorMessage {
+                    HStack(spacing: 5) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(ApexStyle.error)
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(ApexStyle.error)
+                            .lineLimit(2)
+                    }
+                }
+
+                Spacer()
+
+                ApexActionButton("取消", tint: ApexStyle.secondary, size: .regular) {
+                    onCancel()
+                }
+                .keyboardShortcut(.cancelAction)
+
+                ApexActionButton("导入并安全保存", icon: "checkmark", tint: ApexStyle.accent, size: .regular, isProminent: true) {
+                    onSubmit()
+                }
+                .disabled(!canSubmit)
+                .keyboardShortcut(.defaultAction)
+            }
+            .padding(ApexStyle.s4)
+            .background(ApexStyle.surface)
+        }
+        .frame(width: 520)
+        .background(ApexStyle.surface)
+        .onExitCommand {
+            onCancel()
         }
     }
 }

@@ -78,6 +78,7 @@ public struct SidebarView: View {
     @State private var windowReference = WindowReference()
     @State private var quickConnectInput = ""
     @State private var quickConnectError: String?
+    @State private var isQuickConnectVisible = false
     @FocusState private var isQuickConnectFocused: Bool
     @State private var liveConnectedSessionIDs: Set<UUID>
     @State private var showingAddSheet = false
@@ -271,49 +272,38 @@ public struct SidebarView: View {
         )
         let collapsedFolders = collapsedFoldersCache
         VStack(spacing: 0) {
-            HStack(alignment: .firstTextBaseline) {
+            // 1. Clean Top Header Bar
+            HStack(spacing: ApexStyle.s1) {
                 Text("会话")
-                    .font(.headline)
-                    .fontWeight(.bold)
-                    .foregroundColor(ApexStyle.primary)
-                Spacer()
-                Text("\(store.sessions.count) 台主机")
-                    .font(.caption)
-                    .monospacedDigit()
-                    .foregroundStyle(ApexStyle.secondary)
-            }
-            .padding(.horizontal, ApexStyle.s4)
-            .padding(.top, ApexStyle.s3)
-            .padding(.bottom, ApexStyle.sRow)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(ApexStyle.primary)
 
-            HStack(spacing: ApexStyle.sCompact) {
-                HStack(spacing: 5) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 11))
-                        .foregroundColor(ApexStyle.secondary)
-                    TextField(L10n.searchPlaceholder, text: $searchFilter)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 11.5))
-                        .accessibilityLabel(L10n.searchPlaceholder)
-                    if !searchFilter.isEmpty {
-                        ApexIconButton(
-                            icon: "xmark.circle.fill",
-                            label: "清空搜索",
-                            size: 16,
-                            iconSize: 10
-                        ) {
-                            searchFilter = ""
+                Text("\(store.sessions.count)")
+                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(ApexStyle.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(ApexStyle.primary.opacity(0.07), in: Capsule())
+
+                Spacer(minLength: 4)
+
+                ApexIconButton(
+                    icon: "bolt.horizontal",
+                    label: "快速直连 (user@host[:port])",
+                    size: 24,
+                    iconSize: 11,
+                    isSelected: isQuickConnectVisible
+                ) {
+                    withAnimation(ApexStyle.springSnappy) {
+                        isQuickConnectVisible.toggle()
+                        if isQuickConnectVisible {
+                            isQuickConnectFocused = true
+                        } else {
+                            quickConnectError = nil
                         }
                     }
                 }
-                .padding(.horizontal, 7)
-                .frame(height: 24)
-                .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
-                .overlay(
-                    RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
-                        .stroke(ApexStyle.border.opacity(0.7), lineWidth: 0.75)
-                )
-                
+
                 Menu {
                     Button {
                         shareImportRequest = GroupShareImportRequest(fileURL: nil)
@@ -353,41 +343,79 @@ public struct SidebarView: View {
                     }
                 } label: {
                     ApexMenuTrigger(
-                        icon: "square.and.arrow.down",
-                        label: "导入与导出连接",
+                        icon: "ellipsis.circle",
+                        label: "导入、导出与分组管理",
                         size: 24,
-                        iconSize: 11
+                        iconSize: 12
                     )
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
+                .tint(ApexStyle.secondary)
                 .fixedSize()
-                .help("导入或导出连接分组")
+                .help("导入、导出与分组管理")
                 .accessibilityLabel("导入与导出连接")
-                
+
                 ApexIconButton(
                     icon: "plus",
                     label: L10n.addSessionHelp,
                     size: 24,
-                    iconSize: 11,
+                    iconSize: 11.5,
                     tint: ApexStyle.accent
                 ) {
                     showingAddSheet = true
                 }
             }
-            .padding(.horizontal, ApexStyle.s4)
+            .padding(.horizontal, ApexStyle.s3)
+            .padding(.top, ApexStyle.s2)
             .padding(.bottom, ApexStyle.s2)
 
-            quickConnectBar
-                .padding(.horizontal, ApexStyle.s4)
-                .padding(.bottom, ApexStyle.s2)
+            // 2. Full-Width Native-Style Search Field
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(ApexStyle.secondary)
+                TextField(L10n.searchPlaceholder, text: $searchFilter)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .accessibilityLabel(L10n.searchPlaceholder)
+                if !searchFilter.isEmpty {
+                    ApexIconButton(
+                        icon: "xmark.circle.fill",
+                        label: "清空搜索",
+                        size: 16,
+                        iconSize: 10
+                    ) {
+                        searchFilter = ""
+                    }
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 28)
+            .background(ApexStyle.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 7))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke(ApexStyle.border.opacity(0.45), lineWidth: 0.75)
+            )
+            .padding(.horizontal, ApexStyle.s3)
+            .padding(.bottom, ApexStyle.s2)
 
+            // 3. On-Demand Quick Connect Bar
+            if isQuickConnectVisible || !quickConnectInput.isEmpty || quickConnectError != nil {
+                quickConnectBar
+                    .padding(.horizontal, ApexStyle.s3)
+                    .padding(.bottom, ApexStyle.s2)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
+            // 4. Compact Filter Strip
             smartFilterBar(buckets: buckets)
-                .padding(.horizontal, ApexStyle.s4)
-                .padding(.bottom, ApexStyle.s2)
-            
+                .padding(.horizontal, ApexStyle.s3)
+                .padding(.bottom, ApexStyle.sRow)
+
             Divider()
-                .padding(.horizontal, ApexStyle.s4)
+                .opacity(0.6)
+                .padding(.horizontal, ApexStyle.s3)
                 .padding(.bottom, ApexStyle.s1)
             
             if store.sessions.isEmpty && store.folderRecords.isEmpty && store.folders.isEmpty && searchFilter.isEmpty && smartFilter == .all {
@@ -428,7 +456,9 @@ public struct SidebarView: View {
                 let hasAnyMatchingRemote = !buckets.orderedFolders.isEmpty
                 List(selection: selectedSessionID) {
                     if matchesLocalRow {
-                        Section(header: Label("本地环境", systemImage: "laptopcomputer").font(.caption).fontWeight(.semibold)) {
+                        Section(header: Text("本地环境")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(ApexStyle.secondary)) {
                             let local = Session.local(id: Self.sidebarLocalRowID)
                             SessionRow(
                                 session: local,
@@ -443,6 +473,7 @@ public struct SidebarView: View {
                                 }
                             )
                         }
+                        .collapsible(false)
                     }
                     
                     Section(header: sessionsSectionHeader(folders: buckets.orderedFolders, collapsedFolders: collapsedFolders)) {
@@ -630,6 +661,7 @@ public struct SidebarView: View {
                             )
                         }
                     }
+                    .collapsible(false)
 
                     if (!searchFilter.isEmpty || smartFilter != .all) && !matchesLocalRow && !hasAnyMatchingRemote {
                         ContentUnavailableView("未找到匹配会话", systemImage: "magnifyingglass",
@@ -817,6 +849,9 @@ public struct SidebarView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: Self.focusQuickConnectNotification)) { _ in
             guard !lockManager.isLocked, windowReference.isKeyWindow else { return }
+            withAnimation(ApexStyle.springSnappy) {
+                isQuickConnectVisible = true
+            }
             isQuickConnectFocused = true
         }
         .onReceive(NotificationCenter.default.publisher(for: Self.connectedSessionsChangedNotification)) { notif in
@@ -1065,9 +1100,9 @@ public struct SidebarView: View {
     @ViewBuilder
     private func sessionsSectionHeader(folders: [String], collapsedFolders: Set<String>) -> some View {
         HStack(spacing: 4) {
-            Label(L10n.sessionsHeader, systemImage: "server.rack")
-                .font(.caption)
-                .fontWeight(.semibold)
+            Text(L10n.sessionsHeader)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(ApexStyle.secondary)
             Spacer(minLength: 4)
             if !folders.isEmpty {
                 let allCollapsed = folders.allSatisfy { collapsedFolders.contains($0) }
@@ -1095,6 +1130,7 @@ public struct SidebarView: View {
                 showingFolderManager = true
             }
         }
+        .padding(.trailing, 4)
     }
 
     @ViewBuilder
@@ -1301,15 +1337,15 @@ public struct SidebarView: View {
                 }
                 .disabled(quickConnectInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            .padding(.horizontal, 7)
-            .frame(height: 24)
-            .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
+            .padding(.horizontal, 8)
+            .frame(height: 28)
+            .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: 7))
             .overlay(
-                RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
+                RoundedRectangle(cornerRadius: 7)
                     .stroke(
                         quickConnectError != nil
                             ? ApexStyle.error.opacity(0.75)
-                            : (isQuickConnectFocused ? ApexStyle.accent.opacity(0.6) : ApexStyle.border.opacity(0.7)),
+                            : (isQuickConnectFocused ? ApexStyle.accent.opacity(0.6) : ApexStyle.border.opacity(0.6)),
                         lineWidth: 0.75
                     )
             )
@@ -1325,7 +1361,7 @@ public struct SidebarView: View {
 
     @ViewBuilder
     private func smartFilterBar(buckets: DisplayBuckets) -> some View {
-        HStack(spacing: ApexStyle.sCompact) {
+        HStack(spacing: 6) {
             HStack(spacing: 2) {
                 ForEach(SidebarSmartFilter.primaryFilters) { filter in
                     SidebarFilterPillButton(
@@ -1341,12 +1377,8 @@ public struct SidebarView: View {
             }
             .padding(2)
             .frame(maxWidth: .infinity)
-            .frame(height: 24)
-            .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
-            .overlay(
-                RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
-                    .stroke(ApexStyle.border.opacity(0.7), lineWidth: 0.75)
-            )
+            .frame(height: 26)
+            .background(ApexStyle.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 7))
 
             Menu {
                 Button {
@@ -1399,30 +1431,29 @@ public struct SidebarView: View {
                             .font(.system(size: 11, weight: .medium))
                             .lineLimit(1)
                     }
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 7.5, weight: .semibold))
-                        .opacity(0.75)
                 }
-                .foregroundColor(isEnvActive ? activeTint : ApexStyle.secondary)
+                .foregroundStyle(isEnvActive ? activeTint : ApexStyle.secondary)
                 .padding(.horizontal, 7)
-                .frame(height: 24)
+                .frame(height: 26)
                 .background(
-                    RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
-                        .fill(isEnvActive ? activeTint.opacity(0.14) : ApexStyle.subtleSurface)
+                    RoundedRectangle(cornerRadius: 7)
+                        .fill(isEnvActive ? activeTint.opacity(0.14) : ApexStyle.primary.opacity(0.055))
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
-                        .stroke(isEnvActive ? activeTint.opacity(0.45) : ApexStyle.border.opacity(0.7), lineWidth: 0.75)
+                    RoundedRectangle(cornerRadius: 7)
+                        .stroke(isEnvActive ? activeTint.opacity(0.4) : Color.clear, lineWidth: 0.75)
                 )
-                .contentShape(RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
+                .contentShape(RoundedRectangle(cornerRadius: 7))
             }
+            .buttonStyle(.plain)
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
+            .tint(ApexStyle.secondary)
             .fixedSize(horizontal: true, vertical: false)
             .help("按环境等级筛选 (PROD / STAGING / DEV)")
             .accessibilityLabel("按环境筛选会话")
         }
-        .frame(height: 24)
+        .frame(height: 26)
     }
 
     private func countForSmartFilter(_ filter: SidebarSmartFilter) -> Int? {
@@ -1686,20 +1717,21 @@ private struct SidebarFilterPillButton: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
             .background(
-                RoundedRectangle(cornerRadius: max(4, ApexStyle.controlRadius - 2))
+                RoundedRectangle(cornerRadius: 5.5)
                     .fill(
                         isSelected
-                            ? ApexStyle.accent.opacity(0.16)
-                            : (isHovered ? ApexStyle.primary.opacity(0.06) : Color.clear)
+                            ? ApexStyle.surface
+                            : (isHovered ? ApexStyle.primary.opacity(0.05) : Color.clear)
                     )
+                    .shadow(color: isSelected ? Color.black.opacity(0.08) : .clear, radius: 1.5, x: 0, y: 0.5)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: max(4, ApexStyle.controlRadius - 2))
-                    .stroke(isSelected ? ApexStyle.accent.opacity(0.35) : Color.clear, lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: 5.5)
+                    .stroke(isSelected ? ApexStyle.border.opacity(0.45) : Color.clear, lineWidth: 0.5)
             )
-            .foregroundColor(
+            .foregroundStyle(
                 isSelected
-                    ? ApexStyle.accent
+                    ? ApexStyle.primary
                     : (isHovered ? ApexStyle.primary : ApexStyle.secondary)
             )
         }

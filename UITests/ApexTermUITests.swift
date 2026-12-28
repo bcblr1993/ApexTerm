@@ -322,11 +322,12 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
 
     private func run_testUpdateLoadingAndSuccess() {
         launch("update", extra: ["APEX_QA_UPDATE_STATE": "checking"])
-        XCTAssertTrue(app.activityIndicators.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(staticText("正在检查更新...").waitForExistence(timeout: 5))
         capture("update-loading")
         app.terminate()
         launch("update")
-        XCTAssertTrue(app.windows.buttons["完成"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(staticText("已是最新版本").waitForExistence(timeout: 5))
+        XCTAssertTrue(app.windows.buttons["关闭"].firstMatch.waitForExistence(timeout: 5))
         app.typeKey(XCUIKeyboardKey.return, modifierFlags: [])
         XCTAssertTrue(app.sheets.firstMatch.waitForNonExistence(timeout: 5))
     }
@@ -359,7 +360,7 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
             case "empty":
                 XCTAssertTrue(staticText("文件夹为空", comparison: "CONTAINS").waitForExistence(timeout: 10))
             case "loading":
-                XCTAssertTrue(app.activityIndicators.firstMatch.waitForExistence(timeout: 5))
+                XCTAssertTrue(staticText("正在读取远程文件列表...").waitForExistence(timeout: 5))
             default:
                 XCTAssertTrue(staticText("无法读取远程文件", comparison: "CONTAINS").waitForExistence(timeout: 10))
             }
@@ -376,7 +377,7 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
         launch("main", extra: ["APEX_QA_FILES": "normal", "APEX_QA_CONNECT": "1"])
         let file = staticText("nginx.conf")
         XCTAssertTrue(file.waitForExistence(timeout: 10))
-        let toggle = app.checkBoxes["筛选文件"].firstMatch
+        let toggle = app.buttons["筛选文件"].firstMatch
         XCTAssertTrue(toggle.isHittable)
         toggle.click()
         let filter = app.textFields["筛选当前目录文件..."]
@@ -418,6 +419,18 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
         capture("sftp-retry-restored")
     }
 
+    @discardableResult
+    private func editRemotePath() -> XCUIElement {
+        let field = app.textFields["远程路径"].firstMatch
+        if !field.exists {
+            let edit = app.buttons["前往文件夹 (⌘L)"].firstMatch
+            XCTAssertTrue(edit.waitForExistence(timeout: 5))
+            clickVisibleCenter(edit)
+        }
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        return field
+    }
+
     func testSFTPPathDraftCancelEmptyAndSubmit() {
         run_testSFTPPathDraftCancelEmptyAndSubmit()
     }
@@ -425,7 +438,7 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
     private func run_testSFTPPathDraftCancelEmptyAndSubmit() {
         launch("main", extra: ["APEX_QA_FILES": "normal", "APEX_QA_CONNECT": "1"])
         XCTAssertTrue(staticText("nginx.conf").waitForExistence(timeout: 10))
-        let path = app.textFields["远程路径"]
+        let path = editRemotePath()
         XCTAssertTrue(path.exists)
         let original = path.value as? String
         XCTAssertNotNil(original)
@@ -435,25 +448,25 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
         let copyPath = app.buttons["复制当前路径"].firstMatch
         XCTAssertTrue(copyPath.isHittable)
         copyPath.click()
-        path.click()
+        editRemotePath().click()
         path.typeKey("a", modifierFlags: .command)
         path.typeKey("v", modifierFlags: .command)
         XCTAssertEqual(path.value as? String, original, "Copy the current directory, not an unsubmitted draft")
         path.typeKey("a", modifierFlags: .command)
         path.typeText("/ui-unsubmitted-draft")
         path.typeKey(XCUIKeyboardKey.escape, modifierFlags: [])
-        XCTAssertEqual(path.value as? String, original)
+        XCTAssertEqual(editRemotePath().value as? String, original)
         XCTAssertTrue(staticText("nginx.conf").exists)
         path.click()
         path.typeKey("a", modifierFlags: .command)
         path.typeText("   ")
         path.typeKey(XCUIKeyboardKey.return, modifierFlags: [])
-        XCTAssertEqual(path.value as? String, original)
+        XCTAssertEqual(editRemotePath().value as? String, original)
         path.click()
         path.typeKey("a", modifierFlags: .command)
         path.typeText(" /ui-synthetic-directory ")
         path.typeKey(XCUIKeyboardKey.return, modifierFlags: [])
-        let submitted = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "/ui-synthetic-directory"), object: path)
+        let submitted = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "/ui-synthetic-directory"), object: editRemotePath())
         XCTAssertEqual(XCTWaiter.wait(for: [submitted], timeout: 5), .completed, "Submitted path: \(path.value ?? "missing")")
         XCTAssertTrue(staticText("nginx.conf").waitForExistence(timeout: 10))
         capture("sftp-path-submitted")
@@ -477,7 +490,7 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
         launch("main", extra: environment)
         XCTAssertTrue(staticText("nginx.conf").waitForExistence(timeout: 10))
         let window = app.windows.firstMatch
-        let path = app.textFields["远程路径"]
+        let path = editRemotePath()
         let upload = app.buttons["上传文件"].firstMatch
         let copyPath = app.buttons["复制当前路径"].firstMatch
         XCTAssertTrue(path.isHittable)
@@ -543,7 +556,7 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
         XCTAssertLessThan(abs(upload.frame.midY - path.frame.midY), 8,
                           "Expanding the window must return the actions to the path row")
         app.typeKey(.escape, modifierFlags: [])
-        XCTAssertEqual(path.value as? String, originalPath)
+        XCTAssertEqual(editRemotePath().value as? String, originalPath)
         XCTAssertTrue(staticText("nginx.conf").exists)
         capture(prefix + "-resize-cancel-restores-path")
     }
@@ -559,10 +572,10 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
         let chrome = app.windows.firstMatch.coordinate(withNormalizedOffset: .zero)
             .withOffset(CGVector(dx: 82, dy: 8))
         chrome.click(forDuration: 0.5, thenDragTo: chrome.withOffset(CGVector(dx: -400, dy: 0)))
-        let split = app.menuButtons["rectangle.split.2x1"].firstMatch
+        let split = app.menuButtons["分屏"].firstMatch
         XCTAssertTrue(split.isHittable)
         split.click()
-        clickVisibleCenter(menuItem("垂直分屏"))
+        clickVisibleCenter(menuItem("左右双栏 (1×2)"))
         let twoPanes = XCTNSPredicateExpectation(predicate: NSPredicate { [app] _, _ in
             app?.textViews.count == 2
         }, object: nil)
@@ -573,7 +586,7 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
         XCTAssertLessThan(abs(left.midY - right.midY), 30)
         capture("terminal-split-vertical")
         split.click()
-        clickVisibleCenter(menuItem("水平分屏"))
+        clickVisibleCenter(menuItem("上下双栏 (2×1)"))
         let horizontalLayout = XCTNSPredicateExpectation(predicate: NSPredicate { [app] _, _ in
             guard let app, app.textViews.count == 2 else { return false }
             let first = app.textViews.element(boundBy: 0).frame
@@ -713,10 +726,10 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
         name.click()
         name.typeText("ui-denied-file.sh")
         app.windows.buttons["创建"].firstMatch.click()
-        let notice = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "新建文件失败：当前用户没有目标文件或目录的写入权限")).firstMatch
+        let notice = app.staticTexts.matching(NSPredicate(format: "value BEGINSWITH %@", "新建文件失败：当前用户没有目标文件或目录的写入权限")).firstMatch
         XCTAssertTrue(notice.waitForExistence(timeout: 5))
         XCTAssertFalse(staticText("ui-denied-file.sh").exists)
-        notice.click()
+        app.buttons["查看详情"].firstMatch.click()
         XCTAssertTrue(staticText("创建失败").waitForExistence(timeout: 5))
         let details = app.staticTexts.matching(NSPredicate(format: "value CONTAINS %@ AND value CONTAINS %@", "Permission denied", "ui-denied-file.sh")).firstMatch
         XCTAssertTrue(details.exists)
@@ -731,10 +744,10 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
         folderName.click()
         folderName.typeText("ui-denied-folder")
         app.windows.buttons["创建"].firstMatch.click()
-        let folderNotice = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "新建文件夹失败：当前用户没有目标文件或目录的写入权限")).firstMatch
+        let folderNotice = app.staticTexts.matching(NSPredicate(format: "value BEGINSWITH %@", "新建文件夹失败：当前用户没有目标文件或目录的写入权限")).firstMatch
         XCTAssertTrue(folderNotice.waitForExistence(timeout: 5))
         XCTAssertFalse(staticText("ui-denied-folder").exists)
-        folderNotice.click()
+        app.buttons["查看详情"].firstMatch.click()
         XCTAssertTrue(staticText("创建失败").waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "value CONTAINS %@ AND value CONTAINS %@", "Permission denied", "ui-denied-folder")).firstMatch.exists)
         XCTAssertFalse(app.buttons["收起传输任务"].exists)
@@ -831,7 +844,7 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(staticText("ui-canceled-folder").exists)
         XCTAssertTrue(staticText("nginx.conf").exists)
         capture("sftp-create-folder-listed")
-        app.checkBoxes["筛选文件"].firstMatch.click()
+        app.buttons["筛选文件"].firstMatch.click()
         let filter = app.textFields["筛选当前目录文件..."]
         XCTAssertTrue(filter.waitForExistence(timeout: 5))
         filter.click()
@@ -839,7 +852,7 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
         let visible = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: folder)
         XCTAssertEqual(XCTWaiter.wait(for: [visible], timeout: 5), .completed)
         folder.doubleClick()
-        let path = app.textFields["远程路径"]
+        let path = editRemotePath()
         let entered = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value ENDSWITH %@", "/ui-created-folder"), object: path)
         XCTAssertEqual(XCTWaiter.wait(for: [entered], timeout: 10), .completed)
         capture("sftp-created-folder-entered")
@@ -850,7 +863,7 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
     }
 
     private func run_testSFTPHiddenFilesToggleAndKeyboardRecovery() {
-        launch("main", extra: ["APEX_QA_CONNECT": "1"])
+        launch("main", extra: ["APEX_QA_CONNECT": "1", "APEX_QA_HIDE_DOTFILES": "1"])
         let ordinary = staticText("nginx.conf")
         XCTAssertTrue(ordinary.waitForExistence(timeout: 10))
         let hidden = staticText(".bashrc")
@@ -950,6 +963,9 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
         clipboard.clearContents()
         clipboard.setString("中文\ntwo\nthree", forType: .string)
         terminal.typeKey("v", modifierFlags: .command)
+        let confirm = app.buttons["原样粘贴"].firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        confirm.click()
         let pasted = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS %@ AND value CONTAINS %@", "中文", "three"), object: terminal)
         XCTAssertEqual(XCTWaiter.wait(for: [pasted], timeout: 10), .completed)
         capture("real-vim-chinese-multiline-paste")
@@ -964,7 +980,7 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
         capture("real-vim-arrows-font-resize")
         let filePanel = app.checkBoxes["文件面板"].firstMatch
         XCTAssertTrue(filePanel.waitForExistence(timeout: 5))
-        let remotePathField = app.textFields["远程路径"]
+        let remotePathField = app.buttons["前往文件夹 (⌘L)"].firstMatch
         if !remotePathField.exists { filePanel.click() }
         XCTAssertTrue(remotePathField.waitForExistence(timeout: 5))
         terminal.click()
@@ -1204,8 +1220,10 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
         // the SFTP browser to the owned fixture directory.
         let homeResolved = XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "value BEGINSWITH %@", "/"),
-            object: app.textFields["远程路径"])
+            object: editRemotePath())
         XCTAssertEqual(XCTWaiter.wait(for: [homeResolved], timeout: 30), .completed)
+        app.typeKey(.escape, modifierFlags: [])
+        terminal.click()
         terminal.typeText("printf '\\nAPEX_UI_TMP=%s\\n' \"$(mktemp -d /tmp/apex-ui-XXXXXX)\"\n")
         let directoryOutput = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value MATCHES %@", "(?s).*\\nAPEX_UI_TMP=/tmp/apex-ui-[A-Za-z0-9]+\\r?\\n.*"), object: terminal)
         XCTAssertEqual(XCTWaiter.wait(for: [directoryOutput], timeout: 15), .completed)
@@ -1223,11 +1241,11 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
         // This scenario explicitly navigates SFTP independently of the shell.
         // Use the real user toggle so delayed shell reports cannot change its
         // owned directory during file editing; linkage has a separate scenario.
-        let linkage = app.checkBoxes["路径联动：开"].firstMatch
+        let linkage = app.buttons["路径联动：开"].firstMatch
         XCTAssertTrue(linkage.waitForExistence(timeout: 5))
         linkage.click()
-        XCTAssertTrue(app.checkBoxes["路径联动：关"].firstMatch.waitForExistence(timeout: 5))
-        let path = app.textFields["远程路径"]
+        XCTAssertTrue(app.buttons["路径联动：关"].firstMatch.waitForExistence(timeout: 5))
+        let path = editRemotePath()
         path.click()
         path.typeKey("a", modifierFlags: .command)
         path.typeText(directory)
@@ -1341,7 +1359,7 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
             let seeded = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS %@", "\nAPEX_UI_DRAG_SEEDED\n"), object: terminal)
             XCTAssertEqual(XCTWaiter.wait(for: [seeded], timeout: 15), .completed)
         } else { try payload.write(to: file) }
-        let path = app.textFields["远程路径"]
+        let path = editRemotePath()
         path.click()
         path.typeKey("a", modifierFlags: .command)
         path.typeText(directory)
@@ -1634,9 +1652,9 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
         capture("transfer-record-filters")
         app.windows.buttons["清空记录"].firstMatch.click()
         XCTAssertFalse(upload.exists)
-        XCTAssertTrue(download.exists, "Clearing completed records must preserve failures")
+        XCTAssertFalse(download.exists, "TC-REV-38 clears all terminal records, including failures")
         XCTAssertFalse(app.windows.buttons["清空记录"].firstMatch.exists)
-        capture("transfer-clear-preserves-failure")
+        capture("transfer-clear-terminal-records")
     }
 
     func testTransferCancelAndClearPreservesActiveTask() {
@@ -1678,7 +1696,9 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(app.sheets.firstMatch.exists)
         let save = app.windows.buttons["保存 (⌘S)"].firstMatch
         save.click()
-        XCTAssertTrue(app.activityIndicators["保存 (⌘S)"].firstMatch.waitForExistence(timeout: 5))
+        let saving = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "enabled == false AND value == %@", "保存中"), object: save)
+        XCTAssertEqual(XCTWaiter.wait(for: [saving], timeout: 5), .completed)
         let finished = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: save)
         XCTAssertEqual(XCTWaiter.wait(for: [finished], timeout: 10), .completed)
         XCTAssertTrue(staticText("已保存并上传至服务器", comparison: "CONTAINS").waitForExistence(timeout: 5))
@@ -1771,8 +1791,9 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
         editor.typeText("\nfirst_revision=true")
         let save = app.windows.buttons["保存 (⌘S)"].firstMatch
         save.click()
-        XCTAssertTrue(app.activityIndicators["保存 (⌘S)"].firstMatch.waitForExistence(timeout: 5))
-        XCTAssertFalse(app.activityIndicators["保存 (⌘S)"].firstMatch.isEnabled)
+        let saving = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "enabled == false AND value == %@", "保存中"), object: save)
+        XCTAssertEqual(XCTWaiter.wait(for: [saving], timeout: 5), .completed)
         editor.click()
         editor.typeText("\nsecond_revision=true")
         let pending = staticText("仍有新更改待保存", comparison: "CONTAINS")
@@ -1950,21 +1971,21 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
                 XCTAssertTrue(staticText("正在连接，等待监控数据…").exists)
             case "connecting-history":
                 XCTAssertTrue(staticText("正在连接，等待新监控数据").exists)
-                XCTAssertTrue(staticText("CPU 与内存历史 (%)").exists)
+                XCTAssertTrue(staticText("CPU / 内存 / 交换 历史 (%)").exists)
             case "disconnected-history":
                 XCTAssertTrue(staticText("连接已中断，以下为最后一次采样").exists)
                 XCTAssertTrue(staticText("CPU").exists)
-                XCTAssertTrue(staticText("CPU 与内存历史 (%)").exists)
+                XCTAssertTrue(staticText("CPU / 内存 / 交换 历史 (%)").exists)
             case "stale":
                 XCTAssertTrue(staticText("数据已过期", comparison: "CONTAINS").exists)
-                XCTAssertTrue(staticText("CPU 与内存历史 (%)").exists)
+                XCTAssertTrue(staticText("CPU / 内存 / 交换 历史 (%)").exists)
             case "waiting":
                 XCTAssertTrue(staticText("等待监控数据…").exists)
             case "disabled", "disabled-history":
                 XCTAssertTrue(staticText("监控已关闭，可在会话设置中开启").exists)
             default:
                 XCTAssertTrue(staticText("CPU").exists)
-                XCTAssertTrue(staticText("CPU 与内存历史 (%)").exists)
+                XCTAssertTrue(staticText("CPU / 内存 / 交换 历史 (%)").exists)
             }
             capture("metrics-" + state + "-detail")
             app.typeKey(.escape, modifierFlags: [])
@@ -2009,10 +2030,10 @@ final class ApexTermUITests: XCTestCase, @unchecked Sendable {
                     let detail = app.staticTexts["metrics.detail.title"]
                     XCTAssertTrue(detail.waitForExistence(timeout: 3))
                     XCTAssertTrue(detail.isHittable)
-                    for label in ["CPU", "内存", "磁盘", "网络"] {
+                    for label in ["CPU", "内存", "磁盘", "网络实时吞吐"] {
                         XCTAssertTrue(staticText(label).exists, "Missing monitoring detail: " + label)
                     }
-                    XCTAssertTrue(staticText("CPU 与内存历史 (%)").isHittable,
+                    XCTAssertTrue(staticText("CPU / 内存 / 交换 历史 (%)").isHittable,
                                   "Monitoring history must be visible: " + theme)
                     capture("\(theme)-metrics-detail")
                     app.typeKey(.escape, modifierFlags: [])

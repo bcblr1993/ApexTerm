@@ -43,6 +43,11 @@ struct ThemeVerificationApp: App {
         if testRun != nil {
             precondition(bundleID.hasPrefix("com.apexterm.qa."), "Only isolated QA applications may reset test settings")
             AppSettings.shared.resetToDefaults()
+            // Manual disconnect/reconnect must remain observable through the AX round trip.
+            AppSettings.shared.isAutoReconnectEnabled = false
+            if environment["APEX_QA_HIDE_DOTFILES"] == "1" {
+                AppSettings.shared.showHiddenFiles = false
+            }
             UserDefaults.standard.set(true, forKey: "workspace.filesVisible")
             UserDefaults.standard.set(0.70, forKey: "workspace.filesSplitRatio")
         }

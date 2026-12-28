@@ -2,6 +2,29 @@
 
 本项目的版本记录严格遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 与 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/) 规范。
 
+## [v2.2.0] - 2026-12-28 (Build 2026122804)
+
+### ✨ 新增特性 (Features)
+- **纯原生自托管 Bitwarden / Vaultwarden 端到端加密同步 (`BitwardenCrypto`, `BitwardenSyncBackend`, `CloudSyncSettingsView`)**：
+  - 零外部依赖（无需安装 `bw` CLI），内置纯 Swift **PBKDF2-HMAC-SHA256**、**RFC 9106 Argon2id**、**HKDF-Expand-SHA256** 与 **Encrypt-then-MAC AES-256-CBC + HMAC-SHA256** 加密引擎；
+  - 原生直连自托管 Vaultwarden / Bitwarden Self-Hosted（支持自定义端口与反向代理子路径）及 Bitwarden 官方美区/欧区，支持**个人 API Key（推荐，免 2FA，主密码仅在本地解密绝不上传）**与**邮箱 + 主密码（支持内存级 TOTP 动态码）**两种认证方式；
+  - 自动创建文件夹与安全笔记、复用条目防重复、超过 64KB 自动 zlib 压缩、HTTP 401 令牌自动刷新重试及损坏数据加密备份。
+- **可选端到端加密同步 SSH 密码与密钥保险库 (`iCloudSyncManager`, `BitwardenSyncBackend`)**：
+  - 新增「同时端到端加密同步 SSH 密码与密钥保险库」独立 opt-in 开关（默认关闭），开启后将 SSH 会话登录密码、私钥/证书口令及 `SSHKeyVaultManager` 私钥分别加密存入 Bitwarden 独立条目，新设备同步自动安全还原至本机钥匙串与密钥保险库；
+  - 严格跨源安全隔离：明文密码与私钥绝不写入 `iCloudSyncPayload`，即使同时启用 iCloud / SFTP / GitHub / WebDAV 也零泄漏。
+
+### 🐞 问题修复 (Bug Fixes)
+- **修复性能监控面板已钉住时再次点击顶部胶囊误取消钉住 (`WorkspaceSupportingViews`, `MetricCapsuleView`)**：
+  - 右侧性能监控面板处于钉住状态时，点击顶部工具栏监控胶囊不再取消钉住或收起面板；取消钉住或关闭仅通过右侧面板右上角的 `📌` / `×` 按钮控制，彻底避免误触。
+- **修复性能监控历史折线图 X 轴时间刻度重叠 (`MetricCapsuleView`)**：
+  - 新增 `MetricDetailView.chartXAxisTimestamps(for:)`，按采样跨度生成 2 或 3 个等距不重叠时间戳，消除窄停靠面板下相邻时间标签互相遮挡的问题。
+
+### ⚡️ 体验优化 (Improvements)
+- **五源同步设置页单行对齐 (`CloudSyncSettingsView`)**：分段同步源切换栏精简为 `iCloud | SFTP | GitHub | WebDAV | Bitwarden` 单行均衡排布，并内置「自建 Vaultwarden / 美区 / 欧区」快捷地址模板。
+
+### 🧪 质量门禁与性能对比 (Verification & Benchmarks)
+- **新增 Bitwarden 端到端加密同步 TDD 套件 (`BitwardenSyncTests`, `TC-BW-01 ~ 10`, 纳入 `RG-19`)**：含 RFC 9106 Section 5.3 Argon2id 官方向量逐字节校验、加密篡改拒收、双机脱敏/含凭据双向同步、跨源防泄漏与 401 刷新重试；全量 XCTest 全部通过，Swift 6 严格并发模式 **0 警告**，8 大 Release 性能基准全部通过。
+
 ## [v2.1.0] - 2026-12-28 (Build 2026122803)
 
 ### ✨ 新增特性 (Features)

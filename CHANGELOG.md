@@ -2,6 +2,27 @@
 
 本项目的版本记录严格遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 与 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/) 规范。
 
+## [v2.0.1] - 2026-12-28 (Build 2026122801)
+
+### ⚡️ 体验优化 (Improvements)
+- **侧边栏视觉精简与分栏宽度约束 (`SidebarView`, `ApexTermApp`, `ApexStyle`)**：
+  - 将 `NavigationSplitView` 侧边栏由 `.frame(...)` 改为原生 `.navigationSplitViewColumnWidth(min: 200, ideal: 252, max: 300)`，彻底消除侧边栏被过度拖宽后内容居中、左右大片留白的问题；
+  - 顶栏收拢为紧凑单行标题与操作图标区（快速直连 `⚡` 改为按需展开、更多操作 `⋯` 与新建 `+`），下方为全宽搜索框与原生质感分段筛选条，并去掉分组标题上过于突兀的高饱和蓝图标，整体更克制、清爽。
+- **多源云端同步设置页重构 (`CloudSyncSettingsView`, `ApexStyle`)**：
+  - 新增 `ApexFormFieldRow` 统一两栏对齐组件，将 iCloud Drive、自定义 SFTP、GitHub 仓库与 WebDAV / 私有云四套表单重构为原生分组行布局；
+  - 统一 `104pt` 固定左列标签、左对齐圆角输入框，分段切换条与下方表单左右边缘齐平；使用 `Text(verbatim:)` 消除 GitHub / WebDAV 占位示例 URL 自动变蓝链与长标签折行问题。
+- **「导入 SSH 密钥」「新建/编辑 SSH 会话」与「关于 AetherTerm」弹窗全面精修 (`SSHKeyVaultSettingsView`, `SessionEditModal`, `AboutView`, `ApexStyle`)**：
+  - 将「导入 SSH 密钥到安全保险库」重构为独立 `SSHKeyImportSheetView` 全宽纵向堆叠表单，彻底消除原两栏 `Form` 的左侧大片留白与「公钥内容」重复标签；
+  - 为 `SessionEditModal` 全部输入字段统一采用左对齐圆角输入框并将主机地址与端口同行紧凑排布；优化 `ApexActionButton` 禁用态高对比度可读性；
+  - 「关于 AetherTerm」改为居中平衡排版，4 枚特性胶囊严格单行等高（修复 `Native SSH / SFTP` 折成两行），移除与右上角 `×` 重复的底部关闭按钮。
+
+### 🐞 问题修复 (Bug Fixes)
+- **修复侧边栏「会话列表」分组头鼠标悬停时图标左右漂移 (`SidebarView`)**：为「本地环境」与「会话列表」两个 `Section` 添加 `.collapsible(false)`，禁用 macOS 侧边栏默认仅悬停出现的右侧折叠箭头（`v`），使右侧展开/折叠与分组管理图标位置完全固定并与下方计数胶囊对齐。
+- **修复「SFTP 传输」与「操作习惯」设置页步进器数值悬空错位 (`SettingsView`, `ApexStyle`)**：新增 `ApexStepperRow` 组件，修复「最大并发文件传输数」「回滚缓冲区大小」「单文件自动切分上限」数值孤立在行中、与右侧步进箭头脱节的问题。
+
+### 🧪 质量门禁与性能对比 (Verification & Benchmarks)
+- **新增 UI 排版与布局回归测试 (`UILayoutPolishRegressionTests`, `TC-UI-POLISH-01 ~ 06`)**：全量 XCTest **1,117 项**（`ApexSSHTests` 919 项 + `ApexCoreTests` 198 项，**0 失败**），Swift 6 严格并发模式 **0 警告**，8 大 Release 性能基准全部通过。
+
 ## [v2.0.0] - 2026-12-27 (Build 2026122705)
 
 ### ✨ 架构级渲染与交互全面重构 (Major Architecture Overhaul)

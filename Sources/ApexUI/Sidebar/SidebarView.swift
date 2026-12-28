@@ -279,6 +279,7 @@ public struct SidebarView: View {
                     .foregroundStyle(ApexStyle.primary)
 
                 Text("\(store.sessions.count)")
+                    .accessibilityLabel("\(store.sessions.count) 台主机")
                     .font(.system(size: 10.5, weight: .medium).monospacedDigit())
                     .foregroundStyle(ApexStyle.secondary)
                     .padding(.horizontal, 6)

@@ -209,15 +209,13 @@ public struct CloudSyncSettingsContent: View {
                     }
 
                     if let feedback = feedbackBanner {
-                        HStack(spacing: 6) {
-                            Image(systemName: feedback.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(feedback.isError ? ApexStyle.error : ApexStyle.success)
-                            Text(feedback.text)
-                                .font(.caption)
-                                .foregroundStyle(feedback.isError ? ApexStyle.error : ApexStyle.primary)
-                        }
+                        Label(feedback.text, systemImage: feedback.isError ? "exclamationmark.triangle" : "checkmark.circle")
+                            .font(ApexStyle.captionFont)
+                            .foregroundStyle(feedback.isError ? ApexStyle.error : ApexStyle.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
+
+                    Divider()
 
                     HStack(spacing: ApexStyle.s2) {
                         ApexActionButton(
@@ -230,7 +228,7 @@ public struct CloudSyncSettingsContent: View {
                         ) {
                             runSync(strategy: nil)
                         }
-                        .disabled(isSyncingAction || !draftConfig.hasAnyActiveSource)
+                        .disabled(isSyncingAction || isTestingConnection || !draftConfig.hasAnyActiveSource)
 
                         ApexActionButton(
                             "测试连接",
@@ -243,36 +241,24 @@ public struct CloudSyncSettingsContent: View {
                         }
                         .disabled(isTestingConnection || isSyncingAction)
 
-                        ApexActionButton(
-                            "强制上传",
-                            icon: "arrow.up.circle",
-                            tint: ApexStyle.warning,
-                            size: .small
-                        ) {
-                            pendingForceSyncAction = .overwriteCloud
-                        }
-                        .disabled(isSyncingAction || !draftConfig.hasAnyActiveSource)
+                        Spacer(minLength: 0)
 
-                        ApexActionButton(
-                            "强制下载",
-                            icon: "arrow.down.circle",
-                            tint: ApexStyle.error,
-                            size: .small
-                        ) {
-                            pendingForceSyncAction = .overwriteLocal
+                        Menu {
+                            Button("冲突对比…") {
+                                showingSyncDiffSheet = true
+                                loadSyncDiff()
+                            }
+                            Divider()
+                            Button("强制上传…") { pendingForceSyncAction = .overwriteCloud }
+                                .disabled(!draftConfig.hasAnyActiveSource)
+                            Button("强制下载…") { pendingForceSyncAction = .overwriteLocal }
+                                .disabled(!draftConfig.hasAnyActiveSource)
+                        } label: {
+                            Text("更多操作")
                         }
-                        .disabled(isSyncingAction || !draftConfig.hasAnyActiveSource)
-
-                        ApexActionButton(
-                            "冲突对比...",
-                            icon: "arrow.left.arrow.right",
-                            tint: ApexStyle.secondary,
-                            size: .small
-                        ) {
-                            showingSyncDiffSheet = true
-                            loadSyncDiff()
-                        }
-                        .disabled(isSyncingAction)
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .disabled(isSyncingAction || isTestingConnection)
                     }
                 }
                 .padding(.vertical, 4)
@@ -1050,80 +1036,71 @@ public struct CloudSyncSettingsContent: View {
     // MARK: - Status & Feedback Subviews
 
     private var statusSummaryBar: some View {
-        HStack(spacing: 8) {
-            if case .syncing = syncManager.syncStatus {
-                ApexMiniSpinner(size: 10, lineWidth: 1.5, tint: ApexStyle.accent)
-            } else {
-                Circle()
-                    .fill(statusIndicatorColor)
-                    .frame(width: 8, height: 8)
-            }
+        HStack(alignment: .top, spacing: ApexStyle.s3) {
+            Image(systemName: statusSymbol)
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(statusIndicatorColor)
+                .frame(width: 32, height: 32)
+                .background(statusIndicatorColor.opacity(0.10), in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: ApexStyle.s1) {
                 Text(statusDescription)
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(ApexStyle.headlineFont)
                     .foregroundStyle(ApexStyle.primary)
-                if let summary = syncManager.lastSyncSummary {
-                    Text("\(syncManager.activeSourceDisplayName) · \(summary)")
-                        .font(.system(size: 10.5))
+                if draftConfig.hasAnyActiveSource, case .error(let message) = syncManager.syncStatus {
+                    Text(verbatim: message)
+                        .font(ApexStyle.captionFont)
+                        .foregroundStyle(ApexStyle.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if let summary = syncManager.lastSyncSummary {
+                    Text(verbatim: summary)
+                        .font(ApexStyle.captionFont)
+                        .foregroundStyle(ApexStyle.secondary)
+                }
+                if let date = syncManager.lastSyncDate {
+                    Text("上次同步  \(Self.dateFormatter.string(from: date))")
+                        .font(ApexStyle.captionFont)
+                        .monospacedDigit()
                         .foregroundStyle(ApexStyle.secondary)
                 }
             }
-
-            Spacer()
-
-            if let date = syncManager.lastSyncDate {
-                Text("上次同步: \(Self.dateFormatter.string(from: date))")
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(ApexStyle.secondary)
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius))
-        .overlay(
-            RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
-                .stroke(ApexStyle.border.opacity(0.6), lineWidth: 0.75)
-        )
+    }
+
+    private var statusSymbol: String {
+        guard draftConfig.hasAnyActiveSource else { return "icloud.slash" }
+        switch syncManager.syncStatus {
+        case .idle: return "icloud"
+        case .syncing: return "arrow.triangle.2.circlepath"
+        case .success: return "checkmark.icloud"
+        case .unavailable, .error: return "exclamationmark.icloud"
+        }
     }
 
     private func connectionTestResultBanner(_ result: SyncConnectionTestResult) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: result.isSuccess ? "checkmark.circle.fill" : "xmark.octagon.fill")
-                .font(.system(size: 12))
+        HStack(alignment: .firstTextBaseline, spacing: ApexStyle.s3) {
+            Image(systemName: result.isSuccess ? "checkmark.circle.fill" : "xmark.circle.fill")
                 .foregroundStyle(result.isSuccess ? ApexStyle.success : ApexStyle.error)
-                .padding(.top, 1)
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(result.message)
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(result.isSuccess ? ApexStyle.success : ApexStyle.error)
-                    if let latency = result.latencyMs {
-                        Text("\(latency) ms")
-                            .font(.system(size: 10, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(ApexStyle.secondary)
-                    }
-                }
+                .frame(width: 32)
+            VStack(alignment: .leading, spacing: ApexStyle.s1) {
+                Text(verbatim: result.message)
+                    .foregroundStyle(ApexStyle.primary)
                 if let detail = result.detail, !detail.isEmpty {
-                    Text(detail)
-                        .font(.caption)
-                        .foregroundStyle(ApexStyle.secondary)
+                    Text(verbatim: detail).foregroundStyle(ApexStyle.secondary)
                 }
             }
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            if let latency = result.latencyMs {
+                Text("\(latency) ms")
+                    .monospacedDigit()
+                    .foregroundStyle(ApexStyle.secondary)
+                    .fixedSize()
+            }
         }
-        .padding(ApexStyle.s2)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            (result.isSuccess ? ApexStyle.success : ApexStyle.error).opacity(0.08),
-            in: RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: ApexStyle.controlRadius)
-                .stroke((result.isSuccess ? ApexStyle.success : ApexStyle.error).opacity(0.3), lineWidth: 0.75)
-        )
+        .font(ApexStyle.captionFont)
     }
 
     private var statusIndicatorColor: Color {
@@ -1155,8 +1132,8 @@ public struct CloudSyncSettingsContent: View {
             return "同步成功 · 当前管理 \(count) 个会话配置"
         case .unavailable(let reason):
             return reason
-        case .error(let msg):
-            return "同步异常：\(msg)"
+        case .error:
+            return "同步失败"
         }
     }
 
@@ -1230,22 +1207,23 @@ public struct CloudSyncSettingsContent: View {
     private func runSync(strategy: iCloudConflictStrategy?) {
         applyDraftConfiguration()
         isSyncingAction = true
+        connectionTestResult = nil
         feedbackBanner = nil
         Task {
             do {
-                let res: iCloudSyncResult
                 if let strategy {
-                    res = try await syncManager.syncNow(withTemporaryStrategy: strategy)
+                    _ = try await syncManager.syncNow(withTemporaryStrategy: strategy)
                 } else {
-                    res = try await syncManager.syncNow()
+                    _ = try await syncManager.syncNow()
                 }
                 await MainActor.run {
                     isSyncingAction = false
-                    feedbackBanner = (false, res.message)
                 }
             } catch {
                 await MainActor.run {
                     isSyncingAction = false
+                    if case .error = syncManager.syncStatus { return }
+                    if case .unavailable = syncManager.syncStatus { return }
                     feedbackBanner = (true, error.localizedDescription)
                 }
             }

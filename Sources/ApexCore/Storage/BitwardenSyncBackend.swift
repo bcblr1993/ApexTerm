@@ -46,6 +46,8 @@ public enum BitwardenSyncError: LocalizedError, Equatable, Sendable {
             return "Bitwarden 身份认证失败：\(detail)"
         case .masterPasswordDecryptFailed:
             return "无法解密 Bitwarden 保险库密钥，请检查账号邮箱与主密码是否正确"
+        case .httpError(400, let detail) where detail.localizedCaseInsensitiveContains("Notes exceeds the maximum encrypted value length"):
+            return "加密备注超过了 Bitwarden 的长度限制。请确认所有设备都已更新，再重新同步。"
         case .httpError(let status, let detail):
             return "Bitwarden 服务器返回错误 (HTTP \(status))：\(detail)"
         case .invalidResponse(let detail):
@@ -164,7 +166,10 @@ public struct BitwardenCredentialSyncOutcome: Equatable, Sendable {
 /// requiring zero external CLI dependencies (`bw` not required).
 public final class BitwardenSyncBackend: CloudStorageBackend, @unchecked Sendable {
     public static let zlibPayloadPrefix = "AETHER_BW_ZLIB_V1:"
-    public static let compressionThresholdBytes = 64 * 1024
+    // Type 2 EncString adds 72 ASCII characters plus base64 of PKCS#7 padded AES blocks.
+    // 7,439 bytes round up to 7,440 and fit within the 10,000 character Notes limit.
+    public static let compressionThresholdBytes = 7_439
+    private static let chunkPrefix = "AETHER_BW_PARTS_V1:"
     /// Required by Vaultwarden 1.37+ / 1.38+ and Bitwarden 2026+ servers to prevent encryption version errors.
     public static let clientNameHeaderValue = "cli"
     public static let clientVersionHeaderValue = "2026.7.0"
@@ -371,6 +376,49 @@ public final class BitwardenSyncBackend: CloudStorageBackend, @unchecked Sendabl
         return Data(note.utf8)
     }
 
+    // Keep the manifest and hidden fields in a single cipher so a failed PUT never
+    // leaves a partially updated vault. Bind every authenticated value to its write and index.
+    private static func sealNote(_ text: String, key: BitwardenSymmetricKey) throws
+        -> (notes: String, fields: [[String: Any]]) {
+        if text.utf8.count <= compressionThresholdBytes && !text.hasPrefix(chunkPrefix) {
+            return (try BitwardenCrypto.encryptString(text, key: key), [])
+        }
+        let id = UUID().uuidString
+        let bytes = Data(text.utf8)
+        let size = 2_600 // base64 plus the encrypted header stays below 5,000 characters
+        var fields: [[String: Any]] = []
+        for start in stride(from: 0, to: bytes.count, by: size) {
+            let index = fields.count
+            let part = bytes[start..<min(start + size, bytes.count)].base64EncodedString()
+            let name = try BitwardenCrypto.encryptString("AetherTerm.part.\(index)", key: key)
+            let value = try BitwardenCrypto.encryptString("\(id):\(index):\(part)", key: key)
+            fields.append(["type": 1, "name": name, "value": value])
+        }
+        let manifest = chunkPrefix + id + ":" + String(fields.count)
+        return (try BitwardenCrypto.encryptString(manifest, key: key), fields)
+    }
+
+    private func openNote(_ encrypted: String, fields: [RawField]?, key: BitwardenSymmetricKey) throws -> String {
+        let text = try BitwardenCrypto.decryptString(encrypted, key: key)
+        guard text.hasPrefix(Self.chunkPrefix) else { return text }
+        let header = text.dropFirst(Self.chunkPrefix.count).split(separator: ":", omittingEmptySubsequences: false)
+        let invalid = BitwardenSyncError.invalidResponse("安全笔记的加密分片缺失或损坏，请检查保险库的版本历史。")
+        guard header.count == 2, UUID(uuidString: String(header[0])) != nil,
+              let count = Int(header[1]), count > 0, let fields, count <= fields.count else { throw invalid }
+        let values = decryptFields(fields, key: key)
+        var bytes = Data()
+        for index in 0..<count {
+            let prefix = "\(header[0]):\(index):"
+            guard let value = values["AetherTerm.part.\(index)"], value.hasPrefix(prefix),
+                  let part = Data(base64Encoded: String(value.dropFirst(prefix.count))), !part.isEmpty else {
+                throw invalid
+            }
+            bytes.append(part)
+        }
+        guard let result = String(data: bytes, encoding: .utf8) else { throw invalid }
+        return result
+    }
+
     // MARK: - CloudStorageBackend Conformance
 
     public func isCloudAvailable() -> Bool {
@@ -454,7 +502,7 @@ public final class BitwardenSyncBackend: CloudStorageBackend, @unchecked Sendabl
         let itemKey = match.itemKey
         let noteText: String
         if let encNotes = match.cipher.notes, !encNotes.isEmpty {
-            noteText = try BitwardenCrypto.decryptString(encNotes, key: itemKey)
+            noteText = try openNote(encNotes, fields: match.cipher.fields, key: itemKey)
         } else {
             return nil
         }
@@ -540,12 +588,13 @@ public final class BitwardenSyncBackend: CloudStorageBackend, @unchecked Sendabl
         let encryptionKey = itemKeyOpt ?? activeUserKey
 
         let encryptedName = try BitwardenCrypto.encryptString(targetName, key: encryptionKey)
-        let encryptedNotes = try BitwardenCrypto.encryptString(noteBody, key: encryptionKey)
+        let sealed = try Self.sealNote(noteBody, key: encryptionKey)
 
         var payload: [String: Any] = [
             "type": 2,
             "name": encryptedName,
-            "notes": encryptedNotes,
+            "notes": sealed.notes,
+            "fields": sealed.fields,
             "favorite": favorite,
             "reprompt": reprompt,
             "secureNote": ["type": 0]
@@ -600,14 +649,15 @@ public final class BitwardenSyncBackend: CloudStorageBackend, @unchecked Sendabl
         let backupText = String(data: rawData, encoding: .utf8) ?? rawData.base64EncodedString()
 
         guard let encName = try? BitwardenCrypto.encryptString(backupName, key: userKey),
-              let encNotes = try? BitwardenCrypto.encryptString(backupText, key: userKey) else {
+              let backup = try? Self.sealNote(backupText, key: userKey) else {
             return nil
         }
 
         var payload: [String: Any] = [
             "type": 2,
             "name": encName,
-            "notes": encNotes,
+            "notes": backup.notes,
+            "fields": backup.fields,
             "favorite": false,
             "reprompt": 0,
             "secureNote": ["type": 0]
@@ -737,7 +787,7 @@ public final class BitwardenSyncBackend: CloudStorageBackend, @unchecked Sendabl
                       let kidRaw = decryptedFields[Self.fieldKeyId],
                       let kid = UUID(uuidString: kidRaw),
                       let encNotes = cipher.notes,
-                      let privateKeyMaterial = try? BitwardenCrypto.decryptString(encNotes, key: itemKey),
+                      let privateKeyMaterial = try? openNote(encNotes, fields: cipher.fields, key: itemKey),
                       !privateKeyMaterial.isEmpty {
                 let rawName = (try? BitwardenCrypto.decryptString(cipher.name, key: itemKey)) ?? "Bitwarden SSH Key"
                 let cleanName = rawName.hasPrefix("[AetherTerm Key] ")
@@ -1355,7 +1405,7 @@ public final class BitwardenSyncBackend: CloudStorageBackend, @unchecked Sendabl
     ) async throws {
         let encKey = existing?.itemKey ?? userKey
         let encName = try BitwardenCrypto.encryptString("[AetherTerm Key] \(localKey.name)", key: encKey)
-        let encNotes = try BitwardenCrypto.encryptString(localKey.privateKeyMaterial, key: encKey)
+        let sealed = try Self.sealNote(localKey.privateKeyMaterial, key: encKey)
 
         var fields: [[String: Any]] = [
             [
@@ -1395,9 +1445,9 @@ public final class BitwardenSyncBackend: CloudStorageBackend, @unchecked Sendabl
         var body: [String: Any] = [
             "type": 2,
             "name": encName,
-            "notes": encNotes,
+            "notes": sealed.notes,
             "secureNote": ["type": 0],
-            "fields": fields,
+            "fields": fields + sealed.fields,
             "favorite": existing?.cipher.favorite ?? false,
             "reprompt": existing?.cipher.reprompt ?? 0
         ]

@@ -8,6 +8,29 @@ import XCTest
 
 @MainActor
 final class InterfaceConsistencyTests: XCTestCase {
+    func testSyncPanelSeparatesFailureFromConnectionAndOverwriteActions() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/ApexUI/Settings/CloudSyncSettingsView.swift")
+        let source = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertTrue(source.contains("同步失败"))
+        XCTAssertTrue(source.contains("更多操作"))
+        XCTAssertFalse(source.contains("同步异常："))
+        XCTAssertTrue(source.contains("if case .error = syncManager.syncStatus"))
+        XCTAssertTrue(source.contains("pendingForceSyncAction = .overwriteCloud"))
+        XCTAssertTrue(source.contains("pendingForceSyncAction = .overwriteLocal"))
+    }
+
+    func testSaveButtonExposesBusyStateWhileSpinnerIsDecorative() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/ApexUI/SFTP/QuickEditorView.swift")
+        let source = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertTrue(source.contains(#".accessibilityValue(isSaving ? "保存中" : "")"#))
+        XCTAssertTrue(source.contains("isLoading: isSaving"))
+        XCTAssertTrue(source.contains(".disabled(isSaving || isReloading)"))
+    }
+
     func testMissingUpdateVersionIsNotRenderedAsAnEmptyLabel() throws {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()

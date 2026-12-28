@@ -119,6 +119,14 @@ private final class MockVaultwardenServer: @unchecked Sendable {
         lock.withLock { requestLog }
     }
 
+    func dropLastChunk() {
+        lock.withLock {
+            guard var fields = ciphers.first?["fields"] as? [[String: Any]], !fields.isEmpty else { return }
+            fields.removeLast()
+            ciphers[0]["fields"] = fields
+        }
+    }
+
     func insertPreexistingCipher(_ cipher: [String: Any]) {
         lock.withLock { ciphers.append(cipher) }
     }
@@ -224,6 +232,18 @@ private final class MockVaultwardenServer: @unchecked Sendable {
             ]
             lock.withLock { folders.append(created) }
             return jsonResponse(200, created)
+        }
+
+        if ["POST", "PUT"].contains(method), path.contains("/api/ciphers"),
+           let bodyData, let request = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any] {
+            if let notes = request["notes"] as? String, notes.count > 10_000 {
+                return jsonResponse(400, ["message": "The field Notes exceeds the maximum encrypted value length of 10000 characters."])
+            }
+            for field in request["fields"] as? [[String: Any]] ?? [] {
+                if (field["value"] as? String ?? "").count > 5_000 {
+                    return jsonResponse(400, ["message": "Encrypted field too long"])
+                }
+            }
         }
 
         if method == "POST" && path.hasSuffix("/api/ciphers") {
@@ -580,6 +600,34 @@ final class BitwardenSyncTests: XCTestCase {
         )
         let readBack = try await readerBackend.readPayloadDataAsync()
         XCTAssertEqual(readBack, largePayload)
+
+        for length in [7_439, 7_440, 10_001] {
+            let payload = Data(repeating: 65, count: length)
+            try await readerBackend.writePayloadDataAsync(payload)
+            let decoded = try await readerBackend.readPayloadDataAsync()
+            XCTAssertEqual(decoded, payload)
+        }
+        let sparse = Data((0..<1_200).map { _ in UUID().uuidString }.joined().utf8)
+        try await readerBackend.writePayloadDataAsync(sparse)
+        let reassembled = try await readerBackend.readPayloadDataAsync()
+        XCTAssertEqual(reassembled, sparse)
+        XCTAssertEqual(server.snapshotCiphers().count, 1)
+        let fields = try XCTUnwrap(server.snapshotCiphers().first?["fields"] as? [[String: Any]])
+        XCTAssertGreaterThan(fields.count, 1)
+        for field in fields {
+            XCTAssertTrue((field["value"] as? String)?.hasPrefix("2.") == true)
+            XCTAssertTrue((field["name"] as? String)?.hasPrefix("2.") == true)
+        }
+        server.dropLastChunk()
+        do {
+            _ = try await readerBackend.readPayloadDataAsync()
+            XCTFail("Missing encrypted field must reject the entire payload")
+        } catch BitwardenSyncError.invalidResponse { }
+        try await readerBackend.writePayloadDataAsync(smallPayload)
+        let restored = try await readerBackend.readPayloadDataAsync()
+        XCTAssertEqual(restored, smallPayload)
+        XCTAssertTrue((server.snapshotCiphers().first?["fields"] as? [Any] ?? []).isEmpty)
+
     }
 
     // TC-BW-05: Argon2id Master Password Login, 2FA TOTP Enforcement & Wrong Master Password Rejection
@@ -647,6 +695,9 @@ final class BitwardenSyncTests: XCTestCase {
 
     // TC-BW-06: Connection Test Diagnostics & Corrupted Payload Encrypted Backup
     func testTC_BW_06_ConnectionTestAndCorruptedBackupCipher() async throws {
+        let sizeError = BitwardenSyncError.httpError(400, "The field Notes exceeds the maximum encrypted value length of 10000 characters.")
+        XCTAssertTrue(sizeError.localizedDescription.contains("加密备注"))
+        XCTAssertTrue(BitwardenSyncError.httpError(400, "Other error").localizedDescription.contains("Other error"))
         let host = "bw-tc06-\(UUID().uuidString.lowercased()).test"
         let server = try MockVaultwardenServer(email: "diag@example.com", masterPassword: "diag-password")
         BitwardenMockURLProtocol.register(server: server, forHost: host)

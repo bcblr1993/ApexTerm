@@ -564,6 +564,7 @@ public struct QuickEditorView: View {
                     action: saveChanges
                 )
                 .fixedSize(horizontal: true, vertical: false)
+                .accessibilityValue(isSaving ? "保存中" : "")
                 .keyboardShortcut("s", modifiers: .command)
                 .disabled(isSaving || isReloading)
             }

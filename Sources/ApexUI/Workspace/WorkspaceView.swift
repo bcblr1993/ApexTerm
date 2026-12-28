@@ -343,144 +343,161 @@ public struct WorkspaceView: View {
         )
     }
 
+    // These concrete opaque view boundaries keep the hosted Swift compiler from
+    // type-checking the tab strip, drag preview and workspace as one expression.
+    private func workspaceTabDragPreview(for tab: TerminalTabItem) -> some View {
+        Text(tab.displayTitle)
+            .font(.system(size: 12, weight: .semibold))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: 7))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke(ApexStyle.accent.opacity(0.6), lineWidth: 1)
+            )
+            .onAppear {
+                draggedTabID = tab.id
+            }
+            .onDisappear {
+                if draggedTabID == tab.id {
+                    draggedTabID = nil
+                    dropTargetTabID = nil
+                }
+            }
+    }
+
+    private func workspaceTabButton(for tab: TerminalTabItem) -> some View {
+        TabButton(
+            tab: tab,
+            isSelected: tab.id == currentTab?.id,
+            onSelect: { selectedTabId = tab.id },
+            onClose: { closeTab(tab) },
+            onDuplicate: { duplicateTab(tab) },
+            onRename: {
+                tabToRename = tab
+                tabRenameText = tab.customTitle ?? tab.session.name
+                isShowingTabRenameAlert = true
+            },
+            onReconnect: {
+                tab.reconnectAll()
+            },
+            onSplitVertical: { tab.split(mode: .vertical) },
+            onSplitHorizontal: { tab.split(mode: .horizontal) },
+            canCloseLeft: Self.hasTabsToTheLeft(of: tab.id, in: activeTabs),
+            canCloseRight: Self.hasTabsToTheRight(of: tab.id, in: activeTabs),
+            canCloseOthers: activeTabs.count > 1,
+            onCloseLeft: { closeTabsToTheLeft(tab) },
+            onCloseOthers: { closeOtherTabs(tab) },
+            onCloseRight: { closeTabsToTheRight(tab) },
+            onCloseAll: { closeAllTabs() },
+            isDropTarget: dropTargetTabID == tab.id && draggedTabID != tab.id
+        )
+        .id(tab.id)
+        .draggable(tab.id.uuidString) {
+            workspaceTabDragPreview(for: tab)
+        }
+        .dropDestination(for: String.self) { items, _ in
+            defer {
+                draggedTabID = nil
+                dropTargetTabID = nil
+            }
+            guard let rawID = items.first,
+                  let sourceID = UUID(uuidString: rawID),
+                  sourceID != tab.id else {
+                return false
+            }
+            withAnimation(ApexStyle.springSnappy) {
+                _ = Self.moveTab(fromID: sourceID, toID: tab.id, in: &activeTabs)
+            }
+            return true
+        } isTargeted: { targeted in
+            if targeted {
+                dropTargetTabID = tab.id
+            } else if dropTargetTabID == tab.id {
+                dropTargetTabID = nil
+            }
+        }
+    }
+
+    private var workspaceAddTabButton: some View {
+        ApexIconButton(
+            icon: "plus",
+            label: "复制当前会话 / 新建标签页 (⌘T)",
+            size: 26,
+            iconSize: 11
+        ) {
+            if let cur = currentTab {
+                duplicateTab(cur)
+            } else if let first = store.sessions.first {
+                let client = SSHClientFactory.makeClient(for: first)
+                let newTab = TerminalTabItem(session: first, sshClient: client)
+                activeTabs.append(newTab)
+                selectedTabId = newTab.id
+                newTab.connect()
+            } else {
+                openLocalTerminal()
+            }
+        }
+    }
+
+    private var workspaceTabBar: some View {
+        HStack(spacing: 8) {
+            ScrollViewReader { tabProxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(activeTabs) { tab in
+                            workspaceTabButton(for: tab)
+                        }
+
+                        workspaceAddTabButton
+
+                        // Dedicated Local Terminal button
+                        ApexIconButton(
+                            icon: "laptopcomputer",
+                            label: "新建本地终端 (⇧⌘T)",
+                            size: 26,
+                            iconSize: 11
+                        ) {
+                            openLocalTerminal()
+                        }
+                    }
+                    .padding(.horizontal, ApexStyle.s4)
+                    .padding(.vertical, 4)
+                }
+                .onChange(of: currentTab?.id) { _, newId in
+                    guard let newId else { return }
+                    withAnimation(ApexStyle.springSnappy) {
+                        tabProxy.scrollTo(newId, anchor: .center)
+                    }
+                }
+            }
+
+            if let tab = currentTab,
+               let rawNotes = resolvedSession(for: tab).notes?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawNotes.isEmpty {
+                SessionNotesPopoverButton(
+                    sessionName: resolvedSession(for: tab).name,
+                    notes: rawNotes,
+                    compact: false
+                )
+                .padding(.trailing, activeTabs.count > 1 ? 0 : ApexStyle.s4)
+            }
+
+            if activeTabs.count > 1 {
+                broadcastBarTogglePill
+                    .padding(.trailing, ApexStyle.s4)
+            }
+        }
+        .frame(height: 38)
+        .background(ApexStyle.subtleSurface.opacity(0.55))
+        .overlay(alignment: .bottom) { Divider() }
+    }
+
     private var workspaceBaseView: some View {
         VStack(spacing: 0) {
 
             if !activeTabs.isEmpty {
-                HStack(spacing: 8) {
-                    ScrollViewReader { tabProxy in
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 4) {
-                                ForEach(activeTabs) { tab in
-                                    TabButton(
-                                        tab: tab,
-                                        isSelected: tab.id == currentTab?.id,
-                                        onSelect: { selectedTabId = tab.id },
-                                        onClose: { closeTab(tab) },
-                                        onDuplicate: { duplicateTab(tab) },
-                                        onRename: {
-                                            tabToRename = tab
-                                            tabRenameText = tab.customTitle ?? tab.session.name
-                                            isShowingTabRenameAlert = true
-                                        },
-                                        onReconnect: {
-                                            tab.reconnectAll()
-                                        },
-                                        onSplitVertical: { tab.split(mode: .vertical) },
-                                        onSplitHorizontal: { tab.split(mode: .horizontal) },
-                                        canCloseLeft: Self.hasTabsToTheLeft(of: tab.id, in: activeTabs),
-                                        canCloseRight: Self.hasTabsToTheRight(of: tab.id, in: activeTabs),
-                                        canCloseOthers: activeTabs.count > 1,
-                                        onCloseLeft: { closeTabsToTheLeft(tab) },
-                                        onCloseOthers: { closeOtherTabs(tab) },
-                                        onCloseRight: { closeTabsToTheRight(tab) },
-                                        onCloseAll: { closeAllTabs() },
-                                        isDropTarget: dropTargetTabID == tab.id && draggedTabID != tab.id
-                                    )
-                                    .id(tab.id)
-                                    .draggable(tab.id.uuidString) {
-                                        Text(tab.displayTitle)
-                                            .font(.system(size: 12, weight: .semibold))
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 5)
-                                            .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: 7))
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 7)
-                                                    .stroke(ApexStyle.accent.opacity(0.6), lineWidth: 1)
-                                            )
-                                            .onAppear {
-                                                draggedTabID = tab.id
-                                            }
-                                            .onDisappear {
-                                                if draggedTabID == tab.id {
-                                                    draggedTabID = nil
-                                                    dropTargetTabID = nil
-                                                }
-                                            }
-                                    }
-                                    .dropDestination(for: String.self) { items, _ in
-                                        defer {
-                                            draggedTabID = nil
-                                            dropTargetTabID = nil
-                                        }
-                                        guard let rawID = items.first,
-                                              let sourceID = UUID(uuidString: rawID),
-                                              sourceID != tab.id else {
-                                            return false
-                                        }
-                                        withAnimation(ApexStyle.springSnappy) {
-                                            _ = Self.moveTab(fromID: sourceID, toID: tab.id, in: &activeTabs)
-                                        }
-                                        return true
-                                    } isTargeted: { targeted in
-                                        if targeted {
-                                            dropTargetTabID = tab.id
-                                        } else if dropTargetTabID == tab.id {
-                                            dropTargetTabID = nil
-                                        }
-                                    }
-                                }
-                                
-                                // + Button to duplicate current session or open new tab
-                                ApexIconButton(
-                                    icon: "plus",
-                                    label: "复制当前会话 / 新建标签页 (⌘T)",
-                                    size: 26,
-                                    iconSize: 11
-                                ) {
-                                    if let cur = currentTab {
-                                        duplicateTab(cur)
-                                    } else if let first = store.sessions.first {
-                                        let client = SSHClientFactory.makeClient(for: first)
-                                        let newTab = TerminalTabItem(session: first, sshClient: client)
-                                        activeTabs.append(newTab)
-                                        selectedTabId = newTab.id
-                                        newTab.connect()
-                                    } else {
-                                        openLocalTerminal()
-                                    }
-                                }
-                                
-                                // Dedicated Local Terminal button
-                                ApexIconButton(
-                                    icon: "laptopcomputer",
-                                    label: "新建本地终端 (⇧⌘T)",
-                                    size: 26,
-                                    iconSize: 11
-                                ) {
-                                    openLocalTerminal()
-                                }
-                            }
-                            .padding(.horizontal, ApexStyle.s4)
-                            .padding(.vertical, 4)
-                        }
-                        .onChange(of: currentTab?.id) { _, newId in
-                            guard let newId else { return }
-                            withAnimation(ApexStyle.springSnappy) {
-                                tabProxy.scrollTo(newId, anchor: .center)
-                            }
-                        }
-                    }
-
-                    if let tab = currentTab,
-                       let rawNotes = resolvedSession(for: tab).notes?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !rawNotes.isEmpty {
-                        SessionNotesPopoverButton(
-                            sessionName: resolvedSession(for: tab).name,
-                            notes: rawNotes,
-                            compact: false
-                        )
-                        .padding(.trailing, activeTabs.count > 1 ? 0 : ApexStyle.s4)
-                    }
-
-                    if activeTabs.count > 1 {
-                        broadcastBarTogglePill
-                            .padding(.trailing, ApexStyle.s4)
-                    }
-                }
-                .frame(height: 38)
-                .background(ApexStyle.subtleSurface.opacity(0.55))
-                .overlay(alignment: .bottom) { Divider() }
+                workspaceTabBar
 
                 if activeTabs.count > 1 && isBroadcastBarVisible {
                     let targetItems = broadcastTargetItems

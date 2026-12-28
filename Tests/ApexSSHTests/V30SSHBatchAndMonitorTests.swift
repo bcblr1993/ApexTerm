@@ -325,7 +325,8 @@ final class V30SSHBatchAndMonitorTests: XCTestCase {
         10:15  up 3 days,  4:25, 2 users, load averages: 1.20 1.10 1.05
         """
         let macSnap = monitor.parseMacOSOutput(macRaw, prevNet: &net)
-        XCTAssertEqual(macSnap.uptimeSeconds, 3 * 86400 + 4 * 3600 + 25 * 60)
+        let expectedUptimeSeconds: UInt64 = 275_100 // 3d 4h 25m
+        XCTAssertEqual(macSnap.uptimeSeconds, expectedUptimeSeconds)
 
         let invalidUptimeRaw = """
         CPU usage: 5.0% user, 5.0% sys, 90.0% idle

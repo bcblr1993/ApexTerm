@@ -498,3 +498,8 @@
 4. **Bug 4: 中文字符和英文字符混排时，光标位置左右漂移**
    - **根本原因**：字体非等宽或东亚字符宽 (East Asian Width) 未计为双列宽 (2 columns)。
    - **防护手段**：严格使用 wcwidth 算法计算字符列宽，采用系统原生 SF Mono / Menlo 等宽字体渲染。
+
+## Hosted SwiftUI 编译回归（TC-CI-SWIFTUI-01/02）
+
+- TC-CI-SWIFTUI-01 (P0)：GitHub Actions macOS runner 执行原有 Debug/Release 编译与全量测试，不允许 SFTPView 或 WorkspaceView 类型检查超时；保留独立的 SFTP 搜索、生命周期、连接及通知观察表达式。
+- TC-CI-SWIFTUI-02 (P1)：保留独立的工作台标签栏、标签按钮、拖拽预览及新增标签按钮表达式。运行 `python3 -m unittest discover -s scripts/tests` 中的 `test_swiftui_typecheck_boundaries`，并验收查找聚焦、隐藏文件刷新、外部编辑冲突、标签拖动重排/选择及新建/复制。

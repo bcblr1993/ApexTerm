@@ -895,6 +895,26 @@ public final class iCloudSyncManager: ObservableObject {
                 ))
             }
             throw syncErr
+        } catch let bwErr as BitwardenSyncError {
+            ApexLog.sync.error("Bitwarden read/auth failed: \(ApexLog.sanitize(bwErr.localizedDescription), privacy: .public)")
+            perSourceStatus[source] = SyncSourceStatusSnapshot(
+                source: source,
+                isSuccess: false,
+                summary: "同步失败",
+                detail: bwErr.localizedDescription
+            )
+            if recordGlobalStatus {
+                recordSyncFailure(bwErr, sourceName: sourceName)
+            } else {
+                appendActivityLog(SyncActivityLogEntry(
+                    timestamp: Date(),
+                    sourceName: sourceName,
+                    isSuccess: false,
+                    summary: "同步失败",
+                    detail: bwErr.localizedDescription
+                ))
+            }
+            throw bwErr
         } catch {
             ApexLog.sync.error("Cloud read unexpected error: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
             let syncErr = iCloudSyncError.payloadCorrupted(error.localizedDescription)

@@ -165,6 +165,10 @@ public struct BitwardenCredentialSyncOutcome: Equatable, Sendable {
 public final class BitwardenSyncBackend: CloudStorageBackend, @unchecked Sendable {
     public static let zlibPayloadPrefix = "AETHER_BW_ZLIB_V1:"
     public static let compressionThresholdBytes = 64 * 1024
+    /// Required by Vaultwarden 1.37+ / 1.38+ and Bitwarden 2026+ servers to prevent encryption version errors.
+    public static let clientNameHeaderValue = "cli"
+    public static let clientVersionHeaderValue = "2026.7.0"
+    public static let deviceTypeHeaderValue = "21"
 
     public static let fieldKind = "aetherterm_kind"
     public static let fieldKindSSHSession = "ssh_session"
@@ -1114,6 +1118,14 @@ public final class BitwardenSyncBackend: CloudStorageBackend, @unchecked Sendabl
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let normalizedEmail = try? Self.validateEmail(config.email) {
+            let authEmail = Data(normalizedEmail.utf8)
+                .base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+            req.setValue(authEmail, forHTTPHeaderField: "Auth-Email")
+        }
         req.httpBody = Data(encodeFormURLEncoded(fields).utf8)
 
         let (data, http) = try await performRequest(req)
@@ -1123,9 +1135,7 @@ public final class BitwardenSyncBackend: CloudStorageBackend, @unchecked Sendabl
                     || dict["twoFactorProviders"] != nil || dict["twoFactorProviders2"] != nil {
                     throw BitwardenSyncError.twoFactorRequired
                 }
-                let errDesc = stringValue(in: dict, keys: ["error_description", "ErrorModel.Message", "error"])
-                    ?? extractErrorMessage(from: data)
-                throw BitwardenSyncError.authenticationFailed(errDesc)
+                throw BitwardenSyncError.authenticationFailed(extractErrorMessage(from: data))
             }
             throw BitwardenSyncError.authenticationFailed("凭证无效或服务器拒绝登录 (HTTP \(http.statusCode))")
         }
@@ -1408,7 +1418,12 @@ public final class BitwardenSyncBackend: CloudStorageBackend, @unchecked Sendabl
     }
 
     private func performRequest(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let (data, response) = try await urlSession.data(for: request)
+        var req = request
+        req.setValue(Self.clientNameHeaderValue, forHTTPHeaderField: "Bitwarden-Client-Name")
+        req.setValue(Self.clientVersionHeaderValue, forHTTPHeaderField: "Bitwarden-Client-Version")
+        req.setValue(Self.deviceTypeHeaderValue, forHTTPHeaderField: "Device-Type")
+        req.setValue("Bitwarden_CLI/\(Self.clientVersionHeaderValue) (MACOS) AetherTerm", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await urlSession.data(for: req)
         guard let http = response as? HTTPURLResponse else {
             throw BitwardenSyncError.invalidResponse("非 HTTP 响应")
         }
@@ -1610,15 +1625,27 @@ public final class BitwardenSyncBackend: CloudStorageBackend, @unchecked Sendabl
     private func extractErrorMessage(from data: Data) -> String {
         if let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             if let model = (dict["ErrorModel"] as? [String: Any]) ?? (dict["errorModel"] as? [String: Any]),
-               let msg = stringValue(in: model, keys: ["Message", "message"]), !msg.isEmpty {
+               let msg = nonEmptyStringValue(in: model, keys: ["Message", "message"]) {
                 return msg
             }
-            if let msg = stringValue(in: dict, keys: ["error_description", "message", "Message", "error"]), !msg.isEmpty {
+            if let msg = nonEmptyStringValue(in: dict, keys: ["error_description", "message", "Message", "error"]) {
                 return msg
             }
         }
         let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return raw.isEmpty ? "未知服务器错误" : String(raw.prefix(240))
+    }
+
+    private func nonEmptyStringValue(in dict: [String: Any], keys: [String]) -> String? {
+        for key in keys {
+            if let val = dict[key] as? String {
+                let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return trimmed
+                }
+            }
+        }
+        return nil
     }
 
     private func encodeFormURLEncoded(_ pairs: [(String, String)]) -> String {

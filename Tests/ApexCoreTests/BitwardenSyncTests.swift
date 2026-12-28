@@ -139,6 +139,18 @@ private final class MockVaultwardenServer: @unchecked Sendable {
         }
 
         if method == "POST" && path.hasSuffix("/identity/connect/token") {
+            // Vaultwarden 1.38+ enforces Bitwarden-Client-Version and Bitwarden-Client-Name headers.
+            let clientVersion = request.value(forHTTPHeaderField: "Bitwarden-Client-Version") ?? ""
+            let clientName = request.value(forHTTPHeaderField: "Bitwarden-Client-Name") ?? ""
+            if clientVersion.isEmpty || clientName.isEmpty {
+                return jsonResponse(400, [
+                    "error": "",
+                    "error_description": "",
+                    "errorModel": [
+                        "message": "No client version header found, required to prevent encryption errors. Please confirm your client is supplying the header: \"Bitwarden-Client-Version\""
+                    ]
+                ])
+            }
             let form = parseForm(bodyData)
             let grantType = form["grant_type"] ?? ""
             if grantType == "client_credentials" {

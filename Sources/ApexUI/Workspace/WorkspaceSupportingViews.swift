@@ -217,7 +217,8 @@ public final class MetricsDetailPresentation: ObservableObject {
 
     public func toggleFromToolbar() {
         if isPinned {
-            isPinned = false
+            // Keep pinned docked panel intact so accidental toolbar capsule clicks never unpin it.
+            // Unpinning or closing is exclusively controlled by the docked panel's pin/close buttons.
             isPresented = false
         } else {
             isPresented.toggle()

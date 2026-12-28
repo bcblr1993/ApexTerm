@@ -216,7 +216,7 @@ public struct MetricCapsuleView: View {
         }
         .accessibilityIdentifier("metrics.summary")
         .accessibilityAddTraits(isPinned ? .isSelected : [])
-        .help(isPinned ? "已钉住性能监控面板，点击收起" : (isStale ? "超过 30 秒未收到新指标，详情为最后一次采样" : "查看服务器性能（右键可自定义显示指标）"))
+        .help(isPinned ? "已钉住性能监控面板（请在右侧面板右上角取消钉住或关闭）" : (isStale ? "超过 30 秒未收到新指标，详情为最后一次采样" : "查看服务器性能（右键可自定义显示指标）"))
         .modifier(InlineDetailPopover(isEnabled: externalShowingDetail == nil, isPresented: $localShowingDetail) {
             MetricDetailView(
                 historyStore: historyStore,
@@ -710,6 +710,7 @@ public struct MetricDetailView: View {
                             }
                         }
 
+                        let xAxisTimestamps = Self.chartXAxisTimestamps(for: historyStore.snapshots)
                         Chart(historyStore.snapshots) { snapshot in
                             AreaMark(
                                 x: .value("采样时间", snapshot.timestamp),
@@ -769,7 +770,7 @@ public struct MetricDetailView: View {
                             }
                         }
                         .chartXAxis {
-                            AxisMarks(values: .automatic(desiredCount: 3)) { value in
+                            AxisMarks(values: xAxisTimestamps) { value in
                                 let anchor: UnitPoint = {
                                     if value.index == 0 { return .topLeading }
                                     if value.index == value.count - 1 { return .topTrailing }
@@ -781,6 +782,9 @@ public struct MetricDetailView: View {
                                     if let date = value.as(Date.self) {
                                         Text(date.formatted(date: .omitted, time: .standard))
                                             .font(.system(size: 9.5, design: .monospaced))
+                                            .monospacedDigit()
+                                            .lineLimit(1)
+                                            .fixedSize()
                                             .foregroundColor(ApexStyle.secondary)
                                     }
                                 }
@@ -881,6 +885,22 @@ public struct MetricDetailView: View {
                 cpuModelBadge(cpuModel)
             }
         }
+    }
+
+    /// Computes 2 or 3 evenly spaced non-overlapping X-axis timestamps for narrow docked monitor charts.
+    nonisolated public static func chartXAxisTimestamps(for snapshots: [ServerMetricsSnapshot]) -> [Date] {
+        guard let first = snapshots.first?.timestamp,
+              let last = snapshots.last?.timestamp else {
+            return []
+        }
+        let span = last.timeIntervalSince(first)
+        if span <= 0.001 {
+            return [first]
+        }
+        if snapshots.count >= 3 && span >= 4.0 {
+            return [first, first.addingTimeInterval(span / 2.0), last]
+        }
+        return [first, last]
     }
 
     private func sessionLabelPill(_ label: String) -> some View {

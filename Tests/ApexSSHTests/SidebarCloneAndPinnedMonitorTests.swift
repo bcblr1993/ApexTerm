@@ -427,24 +427,43 @@ final class SidebarCloneAndPinnedMonitorTests: XCTestCase {
         XCTAssertFalse(restored.showsDockedPanel)
         XCTAssertFalse(defaults.bool(forKey: storageKey))
 
-        // Pin again, then clicking toolbar capsule unpins and closes
+        // Pin again, then clicking toolbar capsule preserves pinned docked panel (anti-misclick)
         restored.togglePin()
         XCTAssertTrue(restored.isPinned)
         restored.toggleFromToolbar()
-        XCTAssertFalse(restored.isPinned)
+        XCTAssertTrue(restored.isPinned, "Clicking toolbar capsule while pinned must NOT unpin the docked panel")
         XCTAssertFalse(restored.isPresented)
-        XCTAssertFalse(restored.showsDockedPanel)
+        XCTAssertTrue(restored.showsDockedPanel)
         XCTAssertFalse(restored.showsFloatingOverlay)
 
-        // Pin again, then closing docked panel via close button unpins and closes
-        restored.toggleFromToolbar()
-        restored.togglePin()
+        // Closing docked panel via its dedicated close button unpins and closes
         XCTAssertTrue(restored.showsDockedPanel)
         restored.closeDocked()
         XCTAssertFalse(restored.isPinned)
         XCTAssertFalse(restored.isPresented)
         XCTAssertFalse(restored.showsDockedPanel)
         XCTAssertFalse(defaults.bool(forKey: storageKey))
+    }
+
+    func testMetricHistoryChartXAxisTimestampsPreventOverlap() {
+        let base = Date(timeIntervalSince1970: 1_760_000_000)
+        // 2 points (1s span): emit [first, last]
+        let short = [
+            ServerMetricsSnapshot(timestamp: base),
+            ServerMetricsSnapshot(timestamp: base.addingTimeInterval(2))
+        ]
+        XCTAssertEqual(MetricDetailView.chartXAxisTimestamps(for: short), [base, base.addingTimeInterval(2)])
+
+        // 4 points (3s span, < 4s): emit only [first, last] so labels never crowd
+        let crowded = (0..<4).map { ServerMetricsSnapshot(timestamp: base.addingTimeInterval(Double($0))) }
+        XCTAssertEqual(MetricDetailView.chartXAxisTimestamps(for: crowded), [base, base.addingTimeInterval(3)])
+
+        // 10 points (18s span): emit 3 evenly spaced labels [first, mid, last]
+        let wide = (0..<10).map { ServerMetricsSnapshot(timestamp: base.addingTimeInterval(Double($0 * 2))) }
+        XCTAssertEqual(
+            MetricDetailView.chartXAxisTimestamps(for: wide),
+            [base, base.addingTimeInterval(9), base.addingTimeInterval(18)]
+        )
     }
 
     // MARK: - 6. Docked Metrics Width Clamping Across Window Sizes

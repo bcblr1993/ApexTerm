@@ -930,7 +930,9 @@ public struct SFTPView: View {
             .background(ApexStyle.surface)
     }
 
-    private var observedFileBrowser: some View {
+    // Keep each observer group in a separate opaque view type. A single chain
+    // exceeded the Swift 6.3 hosted compiler's type-checking budget.
+    private var fileBrowserSearchObservers: some View {
         fileBrowser
         .background(WindowReferenceView(reference: windowReference).frame(width: 0, height: 0))
         .alert("创建失败", isPresented: $isShowingCreationFailure) {
@@ -964,6 +966,10 @@ public struct SFTPView: View {
             }
         }
         .onChange(of: tableSortOrder) { _, _ in updateDisplayItems() }
+    }
+
+    private var fileBrowserLifecycleObservers: some View {
+        fileBrowserSearchObservers
         .onDisappear {
             loadGeneration &+= 1
             loadTask?.cancel()
@@ -1011,6 +1017,10 @@ public struct SFTPView: View {
                 }
             }
         }
+    }
+
+    private var fileBrowserConnectionObservers: some View {
+        fileBrowserLifecycleObservers
         .onChange(of: paneID) { _, _ in
             symlinkTargetKinds.removeAll()
             loadDirectory(path: currentPath)
@@ -1070,6 +1080,10 @@ public struct SFTPView: View {
                 loadError = nil
             }
         }
+    }
+
+    private var observedFileBrowser: some View {
+        fileBrowserConnectionObservers
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("SFTPDirectoryRefreshNeeded"))) { notification in
             if let myTabID = tabID, let notifTabID = notification.userInfo?["tabId"] as? UUID {
                 guard myTabID == notifTabID else { return }

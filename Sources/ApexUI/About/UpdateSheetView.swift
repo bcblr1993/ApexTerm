@@ -10,13 +10,15 @@ public struct UpdateSheetView: View {
     
     public init() {}
     
+    public static let sheetWidth: CGFloat = 468
+    public static let sheetHeight: CGFloat = 392
+
     public var body: some View {
         VStack(spacing: 0) {
             contentView
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 440)
-        .frame(minHeight: 220)
+        .frame(width: Self.sheetWidth, height: Self.sheetHeight)
         .transaction { $0.animation = nil }
         .onExitCommand {
             dismiss()
@@ -138,28 +140,32 @@ public struct UpdateSheetView: View {
     
     // MARK: - Update Available View
     private func updateAvailableView(release: ReleaseInfo) -> some View {
-        VStack(spacing: 16) {
+        let cleanedNotes = ReleaseInfo.sanitizedReleaseNotes(release.notes)
+        return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 14) {
                 Image(systemName: "arrow.down.circle.fill")
-                    .font(.system(size: 42))
+                    .font(.system(size: 38))
                     .foregroundColor(ApexStyle.accent)
-                    .shadow(color: ApexStyle.accent.opacity(0.3), radius: 8)
                 
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(L10n.updateAvailableTitle)
-                        .font(.headline)
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .foregroundStyle(ApexStyle.primary)
                     HStack(spacing: 6) {
                         Text(L10n.updateNewVersion(release.version))
-                            .font(.subheadline)
-                            .foregroundColor(ApexStyle.primary)
+                            .font(.subheadline.weight(.medium))
+                            .monospacedDigit()
+                            .foregroundStyle(ApexStyle.primary)
                         Text(L10n.updateCurrentVersionInline(updateManager.currentVersion))
                             .font(.caption)
-                            .foregroundColor(ApexStyle.secondary)
+                            .monospacedDigit()
+                            .foregroundStyle(ApexStyle.secondary)
                     }
                     if let size = release.packageSize, size > 0 {
                         Text("\(L10n.packageSizeLabel) \(formatBytes(size))")
-                            .font(.caption2)
-                            .foregroundColor(ApexStyle.secondary)
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(ApexStyle.secondary)
                     }
                 }
                 Spacer()
@@ -167,17 +173,20 @@ public struct UpdateSheetView: View {
             
             VStack(alignment: .leading, spacing: 6) {
                 Text(L10n.releaseNotesSectionTitle)
-                    .font(.caption)
-                    .foregroundColor(ApexStyle.secondary)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(ApexStyle.secondary)
                 
                 ScrollView {
-                    Text(release.notes)
-                        .font(.system(size: 12, design: .monospaced))
+                    formattedReleaseNotesView(cleanedNotes)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
+                        .padding(12)
                 }
-                .frame(height: 130)
-                .apexGlassCard(cornerRadius: 8, material: .ultraThinMaterial, borderColor: ApexStyle.border.opacity(0.75), shadowRadius: 3)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(ApexStyle.border.opacity(0.75), lineWidth: 0.75)
+                )
             }
             
             HStack(spacing: ApexStyle.s2) {
@@ -206,7 +215,57 @@ public struct UpdateSheetView: View {
                 .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(24)
+        .padding(22)
+    }
+
+    @ViewBuilder
+    private func formattedReleaseNotesView(_ notes: String) -> some View {
+        let lines = notes.components(separatedBy: "\n")
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, rawLine in
+                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty {
+                    Spacer().frame(height: 2)
+                } else if trimmed.hasPrefix("### ") {
+                    Text(inlineMarkdown(String(trimmed.dropFirst(4))))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(ApexStyle.primary)
+                        .padding(.top, 4)
+                } else if trimmed.hasPrefix("## ") {
+                    Text(inlineMarkdown(String(trimmed.dropFirst(3))))
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundStyle(ApexStyle.primary)
+                        .padding(.top, 2)
+                } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("•")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(ApexStyle.secondary)
+                        Text(inlineMarkdown(String(trimmed.dropFirst(2))))
+                            .font(.system(size: 12))
+                            .foregroundStyle(ApexStyle.primary.opacity(0.92))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.leading, rawLine.hasPrefix("  ") ? 12 : 0)
+                } else {
+                    Text(inlineMarkdown(trimmed))
+                        .font(.system(size: 12))
+                        .foregroundStyle(ApexStyle.primary.opacity(0.9))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .textSelection(.enabled)
+    }
+
+    private func inlineMarkdown(_ text: String) -> AttributedString {
+        if let parsed = try? AttributedString(
+            markdown: text,
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return parsed
+        }
+        return AttributedString(text)
     }
     
     // MARK: - Downloading View

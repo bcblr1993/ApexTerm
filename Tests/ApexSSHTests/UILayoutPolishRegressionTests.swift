@@ -131,6 +131,55 @@ final class UILayoutPolishRegressionTests: XCTestCase {
         XCTAssertLessThanOrEqual(ApexStyle.maxSidebarWidth, 300, "Sidebar max width should stay restrained (<= 300pt)")
     }
 
+    // MARK: - 5c. UpdateSheetView strips hidden HTML metadata comments & uses fixed non-clipping sheet height
+
+    func testUpdateSheetStripsHiddenMetadataAndUsesFixedHeight() async throws {
+        let rawBody = """
+        ## AetherTerm v2.0.1 (Build 2026122801)
+
+        ### ⚡️ 体验优化
+        - **侧边栏精简**：锁定分栏宽度范围。
+
+        <!-- aethernative
+        build: "2026122801"
+        summary:
+          zh: "摘要"
+          en: "Summary"
+        notes:
+          - title: {"zh":"优化","en":"Polish"}
+            items:
+              - {"zh":"项目","en":"Item"}
+        -->
+        """
+        let cleaned = ReleaseInfo.sanitizedReleaseNotes(rawBody)
+        XCTAssertFalse(cleaned.contains("aethernative"), "Hidden website sync metadata must be stripped from in-app notes")
+        XCTAssertFalse(cleaned.contains("<!--"), "HTML comments must be stripped from in-app notes")
+        XCTAssertTrue(cleaned.contains("侧边栏精简"), "Visible release notes must be preserved")
+
+        let json = """
+        {
+          "tag_name": "v2.0.1",
+          "name": "AetherTerm v2.0.1",
+          "body": \(String(data: try JSONEncoder().encode(rawBody), encoding: .utf8)!),
+          "published_at": "2026-12-28T02:26:00Z",
+          "html_url": "https://github.com/bcblr1993/ApexTerm/releases/tag/v2.0.1",
+          "assets": []
+        }
+        """.data(using: .utf8)!
+        let manager = UpdateManager(distributionChannel: .direct) { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (json, response)
+        }
+        manager.customCurrentVersion = "2.0.0"
+        await manager.checkForUpdates(manual: false, promptSheet: false)
+        let parsed = try XCTUnwrap(manager.latestRelease)
+        XCTAssertFalse(parsed.notes.contains("aethernative"))
+        XCTAssertTrue(parsed.notes.contains("侧边栏精简"))
+
+        XCTAssertGreaterThanOrEqual(UpdateSheetView.sheetWidth, 440)
+        XCTAssertGreaterThanOrEqual(UpdateSheetView.sheetHeight, 360)
+    }
+
     // MARK: - 6. Optional Visual Preview Renderer (only runs when APEX_CAPTURE_PREVIEW_DIR is set)
 
     func testCaptureVisualPreviewsIfRequested() throws {
@@ -228,6 +277,53 @@ final class UILayoutPolishRegressionTests: XCTestCase {
         try renderSnapshot(importSheet, size: CGSize(width: 520, height: 504), dark: true, to: outDir.appendingPathComponent("09_dark_import_ssh_key.png"))
         try renderSnapshot(aboutView, size: CGSize(width: 520, height: 390), dark: true, to: outDir.appendingPathComponent("10_dark_about_dialog.png"))
         try renderSnapshot(sidebarPreview, size: CGSize(width: 252, height: 560), dark: true, to: outDir.appendingPathComponent("12_sidebar_dark.png"))
+
+        // 13: UpdateSheetView (.updateAvailable with hidden aethernative metadata stripped)
+        let originalStatus = UpdateManager.shared.status
+        let originalVersion = UpdateManager.shared.customCurrentVersion
+        defer {
+            UpdateManager.shared.status = originalStatus
+            UpdateManager.shared.customCurrentVersion = originalVersion
+        }
+        UpdateManager.shared.customCurrentVersion = "2.0.0"
+        UpdateManager.shared.status = .updateAvailable(ReleaseInfo(
+            version: "2.0.1",
+            releaseDate: "2026-12-28",
+            title: "AetherTerm v2.0.1",
+            notes: """
+            ## AetherTerm v2.0.1 (Build 2026122801)
+
+            ### ⚡️ 体验优化
+            - **侧边栏视觉精简与分栏宽度约束**：将侧边栏宽度锁定在 200–300pt，快速直连改为按需展开。
+            - **多源云端同步设置页重构**：统一四源表单两栏左对齐布局，消除占位链接变蓝。
+
+            ### 🐞 问题修复
+            - **修复侧边栏悬停图标漂移**与 SFTP 步进器错位。
+
+            <!-- aethernative
+            build: "2026122801"
+            summary:
+              zh: "不应出现在弹窗内"
+              en: "Must not appear"
+            -->
+            """,
+            downloadUrl: "https://github.com/bcblr1993/ApexTerm/releases/tag/v2.0.1",
+            packageSize: 9_756_977
+        ))
+        settings.themePreset = .nativeLight
+        try renderSnapshot(
+            UpdateSheetView().apexTheme(),
+            size: CGSize(width: UpdateSheetView.sheetWidth, height: UpdateSheetView.sheetHeight),
+            dark: false,
+            to: outDir.appendingPathComponent("13_update_sheet_light.png")
+        )
+        settings.themePreset = .modern
+        try renderSnapshot(
+            UpdateSheetView().apexTheme(),
+            size: CGSize(width: UpdateSheetView.sheetWidth, height: UpdateSheetView.sheetHeight),
+            dark: true,
+            to: outDir.appendingPathComponent("14_update_sheet_dark.png")
+        )
     }
 
     private func renderSnapshot<V: View>(_ view: V, size: CGSize, dark: Bool, to url: URL) throws {

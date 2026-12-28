@@ -44,6 +44,30 @@ public struct ReleaseInfo: Codable, Equatable, Sendable, Identifiable {
         self.sha256SumsUrl = sha256SumsUrl
         self.mandatory = mandatory
     }
+
+    /// Strips hidden HTML metadata comments (such as `<!-- aethernative ... -->`) from GitHub
+    /// Release notes so internal website sync YAML never appears in the in-app update dialog.
+    nonisolated public static func sanitizedReleaseNotes(_ raw: String) -> String {
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let stripped: String
+        if let regex = try? NSRegularExpression(pattern: "<!--[\\s\\S]*?-->", options: []) {
+            let range = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
+            stripped = regex.stringByReplacingMatches(in: normalized, options: [], range: range, withTemplate: "")
+        } else {
+            stripped = normalized
+        }
+        let collapsed: String
+        if let blankRegex = try? NSRegularExpression(pattern: "\n{3,}", options: []) {
+            let range = NSRange(stripped.startIndex..<stripped.endIndex, in: stripped)
+            collapsed = blankRegex.stringByReplacingMatches(in: stripped, options: [], range: range, withTemplate: "\n\n")
+        } else {
+            collapsed = stripped
+        }
+        let trimmed = collapsed.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "包含稳定性增强与性能优化。" : trimmed
+    }
 }
 
 /// Status of update checks and in-app update progression
@@ -933,7 +957,7 @@ public final class UpdateManager: ObservableObject {
         guard components.count == 3,
               components.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) && Int($0) != nil }) else { return nil }
         let title = gh.name ?? "AetherTerm \(gh.tag_name)"
-        let notes = gh.body ?? "包含稳定性增强与性能优化。"
+        let notes = ReleaseInfo.sanitizedReleaseNotes(gh.body ?? "")
         let date = gh.published_at?.prefix(10).description ?? ""
         
         var packageUrl: String? = nil

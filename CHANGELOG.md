@@ -2,6 +2,28 @@
 
 本项目的版本记录严格遵循 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 与 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/) 规范。
 
+## [v2.2.4] - 2026-12-29 (Build 2026122902)
+
+### ✨ 新增特性 (Features)
+- 外部 `ssh://` 链接和 ZMODEM 远端文件接收均新增显式确认弹窗，防未经授权自动外连或静默落盘。
+- 分享包导入界面展示 `ProxyCommand`、登录启动命令与自定义 SSH 参数风险摘要，导入默认剥离不可信 `ProxyCommand`；含凭据分享包默认强制设置口令保护，并将信封元数据绑定至 AES-GCM AAD 防篡改。
+- 多窗口工作区改为按窗口独立管理标签与焦点状态，同时打开多个主窗口时命令路由与会话视图互不串扰。
+
+### ⚡️ 体验优化 (Improvements)
+- 优化高吞吐与大文件场景的内存与主线程响应：终端查找增加大缓冲防抖与正则时间预算，链接悬停识别改为按行缓存，字形宽度缓存支持有界淘汰；审计日志改为单次遍历脱敏并限制轮转文件上限；SFTP 目录对比、编辑器差异对比及语法高亮配色均异步化或预计算。
+- OpenSSH `~/.ssh/config` 解析器重构为 O(N) 索引结构，支持通配符块继承、重复别名合并与多引号路径保留，并保持 128,000+ 主机/秒的批量解析吞吐。
+- 终端引擎补齐 `DA1`/`DA2`/`DSR`/`CPR` 设备查询响应、优化 `CSI 2J/3J` 清屏与备选屏幕切入/退出时的 `DECAWM` 恢复，修正 Kitty 键盘 `F3` 与小键盘回车编码。
+- 应用锁定时自动关闭 SFTP Quick Look 预览、菜单栏弹层与监控弹窗；修正侧栏长名称截断、命令面板快捷键隔离与终端聚焦下的 `⌘L` 透传。
+
+### 🐞 问题修复 (Bug Fixes)
+- **安全与合规加固**：收紧 SSH 自定义选项黑名单（阻断 `PKCS11Provider`/`KnownHostsFile`/`Forward*`/`Control*`/`StrictHostKeyChecking=no|off` 等危险指令）；外部编辑远程文件时剥离可执行权限、写入 `com.apple.quarantine` 扩展属性并拦截可执行脚本/安装包默认打开；更新器强制 `https://`、阻断 HTTPS→HTTP 降级重定向、生产环境默认 fail-closed SHA-256 校验并增加防降级版本校验；Bitwarden 解密拒绝未认证 Type 0 密文并收紧 PBKDF2/Argon2id 迭代边界；直发包补齐 `PrivacyInfo.xcprivacy` 隐私清单（含 `SystemBootTime` 声明），主应用内禁用 Homebrew `sshpass` 回退，临时凭据与私钥存储统一 `0700`/`0600` 权限与覆零清理。
+- **稳定性与并发修复**：修复 SSH 隧道 `drainTunnelLog` 关闭描述符后的竞态读取，修正 `-R` 远程转发过早置为活跃与永久失败重连风暴；将 `NativeSSHSession` 阻塞管道读取迁出 Swift Concurrency 协作线程池，持久监控流改用可取消 `DispatchSourceRead`；修复网络休眠恢复检测与 `ControlMaster` 死套接字驱逐，退出应用时同步终止本地 PTY 子进程。
+- **云同步与传输修复**：修复多源云同步并发编辑时的删除同步、书签时间戳与 90 天墓碑清理、损坏云端强制覆盖和下载配置净化；GitHub 同步超过 1 MB 自动回退 Git Blobs API；Bitwarden 读取与凭据同步支持 401 令牌自动刷新及私钥编辑回写；SFTP 同步支持 45 秒超时与真实取消；修复 `scp`/`rsync` 远端通配符和特殊文件名转义、SSH 五阶段诊断的 RFC 4253 Banner 与 IPv6 scope ID 保留，以及 ZMODEM `ESCCTL`/4 GiB 上限/`ZRPOS` 重同步恢复。
+
+### 🧪 质量门禁与性能对比 (Verification & Benchmarks)
+- Swift 测试 **1,182 项**（新增 20 项 `ComprehensiveAuditHardeningTests` 回归，含 10 项 Tart VM 真实集成测试），**1,160 项通过、22 项可选跳过、0 失败**，已执行用例通过率 100%，Swift 6 严格并发模式 **0 警告**；Python 构建/安全/更新脚本单测 **91/91 通过**。
+- Release 8 大性能基准全部达标：RingBuffer **3,804,599 行/秒**（**384.60 MB/s**），ANSI **12,407,348 spans/秒**，峰值 RSS **87.78 MB**，16 线程并发 **2,661,809 次写入/秒**，64 核监控解析 **371,605 次/秒**，SSH 配置解析 **128,902 主机/秒**，SFTP 调度 **1,192 任务/秒**，按键延迟 **2.62 μs**。
+
 ## [v2.2.3] - 2026-12-29 (Build 2026122901)
 
 ### ✨ 新增特性 (Features)

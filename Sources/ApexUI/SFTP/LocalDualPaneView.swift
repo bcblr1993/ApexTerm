@@ -122,44 +122,49 @@ public struct SFTPPathBreadcrumbBar: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 let segments = SFTPPathBreadcrumbParser.segments(for: currentPath)
-                ScrollViewReader { proxy in
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 2) {
-                            ForEach(Array(segments.enumerated()), id: \.element.id) { idx, segment in
-                                if idx > 0 {
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: 8.5, weight: .semibold))
-                                        .foregroundStyle(ApexStyle.secondary.opacity(0.7))
-                                }
-                                Button {
-                                    pathInput = segment.targetPath
-                                    if segment.targetPath != currentPath {
-                                        onCommitPath(segment.targetPath)
+                GeometryReader { viewport in
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 2) {
+                                ForEach(Array(segments.enumerated()), id: \.element.id) { idx, segment in
+                                    if idx > 0 {
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 8.5, weight: .semibold))
+                                            .foregroundStyle(ApexStyle.secondary.opacity(0.7))
                                     }
-                                } label: {
-                                    Text(segment.title)
-                                        .font(.system(size: 11.5, weight: idx == segments.count - 1 ? .semibold : .regular, design: .monospaced))
-                                        .foregroundStyle(idx == segments.count - 1 ? ApexStyle.primary : ApexStyle.secondary)
-                                        .padding(.horizontal, 4)
-                                        .padding(.vertical, 1.5)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: 4)
-                                                .fill(idx == segments.count - 1 ? ApexStyle.accent.opacity(0.10) : Color.clear)
-                                        )
+                                    Button {
+                                        pathInput = segment.targetPath
+                                        if segment.targetPath != currentPath {
+                                            onCommitPath(segment.targetPath)
+                                        }
+                                    } label: {
+                                        Text(segment.title)
+                                            .font(.system(size: 11.5, weight: idx == segments.count - 1 ? .semibold : .regular, design: .monospaced))
+                                            .foregroundStyle(idx == segments.count - 1 ? ApexStyle.primary : ApexStyle.secondary)
+                                            .padding(.horizontal, 4)
+                                            .padding(.vertical, 1.5)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 4)
+                                                    .fill(idx == segments.count - 1 ? ApexStyle.accent.opacity(0.10) : Color.clear)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("跳转至 \(segment.targetPath)")
+                                    .id(segment.id)
                                 }
-                                .buttonStyle(.plain)
-                                .help("跳转至 \(segment.targetPath)")
-                                .id(segment.id)
                             }
+                            .padding(.vertical, 1)
+                            .frame(minWidth: viewport.size.width, alignment: .leading)
                         }
-                        .padding(.vertical, 1)
-                    }
-                    .onChange(of: currentPath) { _, newPath in
-                        if let last = SFTPPathBreadcrumbParser.segments(for: newPath).last {
-                            proxy.scrollTo(last.id, anchor: .trailing)
+                        .defaultScrollAnchor(.trailing)
+                        .onChange(of: currentPath) { _, newPath in
+                            if let last = SFTPPathBreadcrumbParser.segments(for: newPath).last {
+                                proxy.scrollTo(last.id, anchor: .trailing)
+                            }
                         }
                     }
                 }
+                .frame(height: 20)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 Color.clear

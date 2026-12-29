@@ -334,7 +334,11 @@ public enum L10n {
     }
     public static func updateNewVersion(_ version: String) -> String { "新版本: v\(version)" }
     public static func updateCurrentVersionInline(_ version: String) -> String { "(当前: v\(version))" }
-    public static let releaseNotesSectionTitle = "更新日志与新特性："
+    public static let releaseNotesSectionTitle = "更新日志"
+    public static let updateCheckHint = "检查是否有适用于这台 Mac 的新版本。"
+    public static let updateCheckInProgress = "正在获取最新版本信息，关闭窗口后检查会继续。"
+    public static let updateErrorDetails = "错误详情"
+    public static let noReleaseNotes = "此版本暂无更新日志。"
     public static func updateVersionLabel(_ version: String) -> String { "版本 v\(version)" }
     public static func aboutUpdateAvailableVersion(_ version: String) -> String { "发现新版本 v\(version)" }
     public static let aboutViewReleaseNotes = "查看更新日志"

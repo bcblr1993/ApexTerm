@@ -9,7 +9,7 @@ final class ExternalEditSessionTests: XCTestCase {
 
     private func makeIsolatedDefaults() -> (UserDefaults, String) {
         let suiteName = "ExternalEditSessionTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryTestUserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomainAndPlist(forName: suiteName)
         return (defaults, suiteName)
     }

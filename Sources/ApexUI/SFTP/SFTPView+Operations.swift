@@ -870,7 +870,7 @@ extension SFTPView {
         .fixedSize()
     }
 
-    var remoteSearchBar: some View {
+    func remoteSearchBar(toolbarWidth: CGFloat) -> some View {
         let isNarrow = toolbarWidth > 0 && toolbarWidth < 460
         let isUltraNarrow = toolbarWidth > 0 && toolbarWidth < 270
         let searchLayout = isNarrow

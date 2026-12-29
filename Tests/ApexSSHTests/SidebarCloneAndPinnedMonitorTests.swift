@@ -374,7 +374,7 @@ final class SidebarCloneAndPinnedMonitorTests: XCTestCase {
 
     func testMetricsDetailPresentationStateTransitionsAndPersistence() throws {
         let suiteName = "MetricsPinTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let defaults = try XCTUnwrap(InMemoryTestUserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomainAndPlist(forName: suiteName) }
 
         let storageKey = "workspace.metricsPanelPinned"
@@ -555,7 +555,7 @@ final class SidebarCloneAndPinnedMonitorTests: XCTestCase {
 
         // Docked workspace split render using isolated presentation state
         let suiteName = "MetricsDockRenderTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let defaults = try XCTUnwrap(InMemoryTestUserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomainAndPlist(forName: suiteName) }
         defaults.set(true, forKey: "workspace.metricsPanelPinned")
 
@@ -573,10 +573,8 @@ final class SidebarCloneAndPinnedMonitorTests: XCTestCase {
             isBroadcastActive: false,
             isSFTPVisible: .constant(true),
             splitRatio: .constant(0.7),
-            splitDragStartRatio: .constant(nil),
             metricsPresentation: presentation,
             metricsDockWidth: .constant(372),
-            metricsDockDragStartWidth: .constant(nil),
             transferPresentation: TransferDrawerPresentation()
         )
         let dockedHost = NSHostingView(rootView: dockedWorkspace.apexTheme())
@@ -643,7 +641,7 @@ final class SidebarCloneAndPinnedMonitorTests: XCTestCase {
 
         // 2. Mount full MetricsDetailOverlay in a 1100x900 container (maxCardHeight = 848pt)
         let suiteName = "MetricsOverlaySizeTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let defaults = try XCTUnwrap(InMemoryTestUserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomainAndPlist(forName: suiteName) }
 
         let presentation = MetricsDetailPresentation(defaults: defaults, storageKey: "workspace.metricsPanelPinned")

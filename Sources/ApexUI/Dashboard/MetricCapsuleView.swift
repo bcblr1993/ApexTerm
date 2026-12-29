@@ -464,14 +464,14 @@ public struct MetricDetailView: View {
         VStack(alignment: .leading, spacing: 8) {
             // Header
             HStack(alignment: .center, spacing: 6) {
-                Image(systemName: "gauge.with.needle.fill")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundColor(ApexStyle.accent)
-                Text(L10n.serverPerformance)
-                    .accessibilityIdentifier("metrics.detail.title")
-                    .font(.system(size: 12, weight: .bold))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                ViewThatFits(in: .horizontal) {
+                    Label(L10n.serverPerformance, systemImage: "gauge.with.needle.fill").fixedSize()
+                    Label("性能监控", systemImage: "gauge.with.needle.fill").fixedSize()
+                    Text("监控").fixedSize()
+                }
+                .accessibilityLabel(L10n.serverPerformance)
+                .accessibilityIdentifier("metrics.detail.title")
+                .font(.system(size: 12, weight: .bold))
 
                 Spacer(minLength: 4)
 
@@ -687,111 +687,23 @@ public struct MetricDetailView: View {
                 // CPU, Memory & Swap History Chart
                 if historyStore.snapshots.count >= 2 {
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("CPU / 内存 / 交换 历史 (%)")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(ApexStyle.secondary)
-                            Spacer()
-                            HStack(spacing: 10) {
-                                HStack(spacing: 4) {
-                                    Circle().fill(ApexStyle.accent).frame(width: 6, height: 6)
-                                    Text("CPU").font(.system(size: 10)).foregroundColor(ApexStyle.secondary)
-                                }
-                                HStack(spacing: 4) {
-                                    Circle().fill(ApexStyle.success).frame(width: 6, height: 6)
-                                    Text("内存").font(.system(size: 10)).foregroundColor(ApexStyle.secondary)
-                                }
-                                if (latest?.swapTotalBytes ?? 0) > 0 {
-                                    HStack(spacing: 4) {
-                                        Circle().fill(ApexStyle.warning).frame(width: 6, height: 6)
-                                        Text("交换").font(.system(size: 10)).foregroundColor(ApexStyle.secondary)
-                                    }
-                                }
+                        ViewThatFits(in: .horizontal) {
+                            HStack {
+                                Text("CPU / 内存 / 交换 历史 (%)").fixedSize()
+                                Spacer(minLength: 6)
+                                historyLegend
+                            }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("使用率历史 (%)")
+                                historyLegend
                             }
                         }
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(ApexStyle.secondary)
 
-                        let xAxisTimestamps = Self.chartXAxisTimestamps(for: historyStore.snapshots)
-                        Chart(historyStore.snapshots) { snapshot in
-                            AreaMark(
-                                x: .value("采样时间", snapshot.timestamp),
-                                y: .value("使用率", snapshot.cpuUsagePercent),
-                                stacking: .unstacked
-                            )
-                            .interpolationMethod(.monotone)
-                            .foregroundStyle(
-                                LinearGradient(
-                                    colors: [ApexStyle.accent.opacity(0.18), ApexStyle.accent.opacity(0.01)],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                            )
-
-                            LineMark(
-                                x: .value("采样时间", snapshot.timestamp),
-                                y: .value("使用率", snapshot.cpuUsagePercent)
-                            )
-                            .interpolationMethod(.monotone)
-                            .foregroundStyle(by: .value("指标", "CPU"))
-                            .lineStyle(StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round))
-
-                            LineMark(
-                                x: .value("采样时间", snapshot.timestamp),
-                                y: .value("使用率", snapshot.memoryUsagePercent)
-                            )
-                            .interpolationMethod(.monotone)
-                            .foregroundStyle(by: .value("指标", "内存"))
-                            .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
-
-                            if snapshot.swapTotalBytes > 0 {
-                                LineMark(
-                                    x: .value("采样时间", snapshot.timestamp),
-                                    y: .value("使用率", snapshot.swapUsagePercent)
-                                )
-                                .interpolationMethod(.monotone)
-                                .foregroundStyle(by: .value("指标", "交换"))
-                                .lineStyle(StrokeStyle(lineWidth: 1.4, dash: [2, 2]))
-                            }
+                        GeometryReader { bounds in
+                            historyChart(width: bounds.size.width)
                         }
-                        .chartYScale(domain: 0...100)
-                        .chartPlotStyle { plotArea in
-                            plotArea.clipped()
-                        }
-                        .chartYAxis {
-                            AxisMarks(position: .trailing, values: [0, 25, 50, 75, 100]) { value in
-                                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 2]))
-                                    .foregroundStyle(ApexStyle.border.opacity(0.45))
-                                AxisValueLabel(anchor: .leading) {
-                                    if let v = value.as(Int.self) {
-                                        Text("\(v)")
-                                            .font(.system(size: 9.5, design: .monospaced))
-                                            .foregroundColor(ApexStyle.secondary)
-                                    }
-                                }
-                            }
-                        }
-                        .chartXAxis {
-                            AxisMarks(values: xAxisTimestamps) { value in
-                                let anchor: UnitPoint = {
-                                    if value.index == 0 { return .topLeading }
-                                    if value.index == value.count - 1 { return .topTrailing }
-                                    return .top
-                                }()
-                                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 2]))
-                                    .foregroundStyle(ApexStyle.border.opacity(0.35))
-                                AxisValueLabel(anchor: anchor) {
-                                    if let date = value.as(Date.self) {
-                                        Text(date.formatted(date: .omitted, time: .standard))
-                                            .font(.system(size: 9.5, design: .monospaced))
-                                            .monospacedDigit()
-                                            .lineLimit(1)
-                                            .fixedSize()
-                                            .foregroundColor(ApexStyle.secondary)
-                                    }
-                                }
-                            }
-                        }
-                        .chartForegroundStyleScale(["CPU": ApexStyle.accent, "内存": ApexStyle.success, "交换": ApexStyle.warning])
-                        .chartLegend(.hidden)
                         .frame(height: 82)
                         .transaction { $0.animation = nil }
                         .accessibilityIdentifier("metrics.history.chart")
@@ -852,14 +764,7 @@ public struct MetricDetailView: View {
                     .fixedSize(horizontal: true, vertical: false)
             }
             Spacer(minLength: 4)
-            if let uptime = latest?.uptimeSeconds {
-                Text(formatUptime(uptime))
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundColor(ApexStyle.secondary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
+            uptimeLabel
         }
     }
 
@@ -867,17 +772,15 @@ public struct MetricDetailView: View {
     private var metadataSubheaderCompact: some View {
         VStack(alignment: .leading, spacing: 3) {
             if (sessionLabel?.isEmpty == false) || latest?.uptimeSeconds != nil {
-                HStack(alignment: .center, spacing: 6) {
-                    if let sessionLabel, !sessionLabel.isEmpty {
-                        sessionLabelPill(sessionLabel)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        if let sessionLabel, !sessionLabel.isEmpty { sessionLabelPill(sessionLabel).fixedSize() }
+                        Spacer(minLength: 4)
+                        uptimeLabel
                     }
-                    Spacer(minLength: 4)
-                    if let uptime = latest?.uptimeSeconds {
-                        Text(formatUptime(uptime))
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundColor(ApexStyle.secondary)
-                            .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 3) {
+                        if let sessionLabel, !sessionLabel.isEmpty { sessionLabelPill(sessionLabel) }
+                        uptimeLabel
                     }
                 }
             }
@@ -887,8 +790,125 @@ public struct MetricDetailView: View {
         }
     }
 
-    /// Computes 2 or 3 evenly spaced non-overlapping X-axis timestamps for narrow docked monitor charts.
-    nonisolated public static func chartXAxisTimestamps(for snapshots: [ServerMetricsSnapshot]) -> [Date] {
+    @ViewBuilder
+    private var uptimeLabel: some View {
+        if let uptime = latest?.uptimeSeconds {
+            Text(formatUptime(uptime))
+                .font(.system(size: 10.5, design: .monospaced))
+                .monospacedDigit()
+                .foregroundColor(ApexStyle.secondary)
+                .fixedSize()
+        }
+    }
+
+    private var historyLegend: some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 4) {
+                Circle().fill(ApexStyle.accent).frame(width: 6, height: 6)
+                Text("CPU").font(.system(size: 10)).foregroundColor(ApexStyle.secondary)
+            }
+            HStack(spacing: 4) {
+                Circle().fill(ApexStyle.success).frame(width: 6, height: 6)
+                Text("内存").font(.system(size: 10)).foregroundColor(ApexStyle.secondary)
+            }
+            if (latest?.swapTotalBytes ?? 0) > 0 {
+                HStack(spacing: 4) {
+                    Circle().fill(ApexStyle.warning).frame(width: 6, height: 6)
+                    Text("交换").font(.system(size: 10)).foregroundColor(ApexStyle.secondary)
+                }
+            }
+        }
+        .fixedSize()
+    }
+
+    private func historyChart(width: CGFloat) -> some View {
+        let xAxisTimestamps = Self.chartXAxisTimestamps(for: historyStore.snapshots, chartWidth: width)
+        return Chart(historyStore.snapshots) { snapshot in
+            AreaMark(
+                x: .value("采样时间", snapshot.timestamp),
+                y: .value("使用率", snapshot.cpuUsagePercent),
+                stacking: .unstacked
+            )
+            .interpolationMethod(.monotone)
+            .foregroundStyle(
+                LinearGradient(
+                    colors: [ApexStyle.accent.opacity(0.18), ApexStyle.accent.opacity(0.01)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+
+            LineMark(
+                x: .value("采样时间", snapshot.timestamp),
+                y: .value("使用率", snapshot.cpuUsagePercent)
+            )
+            .interpolationMethod(.monotone)
+            .foregroundStyle(by: .value("指标", "CPU"))
+            .lineStyle(StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round))
+
+            LineMark(
+                x: .value("采样时间", snapshot.timestamp),
+                y: .value("使用率", snapshot.memoryUsagePercent)
+            )
+            .interpolationMethod(.monotone)
+            .foregroundStyle(by: .value("指标", "内存"))
+            .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+
+            if snapshot.swapTotalBytes > 0 {
+                LineMark(
+                    x: .value("采样时间", snapshot.timestamp),
+                    y: .value("使用率", snapshot.swapUsagePercent)
+                )
+                .interpolationMethod(.monotone)
+                .foregroundStyle(by: .value("指标", "交换"))
+                .lineStyle(StrokeStyle(lineWidth: 1.4, dash: [2, 2]))
+            }
+        }
+        .chartYScale(domain: 0...100)
+        .chartPlotStyle { plotArea in
+            plotArea.clipped()
+        }
+        .chartYAxis {
+            AxisMarks(position: .trailing, values: [0, 25, 50, 75, 100]) { value in
+                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 2]))
+                    .foregroundStyle(ApexStyle.border.opacity(0.45))
+                AxisValueLabel(anchor: .leading) {
+                    if let v = value.as(Int.self) {
+                        Text("\(v)")
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundColor(ApexStyle.secondary)
+                    }
+                }
+            }
+        }
+        .chartXAxis {
+            AxisMarks(values: xAxisTimestamps) { value in
+                let anchor: UnitPoint = {
+                    if value.count == 1 { return .topTrailing }
+                    if value.index == 0 { return .topLeading }
+                    if value.index == value.count - 1 { return .topTrailing }
+                    return .top
+                }()
+                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 2]))
+                    .foregroundStyle(ApexStyle.border.opacity(0.35))
+                AxisValueLabel(anchor: anchor) {
+                    if let date = value.as(Date.self) {
+                        Text(date.formatted(date: .omitted, time: .standard))
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .fixedSize()
+                            .foregroundColor(ApexStyle.secondary)
+                    }
+                }
+            }
+        }
+        .chartForegroundStyleScale(["CPU": ApexStyle.accent, "内存": ApexStyle.success, "交换": ApexStyle.warning])
+        .chartLegend(.hidden)
+    }
+
+    /// Allow room for the trailing Y axis and localized times before adding a midpoint.
+    nonisolated public static func chartXAxisTimestamps(for snapshots: [ServerMetricsSnapshot], chartWidth: CGFloat = .infinity) -> [Date] {
         guard let first = snapshots.first?.timestamp,
               let last = snapshots.last?.timestamp else {
             return []
@@ -897,7 +917,8 @@ public struct MetricDetailView: View {
         if span <= 0.001 {
             return [first]
         }
-        if snapshots.count >= 3 && span >= 4.0 {
+        if chartWidth < 190 { return [last] }
+        if chartWidth >= 280 && snapshots.count >= 3 && span >= 4.0 {
             return [first, first.addingTimeInterval(span / 2.0), last]
         }
         return [first, last]
@@ -1083,8 +1104,7 @@ public struct MetricDetailView: View {
                 .monospacedDigit()
                 .contentTransition(.numericText())
                 .foregroundColor(ApexStyle.secondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
+                .lineLimit(fixedWidth ? 1 : 2)
                 .fixedSize(horizontal: fixedWidth, vertical: false)
         }
     }
@@ -1168,10 +1188,16 @@ public struct MetricDetailView: View {
 
         if compact {
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 4) {
-                    labelView
-                    Spacer(minLength: 4)
-                    value()
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 4) {
+                        labelView
+                        Spacer(minLength: 4)
+                        value().fixedSize(horizontal: true, vertical: false)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        labelView
+                        value()
+                    }
                 }
                 ApexMetricProgressBar(percentage: percentage, tint: tint)
             }

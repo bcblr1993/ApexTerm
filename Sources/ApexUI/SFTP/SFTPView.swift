@@ -63,7 +63,6 @@ public struct SFTPView: View {
     @State private var localDualPanePath = FileManager.default.homeDirectoryForCurrentUser.path
     @State var tailingLogItem: SFTPItem? = nil
     @State var pendingLargeLogTailPrompt: SFTPItem? = nil
-    @State var toolbarWidth: CGFloat = 0
     @State private var lastDidBecomeActiveReloadAt: Date = .distantPast
     @State var windowReference = WindowReference()
     @FocusState private var isPathFocused: Bool
@@ -432,7 +431,7 @@ public struct SFTPView: View {
         .fixedSize(horizontal: true, vertical: false)
     }
 
-    private var fileBrowser: some View {
+    private func fileBrowser(toolbarWidth: CGFloat) -> some View {
         VStack(spacing: 0) {
             // AnyLayout preserves the editable path control and its focus as
             // the window crosses the single-row / two-row boundary.
@@ -441,11 +440,14 @@ public struct SFTPView: View {
                 : AnyLayout(HStackLayout(spacing: 8))
             layout {
                 pathControls
-                if toolbarWidth > 0 && toolbarWidth < 320 {
-                    ScrollView(.horizontal, showsIndicators: false) {
+                if toolbarWidth < 680 {
+                    ViewThatFits(in: .horizontal) {
                         fileActions(compact: true)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            fileActions(compact: true)
+                        }
+                        .frame(height: 26)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     fileActions(compact: toolbarWidth < 880)
                 }
@@ -454,11 +456,6 @@ public struct SFTPView: View {
             .padding(.horizontal, ApexStyle.s4)
             .padding(.vertical, 8)
             .background(ApexStyle.surface)
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { newWidth in
-            if abs(newWidth - toolbarWidth) > 8 {
-                toolbarWidth = newWidth
-            }
-        }
             .background {
                 Group {
                     Button("") { showHiddenFiles.toggle() }
@@ -656,7 +653,7 @@ public struct SFTPView: View {
             }
 
             if isRemoteSearchVisible {
-                remoteSearchBar
+                remoteSearchBar(toolbarWidth: toolbarWidth)
             }
             // Files table with Drag & Drop upload & download + non-blocking embedded transfer drawer
             GeometryReader { contentGeo in
@@ -668,8 +665,8 @@ public struct SFTPView: View {
                     VStack(spacing: 0) {
                         Group {
                             if isDualPaneEnabled {
-                                HSplitView {
-                                    LocalDualPaneView(
+                                SFTPDualPaneLayout(
+                                    local: LocalDualPaneView(
                                         localPath: $localDualPanePath,
                                         remotePath: currentPath,
                                         remoteItems: items,
@@ -685,12 +682,9 @@ public struct SFTPView: View {
                                         onDownloadRemoteItemsToLocal: { remoteTargets, localDir in
                                             downloadBatchAction(remoteTargets, targetDirectory: localDir)
                                         }
-                                    )
-                                    .frame(minWidth: 220, idealWidth: 300)
-
-                                    fileTableContainer
-                                        .frame(minWidth: 260, maxWidth: .infinity, maxHeight: .infinity)
-                                }
+                                    ),
+                                    remote: fileTableContainer
+                                )
                             } else {
                                 fileTableContainer
                                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -940,7 +934,9 @@ public struct SFTPView: View {
     }
 
     private var observedFileBrowser: some View {
-        fileBrowser
+        GeometryReader { available in
+            fileBrowser(toolbarWidth: available.size.width)
+        }
         .background(WindowReferenceView(reference: windowReference).frame(width: 0, height: 0))
         .alert("创建失败", isPresented: $isShowingCreationFailure) {
             Button("好", role: .cancel) {}
@@ -1691,4 +1687,27 @@ public struct SFTPView: View {
         }
     }
 
+}
+
+// A narrow window must not push the remote table outside the accessible viewport.
+struct SFTPDualPaneLayout<Local: View, Remote: View>: View {
+    let local: Local
+    let remote: Remote
+
+    var body: some View {
+        GeometryReader { available in
+            let localMinimum: CGFloat = 280 // Breadcrumb, title and four toolbar buttons.
+            let remoteMinimum: CGFloat = 260
+            let dividerAllowance: CGFloat = 10
+            ScrollView(.horizontal) {
+                HSplitView {
+                    local.frame(minWidth: localMinimum, idealWidth: 300)
+                    remote.frame(minWidth: remoteMinimum, maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .frame(width: max(available.size.width, localMinimum + remoteMinimum + dividerAllowance))
+                .frame(maxHeight: .infinity)
+            }
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        }
+    }
 }

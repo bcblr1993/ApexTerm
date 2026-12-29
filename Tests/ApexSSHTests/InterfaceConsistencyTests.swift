@@ -176,6 +176,16 @@ extension UILayoutPolishRegressionTests {
             try capture("batch", 900, 600, BatchOperationsSheet(availableSessions: store.sessions))
             try capture("process", 720, 480, ProcessInspectorView(session: session, sshClient: nil, isPresented: .constant(true)))
             try capture("transfer", 360, 240, TransferDrawer(isExpanded: .constant(true)))
+            for width: CGFloat in [240, 320, 680, 880] {
+                try capture("files-\(Int(width))", width, 120,
+                            SFTPView(currentPath: .constant("/example/long/path"), session: nil, connectionState: .disconnected))
+            }
+            let local = LocalDualPaneView(localPath: .constant(temp.path), remotePath: "/", remoteItems: [],
+                                          isRemoteConnected: false, hasSelectedRemoteItems: false, onUploadURLs: { _ in },
+                                          onDownloadSelectedRemoteToLocal: { _ in }, onDownloadRemoteItemsToLocal: { _, _ in })
+            for width: CGFloat in [320, 680] {
+                try capture("dual-\(Int(width))", width, 260, SFTPDualPaneLayout(local: local, remote: Text("远端文件")))
+            }
             try capture("files", 600, 340, SFTPView(currentPath: .constant("/"), session: nil, connectionState: .disconnected))
             try capture("editor", 740, 520, QuickEditorView(
                 item: SFTPItem(name: "sample.conf", path: "/sample.conf", isDirectory: false, size: 10, permissions: 0o644),
@@ -198,7 +208,7 @@ extension UILayoutPolishRegressionTests {
             try "Host demo\n HostName example.invalid\n User demo\n".write(to: config, atomically: true, encoding: .utf8)
             try capture("ssh-import", 560, 440, SSHConfigImportSheet(store: store, configURL: config))
             try capture("sync-diff", 640, 500, iCloudConflictDiffSheet(diff: nil, errorMessage: "离线预览", onApplyStrategy: { _ in }))
-            let lock = AppLockManager(userDefaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+            let lock = AppLockManager(userDefaults: InMemoryTestUserDefaults())
             lock.lockNow()
             try capture("lock", 600, 400, AppLockOverlayView(lockManager: lock))
             try capture("tunnel-popover", 360, 250, WorkspaceTunnelPopoverContent(tunnelManager: .shared, store: store,
@@ -208,6 +218,24 @@ extension UILayoutPolishRegressionTests {
             try capture("metrics", 300, 500, MetricDetailView(historyStore: ObservableMetricsHistory(), monitoringEnabled: true,
                         connectionActive: false, connectionConnecting: false, isPinned: true, sessionLabel: "demo",
                         onTogglePin: {}, onDismiss: {}))
+            let history = ObservableMetricsHistory()
+            for index in 0..<12 {
+                history.append(ServerMetricsSnapshot(
+                    timestamp: Date().addingTimeInterval(Double(index - 12)), cpuUsagePercent: Double(index * 4),
+                    cpuCores: 16, cpuModel: "Example CPU with a long model description",
+                    memoryTotalBytes: 64 << 30, memoryUsedBytes: 32 << 30, swapTotalBytes: 8 << 30,
+                    networkRxBytesPerSec: 1024, networkTxBytesPerSec: 4096,
+                    diskTotalBytes: 1024 << 30, diskUsedBytes: 900 << 30,
+                    topProcesses: [ProcessMetricItem(pid: 123, user: "demo", cpuPercent: 15, memPercent: 8, command: "sample")]
+                ))
+            }
+            for width: CGFloat in [160, 240, 372] {
+                try capture("metrics-\(Int(width))", width, 750, ScrollView {
+                    MetricDetailView(historyStore: history, monitoringEnabled: true, connectionActive: true,
+                                     connectionConnecting: false, isPinned: true, sessionLabel: "Development • West",
+                                     serverHost: "example.invalid", serverPort: 22, onTogglePin: {}, onDismiss: {})
+                })
+            }
             try capture("trigger-editor", 480, 470, TriggerRuleEditorSheet(existingTrigger: nil, availableGroups: [], onSave: { _ in }))
             try capture("command-editor", 460, 350, AddSnippetSheet(isEditing: false, title: .constant(""),
                         command: .constant(""), category: .constant(""), autoExecute: .constant(false), onSave: {}, onCancel: {}))
@@ -238,11 +266,18 @@ extension UILayoutPolishRegressionTests {
             let updater = UpdateManager.shared
             let savedStatus = updater.status
             defer { updater.status = savedStatus }
+            let savedRelease = updater.latestRelease
+            defer { updater.latestRelease = savedRelease }
+            let sample = ReleaseInfo(version: "2.1.0", releaseDate: "2026-12-28", title: "AetherTerm",
+                                     notes: String(repeating: "### 体验优化\n- **终端分屏** 支持在窄窗口内调整分隔条。\n", count: 12),
+                                     downloadUrl: "https://example.invalid", packageSize: 9_800_000)
+            updater.latestRelease = sample
             let states: [(String, UpdateCheckStatus)] = [
+                ("available", .updateAvailable(sample)), ("installed", .upToDate(currentVersion: sample.version)),
                 ("idle", .idle), ("checking", .checking), ("current", .upToDate(currentVersion: "2.0.0")),
                 ("progress", .downloading(progress: 0.42, totalBytes: 10000, receivedBytes: 4200)),
                 ("install", .preparing(message: "正在校验签名与解压更新包…")),
-                ("restart", .readyToRestart(version: "2.0.1", stagingAppURL: temp)),
+                ("restart", .readyToRestart(version: sample.version, stagingAppURL: temp)),
                 ("failure", .failed(String(repeating: "更新服务暂时无法连接。", count: 18)))
             ]
             for (name, state) in states {
@@ -250,6 +285,7 @@ extension UILayoutPolishRegressionTests {
                 try capture("update-" + name, UpdateSheetView.sheetWidth, UpdateSheetView.sheetHeight, UpdateSheetView())
             }
             updater.status = savedStatus
+            updater.latestRelease = savedRelease
             for tab in 0..<6 {
                 try capture("settings-\(tab)", SettingsView.contentWidth, 512, SettingsView(initialTab: tab))
             }

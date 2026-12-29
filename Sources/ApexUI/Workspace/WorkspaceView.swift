@@ -38,7 +38,6 @@ public struct WorkspaceView: View {
         Binding(get: { CGFloat(min(max(storedSplitRatio, 0.2), 0.85)) },
                 set: { storedSplitRatio = Double(min(max($0, 0.2), 0.85)) })
     }
-    @State private var splitDragStartRatio: CGFloat?
     @AppStorage("workspace.filesVisible") var isSFTPVisible = true
     @State private var isQuickCommandBarVisible: Bool = false
     @State private var isCommandPalettePresented: Bool = false
@@ -63,7 +62,6 @@ public struct WorkspaceView: View {
             set: { storedMetricsDockWidth = Double($0) }
         )
     }
-    @State private var metricsDockDragStartWidth: CGFloat?
     /// Owned here without observation so toggling the transfer drawer never triggers toolbar rebuilds.
     @State private var transferDrawer = TransferDrawerPresentation()
     @State private var workspaceContentSize: CGSize = .zero
@@ -621,10 +619,8 @@ public struct WorkspaceView: View {
                     },
                     isSFTPVisible: $isSFTPVisible,
                     splitRatio: splitRatioBinding,
-                    splitDragStartRatio: $splitDragStartRatio,
                     metricsPresentation: metricsDetail,
                     metricsDockWidth: metricsDockWidthBinding,
-                    metricsDockDragStartWidth: $metricsDockDragStartWidth,
                     transferPresentation: transferDrawer,
                     isTabActive: tab.id == selectedTabId
                 )
@@ -1727,33 +1723,38 @@ struct WorkspaceActiveTabSplitView: View {
     var onRequestClosePane: ((UUID) -> Void)? = nil
     @Binding var isSFTPVisible: Bool
     @Binding var splitRatio: CGFloat
-    @Binding var splitDragStartRatio: CGFloat?
     let transferPresentation: TransferDrawerPresentation
     let isTabActive: Bool
-    @State private var stagedSplitRatio: CGFloat?
-    @State private var stagedPaneSplitRatio: CGFloat?
-    @State private var stagedSecondaryPaneSplitRatio: CGFloat?
-    @State private var paneDragStartRatio: CGFloat?
-    @State private var secondaryPaneDragStartRatio: CGFloat?
+    @GestureState private var stagedSplitRatio: CGFloat?
+    @GestureState private var stagedPaneSplitRatio: CGFloat?
+    @GestureState private var stagedSecondaryPaneSplitRatio: CGFloat?
 
-    private static func clampedSplitRatio(_ preferred: CGFloat, availableHeight: CGFloat) -> CGFloat {
+    static func paneRatio(_ ratio: CGFloat, translation: CGFloat, length: CGFloat, minimum: CGFloat) -> CGFloat {
+        guard length > 0 else { return 0.5 }
+        let lower = min(0.5, max(0.15, minimum / length))
+        let upper = 1 - lower
+        let start = min(max(ratio, lower), upper)
+        return min(max(start + translation / length, lower), upper)
+    }
+
+    static func clampedSplitRatio(_ preferred: CGFloat, availableHeight: CGFloat) -> CGFloat {
         guard availableHeight > 8 else { return min(max(preferred, 0.2), 0.85) }
         let usable = availableHeight - 8
         let minTerminal = min(120, usable * 0.45)
         let minSFTP = min(120, usable * 0.45)
-        let minRatio = minTerminal / availableHeight
-        let maxRatio = max(minRatio, (usable - minSFTP) / availableHeight)
+        let minRatio = max(0.2, minTerminal / availableHeight)
+        let maxRatio = max(minRatio, min(0.85, (usable - minSFTP) / availableHeight))
         return min(max(preferred, minRatio), maxRatio)
     }
     
     var body: some View {
         GeometryReader { geometry in
-            let activeSplitRatio = stagedSplitRatio ?? splitRatio
+            let initialRatio = Self.clampedSplitRatio(splitRatio, availableHeight: geometry.size.height)
             let renderedSplitRatio = isSFTPVisible
-                ? Self.clampedSplitRatio(activeSplitRatio, availableHeight: geometry.size.height)
+                ? (stagedSplitRatio ?? initialRatio)
                 : 1.0
             let terminalHeight = isSFTPVisible
-                ? floor(geometry.size.height * renderedSplitRatio)
+                ? (geometry.size.height * renderedSplitRatio).rounded()
                 : geometry.size.height
             let sftpHeight = max(0, geometry.size.height - terminalHeight - 8)
 
@@ -1864,20 +1865,11 @@ struct WorkspaceActiveTabSplitView: View {
                                         }
                                     }
                                     .gesture(
-                                        DragGesture()
-                                            .onChanged { val in
-                                                let start = paneDragStartRatio ?? activePaneSplitRatio
-                                                if paneDragStartRatio == nil { paneDragStartRatio = start }
-                                                let newRatio = start + val.translation.width / max(usableW, 100)
-                                                stagedPaneSplitRatio = min(max(newRatio, 0.15), 0.85)
-                                            }
-                                            .onEnded { _ in
-                                                if let finalRatio = stagedPaneSplitRatio {
-                                                    tab.paneSplitRatio = finalRatio
-                                                }
-                                                stagedPaneSplitRatio = nil
-                                                paneDragStartRatio = nil
-                                            }
+                                        ApexSplitDividerHandle.resizeGesture(
+                                            preview: $stagedPaneSplitRatio,
+                                            position: { Self.paneRatio(tab.paneSplitRatio, translation: $0.width, length: usableW, minimum: 80) },
+                                            commit: { tab.paneSplitRatio = $0 }
+                                        )
                                     )
                             }
                             if effectivePreset == .twoRows {
@@ -1895,20 +1887,11 @@ struct WorkspaceActiveTabSplitView: View {
                                         }
                                     }
                                     .gesture(
-                                        DragGesture()
-                                            .onChanged { val in
-                                                let start = paneDragStartRatio ?? activePaneSplitRatio
-                                                if paneDragStartRatio == nil { paneDragStartRatio = start }
-                                                let newRatio = start + val.translation.height / max(usableH, 80)
-                                                stagedPaneSplitRatio = min(max(newRatio, 0.15), 0.85)
-                                            }
-                                            .onEnded { _ in
-                                                if let finalRatio = stagedPaneSplitRatio {
-                                                    tab.paneSplitRatio = finalRatio
-                                                }
-                                                stagedPaneSplitRatio = nil
-                                                paneDragStartRatio = nil
-                                            }
+                                        ApexSplitDividerHandle.resizeGesture(
+                                            preview: $stagedPaneSplitRatio,
+                                            position: { Self.paneRatio(tab.paneSplitRatio, translation: $0.height, length: usableH, minimum: 60) },
+                                            commit: { tab.paneSplitRatio = $0 }
+                                        )
                                     )
                             }
                             if effectivePreset == .mainPlusTwo || effectivePreset == .grid2x2 {
@@ -1928,20 +1911,11 @@ struct WorkspaceActiveTabSplitView: View {
                                         }
                                     }
                                     .gesture(
-                                        DragGesture()
-                                            .onChanged { val in
-                                                let start = secondaryPaneDragStartRatio ?? activeSecondaryPaneSplitRatio
-                                                if secondaryPaneDragStartRatio == nil { secondaryPaneDragStartRatio = start }
-                                                let newRatio = start + val.translation.height / max(usableH, 80)
-                                                stagedSecondaryPaneSplitRatio = min(max(newRatio, 0.15), 0.85)
-                                            }
-                                            .onEnded { _ in
-                                                if let finalRatio = stagedSecondaryPaneSplitRatio {
-                                                    tab.secondaryPaneSplitRatio = finalRatio
-                                                }
-                                                stagedSecondaryPaneSplitRatio = nil
-                                                secondaryPaneDragStartRatio = nil
-                                            }
+                                        ApexSplitDividerHandle.resizeGesture(
+                                            preview: $stagedSecondaryPaneSplitRatio,
+                                            position: { Self.paneRatio(tab.secondaryPaneSplitRatio, translation: $0.height, length: usableH, minimum: 60) },
+                                            commit: { tab.secondaryPaneSplitRatio = $0 }
+                                        )
                                     )
                             }
                         }
@@ -1965,20 +1939,11 @@ struct WorkspaceActiveTabSplitView: View {
                         }
                     }
                     .gesture(
-                        DragGesture()
-                            .onChanged { value in
-                                let start = splitDragStartRatio ?? renderedSplitRatio
-                                if splitDragStartRatio == nil { splitDragStartRatio = start }
-                                let newRatio = start + value.translation.height / max(geometry.size.height, 1)
-                                stagedSplitRatio = Self.clampedSplitRatio(newRatio, availableHeight: geometry.size.height)
-                            }
-                            .onEnded { _ in
-                                if let finalRatio = stagedSplitRatio {
-                                    splitRatio = finalRatio
-                                }
-                                stagedSplitRatio = nil
-                                splitDragStartRatio = nil
-                            }
+                        ApexSplitDividerHandle.resizeGesture(
+                            preview: $stagedSplitRatio,
+                            position: { Self.clampedSplitRatio(initialRatio + $0.height / max(geometry.size.height, 1), availableHeight: geometry.size.height) },
+                            commit: { splitRatio = $0 }
+                        )
                     )
                     
                     // Integrated SFTP Panel with live observed bindings

@@ -52,7 +52,7 @@ public struct ReleaseInfo: Codable, Equatable, Sendable, Identifiable {
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         let stripped: String
-        if let regex = try? NSRegularExpression(pattern: "<!--[\\s\\S]*?-->", options: []) {
+        if let regex = try? NSRegularExpression(pattern: "<!--[\\s\\S]*?(?:-->|$)", options: []) {
             let range = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
             stripped = regex.stringByReplacingMatches(in: normalized, options: [], range: range, withTemplate: "")
         } else {
@@ -66,7 +66,7 @@ public struct ReleaseInfo: Codable, Equatable, Sendable, Identifiable {
             collapsed = stripped
         }
         let trimmed = collapsed.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? "包含稳定性增强与性能优化。" : trimmed
+        return trimmed.isEmpty ? L10n.noReleaseNotes : trimmed
     }
 }
 
@@ -220,8 +220,10 @@ public final class UpdateManager: ObservableObject {
             return
         }
         if shouldPrompt { isUpdateSheetPresented = true }
-        guard !isChecking else { return }
+        guard !isChecking, !isDownloading else { return }
+        if case .readyToRestart = status { return }
         isChecking = true
+        latestRelease = nil
         status = .checking
         lastCheckedDate = Date()
         
@@ -286,6 +288,7 @@ public final class UpdateManager: ObservableObject {
             return
         }
         
+        latestRelease = rel
         guard let rawUrl = rel.packageUrl ?? (
             (rel.downloadUrl.hasSuffix(".tar.gz") || rel.downloadUrl.hasSuffix(".dmg")) ? rel.downloadUrl : nil
         ), let packageURL = URL(string: rawUrl) else {
@@ -303,7 +306,7 @@ public final class UpdateManager: ObservableObject {
             if let customDownloader = self.downloadFileHandler {
                 downloadedArchive = try await customDownloader(packageURL) { [weak self] received, total in
                     Task { @MainActor [weak self] in
-                        guard let self = self, self.isDownloading else { return }
+                        guard let self = self, self.isDownloading, case .downloading = self.status else { return }
                         let progress = total > 0 ? min(1.0, max(0.0, Double(received) / Double(total))) : 0.0
                         self.status = .downloading(progress: progress, totalBytes: total, receivedBytes: received)
                     }
@@ -311,7 +314,7 @@ public final class UpdateManager: ObservableObject {
             } else {
                 downloadedArchive = try await performDownload(from: packageURL, suggestedFilename: filename) { [weak self] received, total in
                     Task { @MainActor [weak self] in
-                        guard let self = self, self.isDownloading else { return }
+                        guard let self = self, self.isDownloading, case .downloading = self.status else { return }
                         let progress = total > 0 ? min(1.0, max(0.0, Double(received) / Double(total))) : 0.0
                         self.status = .downloading(progress: progress, totalBytes: total, receivedBytes: received)
                     }

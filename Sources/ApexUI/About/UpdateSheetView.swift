@@ -35,472 +35,200 @@ public struct UpdateSheetView: View {
         )
     }
     
+    private var currentBuild: String {
+        L10n.updateCurrentVersionBuild(version: updateManager.currentVersion, build: updateManager.currentBuild)
+    }
+
+    private func matchingRelease(_ version: String) -> ReleaseInfo? {
+        updateManager.latestRelease.flatMap { $0.version == version ? $0 : nil }
+    }
+
     @ViewBuilder
     private var contentView: some View {
-        switch updateManager.status {
-        case .checking:
-            checkingView
-            
-        case .updateAvailable(let release):
-            updateAvailableView(release: release)
-            
-        case .downloading(let progress, let totalBytes, let receivedBytes):
-            downloadingView(progress: progress, totalBytes: totalBytes, receivedBytes: receivedBytes)
-            
-        case .preparing(let message):
-            preparingView(message: message)
-            
-        case .readyToRestart(let version, _):
-            readyToRestartView(version: version)
-            
-        case .upToDate(let currentVersion):
-            upToDateView(currentVersion: currentVersion)
-            
-        case .failed(let message):
-            failedView(message: message)
-            
-        case .idle:
-            idleView
-        }
-    }
-
-    // MARK: - Idle View
-    private var idleView: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
-                .font(.system(size: 40))
-                .foregroundColor(ApexStyle.accent)
-
-            Text(L10n.softwareUpdateTitle)
-                .font(.headline)
-
-            Text(L10n.updateCurrentVersionBuild(version: updateManager.currentVersion, build: updateManager.currentBuild))
-                .font(.subheadline)
-                .monospacedDigit()
-                .foregroundColor(ApexStyle.secondary)
-
+        VStack(alignment: .leading, spacing: 14) {
+            switch updateManager.status {
+            case .idle:
+                idleView
+            case .checking:
+                header(L10n.checkingForUpdates, subtitle: currentBuild)
+                statusMessage(L10n.updateCheckInProgress, icon: "network")
+            case .updateAvailable(let release):
+                header(L10n.updateAvailableTitle,
+                       subtitle: "AetherTerm v\(release.version)  " + L10n.updateCurrentVersionInline(updateManager.currentVersion),
+                       icon: "arrow.down.circle.fill", size: release.packageSize)
+                ReleaseNotesPanel(release: release)
+            case .upToDate(let version):
+                header(L10n.upToDateTitle, subtitle: "AetherTerm v\(version)", icon: "checkmark.circle.fill", tint: ApexStyle.success)
+                ReleaseNotesPanel(release: matchingRelease(version))
+            case .downloading(let progress, let total, let received):
+                header(L10n.downloadingUpdate, subtitle: targetVersion, icon: "arrow.down.circle.fill")
+                downloadProgress(progress, total: total, received: received)
+                ReleaseNotesPanel(release: updateManager.latestRelease)
+            case .preparing(let message):
+                header(L10n.preparingUpdate, subtitle: message)
+                ReleaseNotesPanel(release: updateManager.latestRelease)
+            case .readyToRestart(let version, _):
+                header(L10n.readyToRestartTitle, subtitle: String(format: L10n.readyToRestartDesc, version),
+                       icon: "checkmark.circle.fill", tint: ApexStyle.success)
+                ReleaseNotesPanel(release: matchingRelease(version))
+            case .failed(let message):
+                header(L10n.updateFailedTitle, subtitle: targetVersion,
+                       icon: "exclamationmark.triangle.fill", tint: ApexStyle.warning)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(L10n.updateErrorDetails).font(ApexStyle.headlineFont)
+                    ScrollView {
+                        Text(verbatim: message)
+                            .font(ApexStyle.bodyFont)
+                            .lineSpacing(3)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
             HStack(spacing: ApexStyle.s2) {
-                Spacer()
-
-                ApexActionButton(
-                    L10n.closeWindow,
-                    tint: ApexStyle.secondary,
-                    size: .regular
-                ) {
-                    dismiss()
-                }
-                .keyboardShortcut(.cancelAction)
-
-                ApexActionButton(
-                    L10n.checkUpdatesNow,
-                    icon: "arrow.triangle.2.circlepath",
-                    tint: ApexStyle.accent,
-                    size: .regular,
-                    isProminent: true
-                ) {
-                    if updateManager.distributionChannel == .appStore {
-                        NSWorkspace.shared.open(DistributionChannel.appStoreURL)
-                    } else {
-                        Task {
-                            await updateManager.checkForUpdates(manual: true)
-                        }
-                    }
-                }
-                .keyboardShortcut(.defaultAction)
+                Spacer(minLength: 0)
+                actions
             }
-            .padding(.top, 8)
-        }
-        .padding(24)
-    }
-    
-    // MARK: - Checking View
-    private var checkingView: some View {
-        VStack(spacing: 16) {
-            ApexMiniSpinner(size: 28, lineWidth: 2.5, tint: ApexStyle.accent)
-            Text(L10n.checkingForUpdates)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundColor(ApexStyle.secondary)
-
-            HStack(spacing: ApexStyle.s2) {
-                Spacer()
-                ApexActionButton(
-                    L10n.closeWindow,
-                    tint: ApexStyle.secondary,
-                    size: .regular
-                ) {
-                    dismiss()
-                }
-                .keyboardShortcut(.cancelAction)
-            }
-            .padding(.top, 8)
-        }
-        .padding(24)
-        .frame(minHeight: 180)
-    }
-    
-    // MARK: - Update Available View
-    private func updateAvailableView(release: ReleaseInfo) -> some View {
-        let cleanedNotes = ReleaseInfo.sanitizedReleaseNotes(release.notes)
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 14) {
-                Image(systemName: "arrow.down.circle.fill")
-                    .apexHeaderIcon()
-                
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(L10n.updateAvailableTitle)
-                        .apexHeaderTitle()
-                    HStack(spacing: 6) {
-                        Text(L10n.updateNewVersion(release.version))
-                            .font(.subheadline.weight(.medium))
-                            .monospacedDigit()
-                            .foregroundStyle(ApexStyle.primary)
-                        Text(L10n.updateCurrentVersionInline(updateManager.currentVersion))
-                            .font(.caption)
-                            .monospacedDigit()
-                            .foregroundStyle(ApexStyle.secondary)
-                    }
-                    if let size = release.packageSize, size > 0 {
-                        Text("\(L10n.packageSizeLabel) \(formatBytes(size))")
-                            .font(.caption)
-                            .monospacedDigit()
-                            .foregroundStyle(ApexStyle.secondary)
-                    }
-                }
-                Spacer()
-            }
-            
-            VStack(alignment: .leading, spacing: 6) {
-                Text(L10n.releaseNotesSectionTitle)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(ApexStyle.secondary)
-                
-                ScrollView {
-                    formattedReleaseNotesView(cleanedNotes)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(ApexStyle.border.opacity(0.75), lineWidth: 0.75)
-                )
-            }
-            
-            HStack(spacing: ApexStyle.s2) {
-                Spacer()
-
-                ApexActionButton(
-                    L10n.remindLater,
-                    tint: ApexStyle.secondary,
-                    size: .regular
-                ) {
-                    dismiss()
-                }
-                .keyboardShortcut(.cancelAction)
-                
-                ApexActionButton(
-                    L10n.updateNow,
-                    icon: "arrow.down.to.line.compact",
-                    tint: ApexStyle.accent,
-                    size: .regular,
-                    isProminent: true
-                ) {
-                    Task {
-                        await updateManager.startInAppUpdate(release: release)
-                    }
-                }
-                .keyboardShortcut(.defaultAction)
-            }
+            .frame(minHeight: 30)
         }
         .padding(22)
     }
 
+    private var targetVersion: String {
+        guard let version = updateManager.latestRelease?.version.trimmingCharacters(in: .whitespacesAndNewlines),
+              !version.isEmpty else { return currentBuild }
+        return "AetherTerm v\(version)"
+    }
+
     @ViewBuilder
-    private func formattedReleaseNotesView(_ notes: String) -> some View {
-        let lines = notes.components(separatedBy: "\n")
-        VStack(alignment: .leading, spacing: 5) {
-            ForEach(Array(lines.enumerated()), id: \.offset) { _, rawLine in
-                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-                if trimmed.isEmpty {
-                    Spacer().frame(height: 2)
-                } else if trimmed.hasPrefix("### ") {
-                    Text(inlineMarkdown(String(trimmed.dropFirst(4))))
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(ApexStyle.primary)
-                        .padding(.top, 4)
-                } else if trimmed.hasPrefix("## ") {
-                    Text(inlineMarkdown(String(trimmed.dropFirst(3))))
-                        .font(.system(size: 13.5, weight: .bold))
-                        .foregroundStyle(ApexStyle.primary)
-                        .padding(.top, 2)
-                } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
-                    HStack(alignment: .top, spacing: 6) {
-                        Text("•")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(ApexStyle.secondary)
-                        Text(inlineMarkdown(String(trimmed.dropFirst(2))))
-                            .font(.system(size: 12))
-                            .foregroundStyle(ApexStyle.primary.opacity(0.92))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.leading, rawLine.hasPrefix("  ") ? 12 : 0)
+    private var idleView: some View {
+        header(L10n.softwareUpdateTitle, subtitle: currentBuild, icon: "arrow.triangle.2.circlepath")
+        statusMessage(L10n.updateCheckHint, icon: "macwindow")
+    }
+
+    private func header(_ title: String, subtitle: String, icon: String? = nil,
+                        tint: Color? = nil, size: Int64? = nil) -> some View {
+        HStack(spacing: 12) {
+            if let icon {
+                if let tint {
+                    Image(systemName: icon)
+                        .font(.system(size: 32, weight: .medium))
+                        .foregroundStyle(tint)
+                        .frame(width: 36, height: 36)
+                        .accessibilityHidden(true)
                 } else {
-                    Text(inlineMarkdown(trimmed))
-                        .font(.system(size: 12))
-                        .foregroundStyle(ApexStyle.primary.opacity(0.9))
-                        .fixedSize(horizontal: false, vertical: true)
+                    Image(systemName: icon).apexHeaderIcon()
                 }
+            } else {
+                ApexMiniSpinner(size: 26, lineWidth: 2.5, tint: ApexStyle.accent)
+                    .frame(width: 36, height: 36)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: title).apexHeaderTitle()
+                Text(verbatim: subtitle)
+                    .font(ApexStyle.subheadlineFont)
+                    .monospacedDigit()
+                    .foregroundStyle(ApexStyle.secondary)
+                    .lineLimit(2)
+                    .help(subtitle)
+            }
+            Spacer(minLength: 0)
+            if let size, size > 0 {
+                Text(formatBytes(size))
+                    .font(ApexStyle.captionFont)
+                    .foregroundStyle(ApexStyle.secondary)
+                    .accessibilityLabel(L10n.packageSizeLabel + formatBytes(size))
             }
         }
-        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func inlineMarkdown(_ text: String) -> AttributedString {
-        if let parsed = try? AttributedString(
-            markdown: text,
-            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
-            return parsed
+    private func statusMessage(_ message: String, icon: String) -> some View {
+        VStack(spacing: 12) {
+            Image(systemName: icon).font(.system(size: 28)).accessibilityHidden(true)
+            Text(verbatim: message).font(ApexStyle.bodyFont).multilineTextAlignment(.center)
         }
-        return AttributedString(text)
+        .foregroundStyle(ApexStyle.secondary)
+        .padding(18)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: 8))
     }
-    
-    // MARK: - Downloading View
-    private func downloadingView(progress: Double, totalBytes: Int64, receivedBytes: Int64) -> some View {
-        VStack(spacing: 18) {
-            HStack(spacing: 14) {
-                ZStack {
-                    Circle()
-                        .fill(ApexStyle.accent.opacity(0.12))
-                        .frame(width: 48, height: 48)
-                    Image(systemName: "arrow.down.circle.fill")
-                        .font(.system(size: 32))
-                        .foregroundColor(ApexStyle.accent)
-                }
-                
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(L10n.downloadingUpdate)
-                        .font(.headline)
-                    if let version = updateManager.latestRelease?.version.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !version.isEmpty {
-                        Text(L10n.updateVersionLabel(version))
-                            .font(.caption)
-                            .foregroundColor(ApexStyle.secondary)
-                    }
-                }
-                Spacer()
+
+    private func downloadProgress(_ progress: Double, total: Int64, received: Int64) -> some View {
+        let fraction = progress.isFinite ? min(1, max(0, progress)) : 0
+        return VStack(spacing: 6) {
+            if total > 0 {
+                ApexLinearProgressBar(value: fraction, tint: ApexStyle.accent, height: 5)
+            } else {
+                ApexIndeterminateProgressBar(tint: ApexStyle.accent, height: 5)
             }
-            
-            VStack(spacing: 8) {
-                if totalBytes > 0 {
-                    ApexLinearProgressBar(value: min(1.0, max(0.0, progress)), tint: ApexStyle.accent, height: 5)
+            HStack {
+                Text(total > 0 ? "\(formatBytes(received)) / \(formatBytes(total))" : formatBytes(received))
+                Spacer()
+                if total > 0 { Text("\(Int(fraction * 100))%") }
+            }
+            .font(ApexStyle.captionFont)
+            .monospacedDigit()
+        }
+    }
+
+    @ViewBuilder
+    private var actions: some View {
+        switch updateManager.status {
+        case .idle:
+            closeButton
+            ApexActionButton(L10n.checkUpdatesNow, icon: "arrow.triangle.2.circlepath", tint: ApexStyle.accent,
+                             size: .regular, isProminent: true) {
+                if updateManager.distributionChannel == .appStore {
+                    NSWorkspace.shared.open(DistributionChannel.appStoreURL)
                 } else {
-                    ApexIndeterminateProgressBar(tint: ApexStyle.accent, height: 5)
-                }
-                
-                HStack {
-                    let receivedStr = formatBytes(receivedBytes)
-                    let totalStr = totalBytes > 0 ? formatBytes(totalBytes) : "--"
-                    Text("\(receivedStr) / \(totalStr)")
-                        .font(.caption)
-                        .monospacedDigit()
-                        .foregroundColor(ApexStyle.secondary)
-                    
-                    Spacer()
-                    
-                    if totalBytes > 0 {
-                        Text("\(Int(progress * 100))%")
-                            .font(.caption.bold())
-                            .monospacedDigit()
-                            .foregroundColor(ApexStyle.primary)
-                    }
+                    Task { await updateManager.checkForUpdates(manual: true) }
                 }
             }
-            .padding(.vertical, 4)
-            
-            HStack(spacing: ApexStyle.s2) {
-                Spacer()
-                ApexActionButton(
-                    L10n.cancelDownload,
-                    tint: ApexStyle.error,
-                    size: .regular
-                ) {
-                    updateManager.cancelUpdate()
-                }
+            .keyboardShortcut(.defaultAction)
+        case .checking, .preparing:
+            closeButton
+        case .upToDate:
+            ApexActionButton(L10n.closeWindow, tint: ApexStyle.accent, size: .regular, isProminent: true) { dismiss() }
+                .keyboardShortcut(.defaultAction)
+        case .updateAvailable(let release):
+            ApexActionButton(L10n.remindLater, tint: ApexStyle.secondary, size: .regular) { dismiss() }
                 .keyboardShortcut(.cancelAction)
+            ApexActionButton(L10n.updateNow, icon: "arrow.down.to.line.compact", tint: ApexStyle.accent,
+                             size: .regular, isProminent: true) {
+                Task { await updateManager.startInAppUpdate(release: release) }
             }
-        }
-        .padding(24)
-    }
-    
-    // MARK: - Preparing View
-    private func preparingView(message: String) -> some View {
-        VStack(spacing: 16) {
-            ApexMiniSpinner(size: 28, lineWidth: 2.5, tint: ApexStyle.accent)
-            Text(L10n.preparingUpdate)
-                .font(.headline)
-            Text(message)
-                .font(.caption)
-                .foregroundColor(ApexStyle.secondary)
-        }
-        .padding(24)
-        .frame(minHeight: 160)
-    }
-    
-    // MARK: - Ready To Restart View
-    private func readyToRestartView(version: String) -> some View {
-        VStack(spacing: 18) {
-            HStack(spacing: 14) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 44))
-                    .foregroundColor(ApexStyle.success)
-                    .shadow(color: ApexStyle.success.opacity(0.3), radius: 8)
-                
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(L10n.readyToRestartTitle)
-                        .font(.headline)
-                    Text(String(format: L10n.readyToRestartDesc, version))
-                        .font(.subheadline)
-                        .foregroundColor(ApexStyle.secondary)
-                }
-                Spacer()
-            }
-            
-            HStack(spacing: ApexStyle.s2) {
-                Spacer()
-
-                ApexActionButton(
-                    L10n.restartLater,
-                    tint: ApexStyle.secondary,
-                    size: .regular
-                ) {
+            .keyboardShortcut(.defaultAction)
+        case .downloading:
+            ApexActionButton(L10n.cancelDownload, tint: ApexStyle.error, size: .regular) { updateManager.cancelUpdate() }
+                .keyboardShortcut(.cancelAction)
+        case .readyToRestart:
+            ApexActionButton(L10n.restartLater, tint: ApexStyle.secondary, size: .regular) { dismiss() }
+                .keyboardShortcut(.cancelAction)
+            ApexActionButton(L10n.restartAndInstall, icon: "arrow.clockwise.circle.fill", tint: ApexStyle.success,
+                             size: .regular, isProminent: true) { updateManager.relaunchAndInstall() }
+                .keyboardShortcut(.defaultAction)
+        case .failed:
+            closeButton
+            if let release = updateManager.latestRelease, let url = URL(string: release.downloadUrl) {
+                ApexActionButton(L10n.openGitHubDownload, icon: "safari", tint: ApexStyle.accent, size: .regular) {
+                    NSWorkspace.shared.open(url)
                     dismiss()
                 }
-                .keyboardShortcut(.cancelAction)
-                
-                ApexActionButton(
-                    L10n.restartAndInstall,
-                    icon: "arrow.clockwise.circle.fill",
-                    tint: ApexStyle.success,
-                    size: .regular,
-                    isProminent: true
-                ) {
-                    updateManager.relaunchAndInstall()
-                }
-                .keyboardShortcut(.defaultAction)
             }
-            .padding(.top, 8)
+            ApexActionButton(L10n.retry, icon: "arrow.clockwise", tint: ApexStyle.accent, size: .regular, isProminent: true) {
+                Task { await Self.performRetry(using: updateManager) }
+            }
+            .keyboardShortcut(.defaultAction)
         }
-        .padding(24)
     }
-    
-    // MARK: - Up-to-Date View
-    private func upToDateView(currentVersion: String) -> some View {
-        VStack(spacing: 16) {
-            Image(systemName: "checkmark.seal.fill")
-                .font(.system(size: 42))
-                .foregroundColor(ApexStyle.success)
-                .shadow(color: ApexStyle.success.opacity(0.3), radius: 8)
-            
-            Text(L10n.upToDateTitle)
-                .font(.headline)
-            
-            Text(String(format: L10n.upToDateDesc, currentVersion as CVarArg))
-                .font(.subheadline)
-                .foregroundColor(ApexStyle.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 10)
-            
-            HStack(spacing: ApexStyle.s2) {
-                ApexActionButton(
-                    L10n.closeWindow,
-                    tint: ApexStyle.accent,
-                    size: .regular,
-                    isProminent: true
-                ) {
-                    dismiss()
-                }
-                .keyboardShortcut(.defaultAction)
-            }
-            .padding(.top, 6)
-        }
-        .padding(24)
-    }
-    
-    // MARK: - Failed View
-    private func failedView(message: String) -> some View {
-        VStack(spacing: 16) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 40))
-                .foregroundColor(ApexStyle.warning)
-            
-            Text(L10n.updateFailedTitle)
-                .font(.headline)
-            
-            ViewThatFits(in: .vertical) {
-                Text(message)
-                    .font(.caption)
-                    .foregroundColor(ApexStyle.secondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity)
-                    .padding(.horizontal, 10)
-                    .textSelection(.enabled)
 
-                ScrollView {
-                    Text(message)
-                        .font(.caption)
-                        .foregroundColor(ApexStyle.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity)
-                        .padding(.horizontal, 10)
-                        .textSelection(.enabled)
-                }
-                .frame(height: 160)
-            }
-            .frame(maxHeight: 160)
-            
-            HStack(spacing: ApexStyle.s2) {
-                Spacer()
-
-                ApexActionButton(
-                    L10n.closeWindow,
-                    tint: ApexStyle.secondary,
-                    size: .regular
-                ) {
-                    dismiss()
-                }
-                .keyboardShortcut(.cancelAction)
-                
-                if let release = updateManager.latestRelease, let url = URL(string: release.downloadUrl) {
-                    ApexActionButton(
-                        L10n.openGitHubDownload,
-                        icon: "safari",
-                        tint: ApexStyle.accent,
-                        size: .regular
-                    ) {
-                        NSWorkspace.shared.open(url)
-                        dismiss()
-                    }
-                }
-                
-                ApexActionButton(
-                    L10n.retry,
-                    icon: "arrow.clockwise",
-                    tint: ApexStyle.accent,
-                    size: .regular,
-                    isProminent: true
-                ) {
-                    Task {
-                        await Self.performRetry(using: updateManager)
-                    }
-                }
-                .keyboardShortcut(.defaultAction)
-            }
-            .padding(.top, 8)
-        }
-        .padding(24)
+    private var closeButton: some View {
+        ApexActionButton(L10n.closeWindow, tint: ApexStyle.secondary, size: .regular) { dismiss() }
+            .keyboardShortcut(.cancelAction)
     }
 
     @MainActor
@@ -515,5 +243,84 @@ public struct UpdateSheetView: View {
     private func formatBytes(_ bytes: Int64) -> String {
         guard bytes > 0 else { return "0 B" }
         return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+}
+
+// Keep Markdown parsing independent of frequent download progress notifications.
+private struct ReleaseNotesPanel: View {
+    let release: ReleaseInfo?
+    @ObservedObject private var settings = AppSettings.shared
+
+    var body: some View {
+        let notes = release.map { ReleaseInfo.sanitizedReleaseNotes($0.notes) } ?? L10n.noReleaseNotes
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(L10n.releaseNotesSectionTitle)
+                    .font(ApexStyle.headlineFont)
+                Spacer()
+                if let date = release?.releaseDate, !date.isEmpty {
+                    Text(verbatim: date)
+                        .font(ApexStyle.captionFont)
+                        .monospacedDigit()
+                        .foregroundStyle(ApexStyle.secondary)
+                }
+            }
+            Group {
+                if notes != L10n.noReleaseNotes {
+                    ScrollView {
+                        formattedReleaseNotesView(notes)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                    }
+                    .id(release?.version)
+                } else {
+                    Text(L10n.noReleaseNotes)
+                        .font(ApexStyle.bodyFont)
+                        .foregroundStyle(ApexStyle.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(ApexStyle.subtleSurface, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ApexStyle.border, lineWidth: 0.75))
+        }
+    }
+
+    @ViewBuilder
+    private func formattedReleaseNotesView(_ notes: String) -> some View {
+        let lines = notes.split(separator: "\n")
+        VStack(alignment: .leading, spacing: 7) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { index, rawLine in
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                let hashes = line.prefix { $0 == "#" }.count
+                if (1...6).contains(hashes), line.dropFirst(hashes).first == " " {
+                    Text(inlineMarkdown(String(line.dropFirst(hashes + 1))))
+                        .font(ApexStyle.headlineFont)
+                        .padding(.top, index == 0 ? 0 : 5)
+                } else if line.hasPrefix("- ") || line.hasPrefix("* ") {
+                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                        Text("•").foregroundStyle(ApexStyle.accent)
+                        Text(inlineMarkdown(String(line.dropFirst(2))))
+                    }
+                    .padding(.leading, rawLine.hasPrefix("  ") ? 12 : 0)
+                } else if !line.isEmpty {
+                    Text(inlineMarkdown(line))
+                }
+            }
+        }
+        .font(ApexStyle.bodyFont)
+        .foregroundStyle(ApexStyle.primary)
+        .lineSpacing(3)
+        .fixedSize(horizontal: false, vertical: true)
+        .textSelection(.enabled)
+    }
+
+    private func inlineMarkdown(_ text: String) -> AttributedString {
+        if let parsed = try? AttributedString(
+            markdown: text,
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return parsed
+        }
+        return AttributedString(text)
     }
 }

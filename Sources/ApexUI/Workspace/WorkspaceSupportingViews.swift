@@ -265,19 +265,19 @@ public struct WorkspaceMainAreaWithMetricsDock: View {
     var onRequestClosePane: ((UUID) -> Void)? = nil
     @Binding var isSFTPVisible: Bool
     @Binding var splitRatio: CGFloat
-    @Binding var splitDragStartRatio: CGFloat?
     @ObservedObject var metricsPresentation: MetricsDetailPresentation
     @Binding var metricsDockWidth: CGFloat
-    @Binding var metricsDockDragStartWidth: CGFloat?
     let transferPresentation: TransferDrawerPresentation
     var isTabActive: Bool = true
-    @State private var stagedMetricsDockWidth: CGFloat?
+    @GestureState private var stagedMetricsDockWidth: CGFloat?
 
     nonisolated public static func clampedDockedWidth(preferred: CGFloat, availableTotalWidth: CGFloat) -> CGFloat {
         let dividerWidth: CGFloat = 8
         let maxAllowed = max(0, availableTotalWidth - minTerminalWidthAlongsideDockedMetrics - dividerWidth)
         if maxAllowed < 240 {
-            return max(0, min(preferred, floor((availableTotalWidth - dividerWidth) * 0.48)))
+            let upper = max(maxAllowed, floor((availableTotalWidth - dividerWidth) * 0.48))
+            let lower = min(upper, max(160, maxAllowed))
+            return min(max(preferred, lower), upper)
         }
         let upper = min(maxDockedMetricsWidth, maxAllowed)
         let lower = min(minDockedMetricsWidth, upper)
@@ -286,9 +286,9 @@ public struct WorkspaceMainAreaWithMetricsDock: View {
 
     public var body: some View {
         GeometryReader { geo in
-            let preferredDockWidth = stagedMetricsDockWidth ?? metricsDockWidth
+            let initialWidth = Self.clampedDockedWidth(preferred: metricsDockWidth, availableTotalWidth: geo.size.width)
             let effectiveDockedWidth = metricsPresentation.showsDockedPanel
-                ? Self.clampedDockedWidth(preferred: preferredDockWidth, availableTotalWidth: geo.size.width)
+                ? (stagedMetricsDockWidth ?? initialWidth)
                 : 0
             HStack(spacing: 0) {
                 WorkspaceActiveTabSplitView(
@@ -300,7 +300,6 @@ public struct WorkspaceMainAreaWithMetricsDock: View {
                     onRequestClosePane: onRequestClosePane,
                     isSFTPVisible: $isSFTPVisible,
                     splitRatio: $splitRatio,
-                    splitDragStartRatio: $splitDragStartRatio,
                     transferPresentation: transferPresentation,
                     isTabActive: isTabActive
                 )
@@ -328,25 +327,11 @@ public struct WorkspaceMainAreaWithMetricsDock: View {
                             }
                         }
                         .gesture(
-                            DragGesture()
-                                .onChanged { value in
-                                    let start = metricsDockDragStartWidth ?? effectiveDockedWidth
-                                    if metricsDockDragStartWidth == nil {
-                                        metricsDockDragStartWidth = start
-                                    }
-                                    let proposed = start - value.translation.width
-                                    stagedMetricsDockWidth = Self.clampedDockedWidth(
-                                        preferred: proposed,
-                                        availableTotalWidth: geo.size.width
-                                    )
-                                }
-                                .onEnded { _ in
-                                    if let finalWidth = stagedMetricsDockWidth {
-                                        metricsDockWidth = finalWidth
-                                    }
-                                    stagedMetricsDockWidth = nil
-                                    metricsDockDragStartWidth = nil
-                                }
+                            ApexSplitDividerHandle.resizeGesture(
+                                preview: $stagedMetricsDockWidth,
+                                position: { Self.clampedDockedWidth(preferred: initialWidth - $0.width, availableTotalWidth: geo.size.width) },
+                                commit: { metricsDockWidth = $0 }
+                            )
                         )
 
                     WorkspaceDockedMetricsPanel(

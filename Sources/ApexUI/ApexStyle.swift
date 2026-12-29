@@ -734,6 +734,25 @@ public struct ApexMenuTrigger: View {
 
 /// Tactile split divider handle with smooth hover expansion and accent glow conforming to macOS Liquid Class HIG
 public struct ApexSplitDividerHandle: View {
+    // The handle moves during layout. Measure translation in a fixed coordinate space.
+    static var resizeGesture: DragGesture {
+        DragGesture(minimumDistance: 1, coordinateSpace: .global)
+    }
+
+    // SwiftUI clears the preview even when the drag is cancelled without onEnded.
+    static func resizeGesture(
+        preview: GestureState<CGFloat?>,
+        position: @escaping (CGSize) -> CGFloat,
+        commit: @escaping (CGFloat) -> Void
+    ) -> some Gesture {
+        resizeGesture
+            .updating(preview) { value, state, transaction in
+                transaction.disablesAnimations = true
+                state = position(value.translation)
+            }
+            .onEnded { commit(position($0.translation)) }
+    }
+
     public let isVertical: Bool
     public let background: Color?
     
@@ -751,7 +770,7 @@ public struct ApexSplitDividerHandle: View {
                     Spacer()
                     Capsule()
                         .fill(isHovered ? ApexStyle.accent : ApexStyle.secondary.opacity(0.45))
-                        .frame(width: isHovered ? 4 : 3, height: isHovered ? 38 : 30)
+                        .frame(width: 3, height: 30)
                         .shadow(color: isHovered ? ApexStyle.accent.opacity(0.5) : Color.clear, radius: 4)
                     Spacer()
                 }
@@ -761,7 +780,7 @@ public struct ApexSplitDividerHandle: View {
                     Spacer()
                     Capsule()
                         .fill(isHovered ? ApexStyle.accent : ApexStyle.secondary.opacity(0.45))
-                        .frame(width: isHovered ? 42 : 34, height: isHovered ? 4 : 3)
+                        .frame(width: 34, height: 3)
                         .shadow(color: isHovered ? ApexStyle.accent.opacity(0.5) : Color.clear, radius: 4)
                     Spacer()
                 }

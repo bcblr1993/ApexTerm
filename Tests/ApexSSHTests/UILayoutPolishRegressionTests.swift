@@ -13,6 +13,26 @@ final class UILayoutPolishRegressionTests: XCTestCase {
             .deletingLastPathComponent()
     }
 
+    func testWorkspaceDividersTrackPointerInStableCoordinates() throws {
+        let drag = ApexSplitDividerHandle.resizeGesture
+        XCTAssertEqual(drag.coordinateSpace, .global)
+        XCTAssertLessThanOrEqual(drag.minimumDistance, 1)
+
+        for file in ["WorkspaceSupportingViews.swift", "WorkspaceView.swift"] {
+            let source = try String(
+                contentsOf: repoRoot().appendingPathComponent("Sources/ApexUI/Workspace/\(file)"),
+                encoding: .utf8
+            )
+            let handles = source.components(separatedBy: "ApexSplitDividerHandle(").dropFirst()
+            XCTAssertFalse(handles.isEmpty)
+            for handle in handles {
+                let gesture = handle.components(separatedBy: ".onChanged").first ?? ""
+                XCTAssertTrue(gesture.contains("ApexSplitDividerHandle.resizeGesture"),
+                              "\(file) divider must track small movements independently of its own position")
+            }
+        }
+    }
+
     // MARK: - 1. CloudSyncSettingsView uses aligned rows & avoids URL links in TextField labels
 
     func testCloudSyncSettingsAvoidsWrappedURLLabelsAndUsesAlignedFormRows() throws {
@@ -135,6 +155,47 @@ final class UILayoutPolishRegressionTests: XCTestCase {
         XCTAssertLessThanOrEqual(ApexStyle.maxSidebarWidth, 300, "Sidebar max width should stay restrained (<= 300pt)")
     }
 
+    func testUpdateNotesScrollForAvailableAndMatchingInstalledVersion() throws {
+        let manager = UpdateManager.shared
+        let saved = (manager.status, manager.latestRelease)
+        defer { (manager.status, manager.latestRelease) = saved }
+        let release = ReleaseInfo(version: "2.0.1", releaseDate: "2026-12-28", title: "AetherTerm",
+                                  notes: String(repeating: "### Improvements\n- **Terminal** layout\n", count: 30),
+                                  downloadUrl: "https://example.invalid")
+        manager.latestRelease = release
+        func scrollView(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            for child in view.subviews {
+                if let scroll = scrollView(in: child) { return scroll }
+            }
+            return nil
+        }
+        for status in [UpdateCheckStatus.updateAvailable(release), .upToDate(currentVersion: release.version),
+                       .downloading(progress: 0.3, totalBytes: 100, receivedBytes: 30),
+                       .preparing(message: "Checking"),
+                       .readyToRestart(version: release.version, stagingAppURL: FileManager.default.temporaryDirectory),
+                       .upToDate(currentVersion: "2.0.2")] {
+            manager.status = status
+            let host = NSHostingView(rootView: UpdateSheetView().apexTheme())
+            host.frame.size = CGSize(width: UpdateSheetView.sheetWidth, height: UpdateSheetView.sheetHeight)
+            let window = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.contentView = host
+            window.layoutIfNeeded()
+            host.layoutSubtreeIfNeeded()
+            let scroll = scrollView(in: host)
+            if status == .upToDate(currentVersion: "2.0.2") {
+                XCTAssertNil(scroll, "Never present another version’s notes as installed")
+            } else {
+                let viewport = try XCTUnwrap(scroll, "Missing release notes for \(status)")
+                XCTAssertGreaterThan(viewport.contentSize.height, 150)
+                XCTAssertGreaterThan(viewport.documentView?.frame.height ?? 0, viewport.contentSize.height)
+            }
+        }
+        XCTAssertEqual(ReleaseInfo.sanitizedReleaseNotes("<!-- aethernative hidden -->"), "此版本暂无更新日志。")
+    }
+
     // MARK: - 5c. UpdateSheetView strips hidden HTML metadata comments & uses fixed non-clipping sheet height
 
     func testUpdateSheetStripsHiddenMetadataAndUsesFixedHeight() async throws {
@@ -155,6 +216,7 @@ final class UILayoutPolishRegressionTests: XCTestCase {
               - {"zh":"项目","en":"Item"}
         -->
         """
+        XCTAssertEqual(ReleaseInfo.sanitizedReleaseNotes("Visible\n<!-- aethernative\nsummary: internal"), "Visible")
         let cleaned = ReleaseInfo.sanitizedReleaseNotes(rawBody)
         XCTAssertFalse(cleaned.contains("aethernative"), "Hidden website sync metadata must be stripped from in-app notes")
         XCTAssertFalse(cleaned.contains("<!--"), "HTML comments must be stripped from in-app notes")
@@ -532,6 +594,8 @@ final class UILayoutPolishRegressionTests: XCTestCase {
 
         // 13: UpdateSheetView (.updateAvailable with hidden aethernative metadata stripped)
         let originalStatus = UpdateManager.shared.status
+        let originalRelease = UpdateManager.shared.latestRelease
+        defer { UpdateManager.shared.latestRelease = originalRelease }
         let originalVersion = UpdateManager.shared.customCurrentVersion
         defer {
             UpdateManager.shared.status = originalStatus
@@ -576,6 +640,19 @@ final class UILayoutPolishRegressionTests: XCTestCase {
             dark: true,
             to: outDir.appendingPathComponent("14_update_sheet_dark.png")
         )
+
+        if case .updateAvailable(let release) = UpdateManager.shared.status {
+            UpdateManager.shared.latestRelease = release
+            UpdateManager.shared.customCurrentVersion = release.version
+            UpdateManager.shared.status = .upToDate(currentVersion: release.version)
+            settings.themePreset = .nativeLight
+            try renderSnapshot(
+                UpdateSheetView().apexTheme(),
+                size: CGSize(width: UpdateSheetView.sheetWidth, height: UpdateSheetView.sheetHeight),
+                dark: false,
+                to: outDir.appendingPathComponent("14_update_current_light.png")
+            )
+        }
 
         // 18-21: FolderManagerSheet & FolderStylePickerContent (Light & Dark)
         let folderPreviewDir = FileManager.default.temporaryDirectory.appendingPathComponent("apex_folder_preview_\(UUID().uuidString)")

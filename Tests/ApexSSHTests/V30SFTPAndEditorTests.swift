@@ -12,7 +12,7 @@ final class V30SFTPAndEditorTests: XCTestCase {
 
     private func makeIsolatedDefaults() -> (UserDefaults, String) {
         let suiteName = "V30SFTPAndEditorTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryTestUserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomainAndPlist(forName: suiteName)
         return (defaults, suiteName)
     }

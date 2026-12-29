@@ -556,8 +556,7 @@ private struct QuickSnippetPill: View {
             )
             .shadow(color: isHovered ? Color.black.opacity(0.06) : Color.clear, radius: 2, x: 0, y: 1)
             .foregroundColor(isHovered ? ApexStyle.primary : ApexStyle.primary.opacity(0.85))
-            .scaleEffect(isHovered ? 1.02 : 1.0)
-            .animation(ApexStyle.springSnappy, value: isHovered)
+            .animation(ApexStyle.hoverTransition, value: isHovered)
         }
         .buttonStyle(.plain)
         .onHover { hovering in

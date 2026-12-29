@@ -194,7 +194,7 @@ public final class BitwardenSyncBackend: CloudStorageBackend, @unchecked Sendabl
         cfg.httpMaximumConnectionsPerHost = 4
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 90
-        return URLSession(configuration: cfg)
+        return URLSession(configuration: cfg, delegate: HTTPSOnlyRedirectDelegate.shared, delegateQueue: nil)
     }()
 
     private static let corruptedTimestampLock = NSLock()
@@ -470,8 +470,18 @@ public final class BitwardenSyncBackend: CloudStorageBackend, @unchecked Sendabl
     public func readPayloadDataAsync() async throws -> Data? {
         let endpoints = try Self.resolveEndpoints(from: config.serverURLString)
         let targetName = try Self.validateItemName(config.itemName)
-        let session = try await ensureAuthenticatedSession(endpoints: endpoints, forceRefresh: false)
-        let syncDoc = try await fetchVaultSync(endpoints: endpoints, token: session.token)
+        var session = try await ensureAuthenticatedSession(endpoints: endpoints, forceRefresh: false)
+        let syncDoc: VaultSyncDocument
+        do {
+            syncDoc = try await fetchVaultSync(endpoints: endpoints, token: session.token)
+        } catch BitwardenSyncError.httpError(401, _) {
+            stateLock.withLock {
+                state.accessToken = nil
+                state.tokenExpiresAt = nil
+            }
+            session = try await ensureAuthenticatedSession(endpoints: endpoints, forceRefresh: true)
+            syncDoc = try await fetchVaultSync(endpoints: endpoints, token: session.token)
+        }
         let userKey = try await resolveUserKey(
             endpoints: endpoints,
             protectedKeyFromProfile: syncDoc.profileKey,
@@ -742,8 +752,18 @@ public final class BitwardenSyncBackend: CloudStorageBackend, @unchecked Sendabl
         }
 
         let endpoints = try Self.resolveEndpoints(from: config.serverURLString)
-        let session = try await ensureAuthenticatedSession(endpoints: endpoints, forceRefresh: false)
-        let syncDoc = try await fetchVaultSync(endpoints: endpoints, token: session.token)
+        var session = try await ensureAuthenticatedSession(endpoints: endpoints, forceRefresh: false)
+        let syncDoc: VaultSyncDocument
+        do {
+            syncDoc = try await fetchVaultSync(endpoints: endpoints, token: session.token)
+        } catch BitwardenSyncError.httpError(401, _) {
+            stateLock.withLock {
+                state.accessToken = nil
+                state.tokenExpiresAt = nil
+            }
+            session = try await ensureAuthenticatedSession(endpoints: endpoints, forceRefresh: true)
+            syncDoc = try await fetchVaultSync(endpoints: endpoints, token: session.token)
+        }
         let userKey = try await resolveUserKey(
             endpoints: endpoints,
             protectedKeyFromProfile: syncDoc.profileKey,
@@ -908,7 +928,7 @@ public final class BitwardenSyncBackend: CloudStorageBackend, @unchecked Sendabl
                 let unchanged = existing?.keyRecord.privateKeyMaterial == localKey.privateKeyMaterial
                     && existing?.keyRecord.passphrase == localKey.passphrase
                     && existing?.keyRecord.name == localKey.name
-                if existing == nil || (strategy == .overwriteCloud && !unchanged) {
+                if existing == nil || !unchanged {
                     try await upsertSSHKeyCipher(
                         localKey: localKey,
                         existing: existing,

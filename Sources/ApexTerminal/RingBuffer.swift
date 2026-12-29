@@ -367,7 +367,8 @@ public final class TerminalRingBuffer: @unchecked Sendable {
     private var belowActiveSoftWrapped: [Bool] = []
     private var cursorCol: Int = 0
     private var currentStyle = SGRStyle(foreground: nil, index: nil, bold: false)
-    private var savedNormalStyle: SGRStyle? = nil
+    private var savedNormalStyle: SGRStyle?
+    private var savedNormalAutoWrap: Bool? = nil
     private var currentFgHex: String? { get { currentStyle.foreground } set { currentStyle.foreground = newValue } }
     private var currentANSIIndex: Int? { get { currentStyle.index } set { currentStyle.index = newValue } }
     private var currentBold: Bool { get { currentStyle.bold } set { currentStyle.bold = newValue } }
@@ -1550,7 +1551,31 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                             handleDECPrivateMode(finalChar: finalChar, param: csiParam)
                         }
                     } else if csiParam.hasPrefix(">") || csiParam.hasPrefix("<") || csiParam.hasPrefix("=") || hasIntermediates {
-                        _ = handleKittyOrModifyOtherKeysCSI(finalChar: finalChar, param: csiParam, hasIntermediates: hasIntermediates, queryResponses: &queryResponses)
+                        if !handleKittyOrModifyOtherKeysCSI(finalChar: finalChar, param: csiParam, hasIntermediates: hasIntermediates, queryResponses: &queryResponses) {
+                            // DA2 (CSI > c or CSI > 0 c)
+                            if !hasIntermediates && finalChar == "c" && (csiParam == ">" || csiParam == ">0") {
+                                queryResponses.append("\u{1B}[>0;10;1c")
+                            }
+                        }
+                    } else if finalChar == "c" && (csiParam.isEmpty || csiParam == "0") {
+                        // DA1 (Primary Device Attributes) — also acts as the Kitty keyboard probe terminator (`\e[?u\e[c`)
+                        queryResponses.append("\u{1B}[?62;22c")
+                    } else if finalChar == "n" && (csiParam == "5" || csiParam == "6") {
+                        // DSR (5n: Device Status OK) / CPR (6n: Cursor Position Report)
+                        if csiParam == "5" {
+                            queryResponses.append("\u{1B}[0n")
+                        } else {
+                            let row1Based: Int
+                            let col1Based: Int
+                            if screen != nil {
+                                row1Based = max(1, screenRow + 1)
+                                col1Based = max(1, screenColumn + 1)
+                            } else {
+                                row1Based = max(1, min(screenRows, count + 1))
+                                col1Based = max(1, cursorCol + 1)
+                            }
+                            queryResponses.append("\u{1B}[\(row1Based);\(col1Based)R")
+                        }
                     } else if screen != nil {
                         handleScreenCSI(finalChar: finalChar, param: csiParam)
                     } else if finalChar == "m" {
@@ -2102,9 +2127,11 @@ public final class TerminalRingBuffer: @unchecked Sendable {
             switch mode {
             case 1049, 1047, 47:
                 if isSet {
-                    if screen == nil {
-                        savedNormalStyle = currentStyle
-                    }
+                    // Per xterm semantics, re-entering alternate screen while already active is a no-op
+                    // (do not wipe an active full-screen TUI frame).
+                    guard screen == nil else { continue }
+                    savedNormalStyle = currentStyle
+                    savedNormalAutoWrap = _isAutoWrapEnabled
                     if mode == 1049 {
                         currentStyle = SGRStyle(foreground: nil, index: nil, bold: false)
                     }
@@ -2123,6 +2150,10 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                     _isOriginModeEnabled = false
                     _isCursorHidden = false
                     _isApplicationCursorKeys = false
+                    if let savedWrap = savedNormalAutoWrap {
+                        _isAutoWrapEnabled = savedWrap
+                        savedNormalAutoWrap = nil
+                    }
                     if let saved = savedNormalStyle {
                         currentStyle = saved
                         savedNormalStyle = nil
@@ -2442,13 +2473,12 @@ public final class TerminalRingBuffer: @unchecked Sendable {
                     activeCells[k] = styledEraseCell()
                 }
             } else if mode == 2 || mode == 3 {
+                clearOccupiedSlotsLocked()
                 head = 0
                 count = 0
                 _totalCommittedCount = 0
                 _normalClearEpoch += 1
                 _minRewoundCommittedCount = nil
-                buffer = [String](repeating: "", count: historyLimit)
-                softWrappedFlags = [Bool](repeating: false, count: historyLimit)
                 activeLine = ""
                 activeLineCols = 0
                 activeLineSoftWrapped = false
@@ -2511,7 +2541,7 @@ public final class TerminalRingBuffer: @unchecked Sendable {
             cursorCol = min(max(0, screenColumns - 1), max(0, col - 1))
         case "H", "f": // Cursor Position
             if param.contains(";") {
-                let parts = param.split(separator: ";")
+                let parts = param.split(separator: ";", omittingEmptySubsequences: false)
                 if parts.count >= 2, let col = Int(parts[1]) {
                     cursorCol = min(max(0, screenColumns - 1), max(0, col - 1))
                 }

@@ -914,6 +914,7 @@ public enum SessionBundleExporter {
 
                 case .overwriteExisting:
                     var updated = sanitizeSessionForShare(incoming)
+                    applyImportSecurityPolicy(to: &updated, options: options)
                     updated.id = existing.id
                     updated.folder = resolvedFolder
                     updated.createdAt = existing.createdAt
@@ -942,6 +943,7 @@ public enum SessionBundleExporter {
                 case .keepBoth:
                     let newId = UUID()
                     var copy = sanitizeSessionForShare(incoming)
+                    applyImportSecurityPolicy(to: &copy, options: options)
                     copy.id = newId
                     copy.name = disambiguatedImportName(baseName: incoming.name, existingSessions: store.sessions)
                     copy.folder = resolvedFolder
@@ -971,6 +973,7 @@ public enum SessionBundleExporter {
             } else {
                 let targetId = store.sessions.contains(where: { $0.id == incoming.id }) ? UUID() : incoming.id
                 var copy = sanitizeSessionForShare(incoming)
+                applyImportSecurityPolicy(to: &copy, options: options)
                 copy.id = targetId
                 copy.folder = resolvedFolder
 
@@ -1291,6 +1294,21 @@ public enum SessionBundleExporter {
 
         return didImportAny
     }
+    private static func applyImportSecurityPolicy(
+        to session: inout Session,
+        options: SharePackImportOptions
+    ) {
+        if !options.allowProxyCommand {
+            session.proxyCommand = nil
+        }
+        if !options.allowStartupCommand {
+            session.startupCommand = nil
+        }
+        if let customOptions = session.customSSHOptions {
+            let safeOpts = customOptions.compactMap { SSHArgumentBuilder.validateCustomSSHOption($0) }
+            session.customSSHOptions = safeOpts.isEmpty ? nil : safeOpts
+        }
+    }
 }
 
 /// Source format detected by `SessionBundleExporter.inspectSharePackData(_:)`.
@@ -1351,6 +1369,10 @@ public struct SharePackImportOptions: Sendable, Equatable {
     public var conflictStrategy: SharePackConflictStrategy
     public var targetFolderMode: SharePackTargetFolderMode
     public var importCredentials: Bool
+    /// Whether to preserve `proxyCommand` from imported sessions (default `false` to prevent arbitrary local command execution).
+    public var allowProxyCommand: Bool
+    /// Whether to preserve `startupCommand` from imported sessions (UI defaults to `false` unless explicitly opted in).
+    public var allowStartupCommand: Bool
 
     public init(
         selectedSessionIDs: Set<UUID>? = nil,
@@ -1360,7 +1382,9 @@ public struct SharePackImportOptions: Sendable, Equatable {
         includeBookmarks: Bool = true,
         conflictStrategy: SharePackConflictStrategy = .skipExisting,
         targetFolderMode: SharePackTargetFolderMode = .preserveOriginal,
-        importCredentials: Bool = true
+        importCredentials: Bool = true,
+        allowProxyCommand: Bool = false,
+        allowStartupCommand: Bool = true
     ) {
         self.selectedSessionIDs = selectedSessionIDs
         self.includeTunnels = includeTunnels
@@ -1370,6 +1394,8 @@ public struct SharePackImportOptions: Sendable, Equatable {
         self.conflictStrategy = conflictStrategy
         self.targetFolderMode = targetFolderMode
         self.importCredentials = importCredentials
+        self.allowProxyCommand = allowProxyCommand
+        self.allowStartupCommand = allowStartupCommand
     }
 }
 

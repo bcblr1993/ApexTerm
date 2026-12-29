@@ -1660,7 +1660,7 @@ public final class AgentlessMonitor: Sendable {
             i &+= 1
         }
         guard fields.count >= 5,
-              let index = parseASCIIUInt64(buf, fields[0].0, fields[0].1).map(Int.init) else {
+              let index = parseASCIIUInt64(buf, fields[0].0, fields[0].1).flatMap(Int.init(exactly:)) else {
             return nil
         }
         guard fields[1].0 < fields[1].1 else { return nil }

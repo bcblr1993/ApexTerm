@@ -48,7 +48,7 @@ public enum SyntaxLanguage: String, Sendable, CaseIterable {
 }
 
 /// Semantic token kinds mapped onto active `ThemePalette` ANSI colors.
-public enum SyntaxTokenKind: Sendable, Equatable {
+public enum SyntaxTokenKind: Sendable, Equatable, Hashable {
     case comment
     case string
     case variable

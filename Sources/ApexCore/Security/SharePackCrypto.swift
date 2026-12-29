@@ -271,7 +271,8 @@ public enum SharePackCrypto {
             let aad = authenticatedData(
                 magic: AetherShareEnvelope.magic,
                 envelopeVersion: AetherShareEnvelope.currentEnvelopeVersion,
-                mode: mode
+                mode: mode,
+                header: header
             )
             let nonce = AES.GCM.Nonce()
             let sealed = try AES.GCM.seal(plaintext, using: key, nonce: nonce, authenticating: aad)
@@ -356,7 +357,8 @@ public enum SharePackCrypto {
             let aad = authenticatedData(
                 magic: envelope.magic,
                 envelopeVersion: envelope.envelopeVersion,
-                mode: envelope.protectionMode
+                mode: envelope.protectionMode,
+                header: envelope.header
             )
 
             var plaintext: Data
@@ -421,9 +423,14 @@ public enum SharePackCrypto {
     private static func authenticatedData(
         magic: String,
         envelopeVersion: Int,
-        mode: SharePackProtectionMode
+        mode: SharePackProtectionMode,
+        header: AetherShareEnvelopeHeader
     ) -> Data {
-        Data("\(magic):\(envelopeVersion):\(mode.rawValue)".utf8)
+        let groupsJoined = header.groupNames.joined(separator: "\u{1F}")
+        let exportedEpoch = Int64(floor(header.exportedAt.timeIntervalSince1970))
+        return Data(
+            "\(magic):\(envelopeVersion):\(mode.rawValue):\(header.sessionCount):\(header.tunnelCount):\(header.includesCredentials ? 1 : 0):\(header.exportedByAppVersion):\(exportedEpoch):\(groupsJoined)".utf8
+        )
     }
 
     private static func deriveAppSealedKey(salt: Data) -> SymmetricKey {

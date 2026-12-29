@@ -56,6 +56,7 @@ public final class SFTPQuickLookController: NSObject, ObservableObject, QLPrevie
 
     private let previewURLBox = OSAllocatedUnfairLock<URL?>(initialState: nil)
     nonisolated(unsafe) private var terminationObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var appLockObserver: NSObjectProtocol?
 
     public init(
         cacheRootURL: URL = SFTPQuickLookController.defaultCacheRootURL,
@@ -75,12 +76,29 @@ public final class SFTPQuickLookController: NSObject, ObservableObject, QLPrevie
         ) { _ in
             try? FileManager.default.removeItem(at: root)
         }
+        appLockObserver = NotificationCenter.default.addObserver(
+            forName: AppLockManager.appDidLockNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.dismissPreviewForAppLock()
+            }
+        }
     }
 
     deinit {
         if let terminationObserver {
             NotificationCenter.default.removeObserver(terminationObserver)
         }
+        if let appLockObserver {
+            NotificationCenter.default.removeObserver(appLockObserver)
+        }
+    }
+
+    /// Immediately closes any floating Quick Look panel and clears preview metadata when App Lock engages.
+    public func dismissPreviewForAppLock() {
+        clearActivePreviewItem()
     }
 
     // MARK: - Validation & Basename Sanitization

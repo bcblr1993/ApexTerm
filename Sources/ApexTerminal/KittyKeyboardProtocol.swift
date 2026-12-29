@@ -391,6 +391,11 @@ public enum KittyKeyboardEncoder: Sendable {
             return "\u{1B}[1;\(formatModifierParam(input.modifiers, eventType: effectiveEvent, reportEvents: reportEvents))\(suffix)"
 
         case .f1, .f2, .f3, .f4:
+            if input.key == .f3 && (!activeMods.isEmpty || effectiveEvent != .press) {
+                // Kitty keyboard spec: modified or event-reported F3 MUST use CSI 13;<mod>~
+                // to avoid colliding with Cursor Position Report (CSI row;col R).
+                return "\u{1B}[13;\(formatModifierParam(input.modifiers, eventType: effectiveEvent, reportEvents: reportEvents))~"
+            }
             let suffix = f1ToF4Suffix(for: input.key)
             if activeMods.isEmpty && effectiveEvent == .press {
                 return "\u{1B}O\(suffix)"
@@ -419,7 +424,10 @@ public enum KittyKeyboardEncoder: Sendable {
 
         case .enter, .tab, .backspace, .keypadEnter:
             let codepoint = specialCodepoint(for: input.key)
-            let mustEncodeCSIu = reportAll || !activeMods.isEmpty || effectiveEvent != .press
+            let mustEncodeCSIu = reportAll
+                || !activeMods.isEmpty
+                || effectiveEvent != .press
+                || (input.key == .keypadEnter && disambiguate)
             if mustEncodeCSIu {
                 return formatCSIu(
                     codepoint: codepoint,

@@ -167,6 +167,27 @@ public final class TerminalPaneItem: Identifiable, ObservableObject {
         }
     }
 
+    public func handleZmodemReceiveRequested() {
+        guard !isTornDown, let nativeSSH = sshClient as? NativeSSHSession else { return }
+        guard !AppLockManager.shared.isLocked else {
+            nativeSSH.rejectPendingZmodemReceive()
+            return
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "远端主机请求通过 ZMODEM 发送文件"
+        alert.informativeText = "会话「\(session.name)」(\(session.username)@\(session.host)) 发起了 ZMODEM 下载请求。仅在您主动执行了 `sz` 命令时允许接收，文件将保存至下载目录并标记系统安全隔离属性。"
+        alert.addButton(withTitle: "允许接收")
+        alert.addButton(withTitle: "拒绝")
+        let response = alert.runModal()
+        guard !isTornDown else { return }
+        if response == .alertFirstButtonReturn {
+            nativeSSH.approvePendingZmodemReceive()
+        } else {
+            nativeSSH.rejectPendingZmodemReceive()
+        }
+    }
+
     public func handleZmodemSendRequested(_ header: ZmodemHeader) {
         guard !isTornDown else { return }
         let completion: ([URL]?) -> Void = { [weak self] selectedURLs in
@@ -375,6 +396,7 @@ public final class TerminalPaneItem: Identifiable, ObservableObject {
         if let nativeSSH = sshClient as? NativeSSHSession {
             nativeSSH.setZmodemProgressHandler(nil)
             nativeSSH.setZmodemSendRequestHandler(nil)
+            nativeSSH.setZmodemReceiveRequestHandler(nil)
             nativeSSH.cancelZmodemTransfer()
         }
         ringBuffer.finishStream()
@@ -470,6 +492,11 @@ public final class TerminalPaneItem: Identifiable, ObservableObject {
             nativeSSH.setZmodemSendRequestHandler { [weak self] header in
                 Task { @MainActor [weak self] in
                     self?.handleZmodemSendRequested(header)
+                }
+            }
+            nativeSSH.setZmodemReceiveRequestHandler { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.handleZmodemReceiveRequested()
                 }
             }
         }

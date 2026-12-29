@@ -293,6 +293,7 @@ public final class TransferManager: ObservableObject {
             "--partial",
             "--inplace",
             "-e", sshCommand,
+            "--",
             "\(session.username)@\(host):\(escapedRemote)",
             stagingURL.path
         ]
@@ -1035,6 +1036,14 @@ public final class TransferManager: ObservableObject {
             }
 
             if !didResumeViaRsync {
+                // If an interrupted directory download left a partial directory at `stagingURL`,
+                // remove it before falling back to `scp -r` so `scp` does not nest `dir/dir` inside it.
+                await Task.detached(priority: .utility) {
+                    var isDir: ObjCBool = false
+                    if FileManager.default.fileExists(atPath: stagingURL.path, isDirectory: &isDir), isDir.boolValue {
+                        try? FileManager.default.removeItem(at: stagingURL)
+                    }
+                }.value
                 try await session.downloadFile(remotePath: remotePath, localURL: stagingURL) { [weak self] fraction in
                     Task { @MainActor [weak self] in
                         self?.updateProgress(taskId: taskId, fraction: fraction)
@@ -1169,6 +1178,12 @@ public final class TransferManager: ObservableObject {
               FileManager.default.isExecutableFile(atPath: "/usr/bin/rsync") else {
             return false
         }
+        try NativeSSHSession.validateDestination(username: nativeSession.session.username, host: nativeSession.session.host)
+        // Skip rsync partial resume for directories (rsync without -r fails)
+        var isStagingDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: stagingURL.path, isDirectory: &isStagingDir), isStagingDir.boolValue {
+            return false
+        }
         let secret = await SSHTunnelManager.resolveSecret(for: nativeSession.session)
         let authArgs = nativeSession.sshAuthArgs()
         let jumpArgs = nativeSession.advancedConnectionArgs(channel: .nonInteractiveSSH)
@@ -1180,7 +1195,14 @@ public final class TransferManager: ObservableObject {
         }
         sshParts.append(contentsOf: authArgs + jumpArgs + ctrlArgs)
 
-        let sshCommand = sshParts.map { SFTPRemoteOperations.posixSingleQuoted($0) }.joined(separator: " ")
+        // macOS 14 `rsync 2.6.9` splits `-e` on whitespace without shell quote processing, and macOS 15
+        // `openrsync` does not process `\'` escapes. Only use `rsync -e` when every token is whitespace/quote-free;
+        // otherwise fall back cleanly to `scp`.
+        let unsafeRsyncChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "'\"\\"))
+        guard sshParts.allSatisfy({ $0.rangeOfCharacter(from: unsafeRsyncChars) == nil }) else {
+            return false
+        }
+        let sshCommand = sshParts.joined(separator: " ")
         let rsyncArgs = Self.buildRsyncPartialArguments(
             session: nativeSession.session,
             remotePath: remotePath,

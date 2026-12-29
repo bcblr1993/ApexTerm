@@ -11,10 +11,181 @@ private struct WorkspaceCommandFocusKey: FocusedValueKey {
     typealias Value = Bool
 }
 
+private struct WorkspaceControllerFocusKey: FocusedValueKey {
+    typealias Value = WorkspaceWindowController
+}
+
 private extension FocusedValues {
     var isWorkspaceWindow: Bool? {
         get { self[WorkspaceCommandFocusKey.self] }
         set { self[WorkspaceCommandFocusKey.self] = newValue }
+    }
+
+    var workspaceController: WorkspaceWindowController? {
+        get { self[WorkspaceControllerFocusKey.self] }
+        set { self[WorkspaceControllerFocusKey.self] = newValue }
+    }
+}
+
+/// Per-window workspace state owned independently by each `WindowGroup(id: "main")` instance,
+/// preventing multi-window `TerminalTabItem` / `TerminalRingBuffer` state corruption.
+@MainActor
+private final class WorkspaceWindowController: ObservableObject {
+    @Published var activeTabs: [TerminalTabItem] = []
+    @Published var selectedTabId: UUID?
+    @Published var selectedSidebarSession: Session?
+    @Published var isAboutPresented = false
+    @Published var isShortcutsPresented = false
+    var hasAttemptedSnapshotRestore = false
+
+    func dismissAppLevelSheetsForLock() {
+        isAboutPresented = false
+        isShortcutsPresented = false
+        UpdateManager.shared.isUpdateSheetPresented = false
+    }
+
+    func terminateAllPTYs() {
+        for tab in activeTabs {
+            for pane in tab.panes {
+                (pane.sshClient as? NativeSSHSession)?.terminatePTYProcess()
+                (pane.sshClient as? LocalTerminalSession)?.terminatePTYProcess()
+            }
+        }
+    }
+
+    func persistLastWorkspaceSnapshot() {
+        let isSFTPVisible = UserDefaults.standard.object(forKey: "workspace.filesVisible") as? Bool ?? true
+        let filesSplitRatio = UserDefaults.standard.object(forKey: "workspace.filesSplitRatio") as? Double ?? 0.70
+        let snap = WorkspaceView.makeSnapshot(
+            name: "上次工作区",
+            tabs: activeTabs,
+            selectedTabId: selectedTabId,
+            isSFTPVisible: isSFTPVisible,
+            filesSplitRatio: filesSplitRatio
+        )
+        WorkspaceSnapshotStore.shared.saveLastWorkspace(snap)
+    }
+
+    func restoreWorkspaceOnLaunchIfNeeded(sessionStore: SessionStore, settings: AppSettings, isLocked: Bool, isPrimaryWindow: Bool) {
+        guard !hasAttemptedSnapshotRestore else { return }
+        guard isPrimaryWindow, settings.restoreWorkspaceOnLaunch, !isLocked else { return }
+        guard activeTabs.isEmpty else {
+            hasAttemptedSnapshotRestore = true
+            return
+        }
+        guard ProcessInfo.processInfo.environment["APEX_UI_TEST_REOPEN"] != "1" else {
+            hasAttemptedSnapshotRestore = true
+            return
+        }
+        hasAttemptedSnapshotRestore = true
+        guard let snap = WorkspaceSnapshotStore.shared.loadLastWorkspace() ?? WorkspaceSnapshotStore.shared.snapshots.first,
+              !snap.tabs.isEmpty else {
+            return
+        }
+        let restored = WorkspaceView.restoreSnapshot(
+            snap,
+            store: sessionStore,
+            activeTabs: &activeTabs,
+            selectedTabId: &selectedTabId
+        )
+        UserDefaults.standard.set(restored.isSFTPVisible, forKey: "workspace.filesVisible")
+        UserDefaults.standard.set(restored.filesSplitRatio, forKey: "workspace.filesSplitRatio")
+    }
+
+    func clearActiveTerminalScreen() {
+        guard let current = activeTabs.first(where: { $0.id == selectedTabId }),
+              let pane = current.activePane ?? current.panes.first else {
+            return
+        }
+        guard !pane.ringBuffer.isInAlternateScreen else { return }
+        let hadContent = pane.ringBuffer.totalCommittedCount > 0 || !pane.ringBuffer.currentActiveLine.isEmpty
+        NotificationCenter.default.post(
+            name: WorkspaceView.clearTerminalScreenNotification,
+            object: pane.id,
+            userInfo: ["tabId": current.id, "paneId": pane.id]
+        )
+        if hadContent && (pane.ringBuffer.totalCommittedCount > 0 || !pane.ringBuffer.currentActiveLine.isEmpty) {
+            pane.ringBuffer.clear()
+            Task { try? await pane.sshClient.sendInput(Data([0x0C])) }
+        }
+    }
+
+    func duplicateCurrentSession() {
+        guard let current = activeTabs.first(where: { $0.id == selectedTabId }) else { return }
+        let session = current.session
+        let client = SSHClientFactory.makeClient(for: session)
+        let tab = TerminalTabItem(session: session, sshClient: client)
+        tab.currentRemotePath = current.currentRemotePath
+        tab.isDirectoryLinkageEnabled = current.isDirectoryLinkageEnabled
+        if let idx = activeTabs.firstIndex(where: { $0.id == current.id }) {
+            activeTabs.insert(tab, at: idx + 1)
+        } else {
+            activeTabs.append(tab)
+        }
+        selectedTabId = tab.id
+        tab.connect()
+    }
+
+    func selectNextTab() {
+        guard activeTabs.count > 1 else { return }
+        let curIdx = activeTabs.firstIndex(where: { $0.id == selectedTabId }) ?? 0
+        let nextIdx = (curIdx + 1) % activeTabs.count
+        selectedTabId = activeTabs[nextIdx].id
+    }
+
+    func selectPreviousTab() {
+        guard activeTabs.count > 1 else { return }
+        let curIdx = activeTabs.firstIndex(where: { $0.id == selectedTabId }) ?? 0
+        let prevIdx = (curIdx - 1 + activeTabs.count) % activeTabs.count
+        selectedTabId = activeTabs[prevIdx].id
+    }
+
+    func connectToSession(_ session: Session) {
+        let client = SSHClientFactory.makeClient(for: session)
+        let tab = TerminalTabItem(session: session, sshClient: client)
+        activeTabs.append(tab)
+        selectedTabId = tab.id
+        tab.connect()
+    }
+
+    func openLocalTerminal() {
+        let local = Session.local()
+        let client = SSHClientFactory.makeClient(for: local)
+        let tab = TerminalTabItem(session: local, sshClient: client)
+        activeTabs.append(tab)
+        selectedTabId = tab.id
+        tab.connect()
+    }
+
+    func dispatchPromptJump(_ direction: PromptJumpDirection, isLocked: Bool, isWorkspaceWindow: Bool) {
+        if let textView = NSApp.keyWindow?.firstResponder as? NSTextView, textView.isEditable {
+            switch direction {
+            case .previous:
+                textView.moveToBeginningOfDocument(nil)
+            case .next:
+                textView.moveToEndOfDocument(nil)
+            }
+            return
+        }
+        let hasEligibleKeyWindow = NSApp.keyWindow != nil
+            && NSApp.keyWindow?.sheetParent == nil
+            && NSApp.keyWindow?.attachedSheet == nil
+        let current = activeTabs.first(where: { $0.id == selectedTabId })
+        let pane = current?.activePane ?? current?.panes.first
+        var userInfo: [AnyHashable: Any] = [:]
+        if let tabID = current?.id {
+            userInfo["tabId"] = tabID
+        }
+        if let paneID = pane?.id {
+            userInfo["paneId"] = paneID
+        }
+        _ = PromptJumpDispatcher.postIfEligible(
+            direction: direction,
+            isLocked: isLocked,
+            isWorkspaceWindow: isWorkspaceWindow,
+            hasEligibleKeyWindow: hasEligibleKeyWindow && current != nil,
+            userInfo: userInfo.isEmpty ? nil : userInfo
+        )
     }
 }
 
@@ -50,6 +221,43 @@ private final class ApexTermAppDelegate: NSObject, NSApplicationDelegate, UNUser
     private var deferredNotificationFocusUserInfo: [String: String]?
     private var deferredShareImportURL: URL?
     private var hasDeferredShareImportPicker: Bool = false
+    private let windowControllers = NSHashTable<WorkspaceWindowController>.weakObjects()
+    private var hasPerformedTerminationCleanup = false
+
+    func registerWindowController(_ controller: WorkspaceWindowController) -> Bool {
+        let isPrimary = windowControllers.allObjects.isEmpty
+        if !windowControllers.contains(controller) {
+            windowControllers.add(controller)
+        }
+        return isPrimary
+    }
+
+    var primaryWindowController: WorkspaceWindowController? {
+        windowControllers.allObjects.first
+    }
+
+    func dismissAllWindowSheetsForLock() {
+        for controller in windowControllers.allObjects {
+            controller.dismissAppLevelSheetsForLock()
+        }
+    }
+
+    func performGlobalBeforeTerminateCleanup() {
+        guard !hasPerformedTerminationCleanup else { return }
+        hasPerformedTerminationCleanup = true
+        primaryWindowController?.persistLastWorkspaceSnapshot()
+        SSHControlMasterPool.shared.closeAll(synchronous: true)
+        SSHTunnelManager.shared.stopAll(synchronous: true)
+        TransferManager.shared.cancelAllTasks()
+        ExternalEditSessionManager.shared.stopAllSessions()
+        SSHKeyVaultManager.cleanupMaterializedKeys()
+        for controller in windowControllers.allObjects {
+            controller.terminateAllPTYs()
+        }
+        NativeSSHSession.cleanupStaleConnectionLogs(olderThan: 0)
+        SSHTunnelManager.cleanupStaleTunnelArtifacts(olderThan: 0)
+        ChildProcessFileGrants.cleanupStaleGrantFiles()
+    }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         guard UpdateManager.shouldEnforceSingleInstance() else { return }
@@ -94,6 +302,7 @@ private final class ApexTermAppDelegate: NSObject, NSApplicationDelegate, UNUser
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        ChildProcessFileGrants.cleanupStaleGrantFiles()
         SSHKeyVaultManager.cleanupStaleMaterializedKeys()
         NativeSSHSession.cleanupStaleConnectionLogs()
         SSHTunnelManager.cleanupStaleTunnelArtifacts()
@@ -339,6 +548,177 @@ private struct UpdateSheetPresenterBridge: View {
     }
 }
 
+private struct WorkspaceWindowRootView: View {
+    let appDelegate: ApexTermAppDelegate
+    @ObservedObject var sessionStore: SessionStore
+    @ObservedObject var settings: AppSettings
+    @ObservedObject var lockManager: AppLockManager
+    let showMainWindow: () -> Void
+    let onRunSnippet: (Snippet) -> Void
+
+    @StateObject private var controller = WorkspaceWindowController()
+    @State private var isPrimaryWindow = false
+
+    private func confirmExternalURLSessionIfNeeded(_ session: Session) -> Bool {
+        let isSaved = sessionStore.sessions.contains(where: { $0.id == session.id })
+        if isSaved { return true }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "确认连接外部链接指定的 SSH 主机？"
+        alert.informativeText = "外部链接请求连接未保存的远程主机 \(session.username)@\(session.host):\(session.port)。仅在您信任该链接来源时允许连接。"
+        alert.addButton(withTitle: "允许连接")
+        alert.addButton(withTitle: "取消")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    var body: some View {
+        ZStack {
+            NavigationSplitView {
+                SidebarView(
+                    store: sessionStore,
+                    selectedSession: $controller.selectedSidebarSession,
+                    onConnect: { session in
+                        controller.connectToSession(session)
+                    },
+                    onRunSnippet: onRunSnippet
+                )
+                .navigationSplitViewColumnWidth(
+                    min: ApexStyle.minSidebarWidth,
+                    ideal: ApexStyle.idealSidebarWidth,
+                    max: ApexStyle.maxSidebarWidth
+                )
+            } detail: {
+                WorkspaceView(
+                    store: sessionStore,
+                    activeTabs: $controller.activeTabs,
+                    selectedTabId: $controller.selectedTabId
+                )
+            }
+            .disabled(lockManager.isLocked)
+
+            if lockManager.isLocked {
+                AppLockOverlayView(lockManager: lockManager)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .transition(.opacity)
+            }
+        }
+        .focusedSceneValue(\.isWorkspaceWindow, true)
+        .focusedSceneValue(\.workspaceController, controller)
+        .onReceive(NotificationCenter.default.publisher(for: AppLockManager.appDidLockNotification)) { _ in
+            controller.dismissAppLevelSheetsForLock()
+        }
+        .onChange(of: lockManager.isLocked) { _, isLocked in
+            if isLocked {
+                controller.dismissAppLevelSheetsForLock()
+            } else {
+                controller.restoreWorkspaceOnLaunchIfNeeded(
+                    sessionStore: sessionStore,
+                    settings: settings,
+                    isLocked: isLocked,
+                    isPrimaryWindow: isPrimaryWindow
+                )
+            }
+        }
+        .onChange(of: settings.controlMasterPoolEnabled) { _, enabled in
+            SSHControlMasterPool.isPoolEnabled = enabled
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AppSettings.didResetToDefaultsNotification)) { _ in
+            SSHControlMasterPool.isPoolEnabled = settings.controlMasterPoolEnabled
+        }
+        .onChange(of: controller.activeTabs.map(\.id)) { _, _ in
+            if isPrimaryWindow {
+                controller.persistLastWorkspaceSnapshot()
+            }
+        }
+        .onChange(of: controller.selectedTabId) { _, _ in
+            if isPrimaryWindow {
+                controller.persistLastWorkspaceSnapshot()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            appDelegate.performGlobalBeforeTerminateCleanup()
+        }
+        .navigationSplitViewStyle(.balanced)
+        .background {
+            ZStack {
+                WindowStateView()
+                SettingsOpenerBridge()
+                UpdateSheetPresenterBridge {
+                    if controller.isAboutPresented {
+                        controller.isAboutPresented = false
+                    }
+                }
+            }
+            .frame(width: 0, height: 0)
+        }
+        .apexTheme()
+        .frame(minWidth: ApexStyle.minWindowWidth, minHeight: ApexStyle.minWindowHeight)
+        .sheet(isPresented: $controller.isAboutPresented) {
+            AboutView().apexTheme()
+        }
+        .sheet(isPresented: $controller.isShortcutsPresented) {
+            ShortcutsSheetView().apexTheme()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("OpenAboutModal"))) { _ in
+            guard !lockManager.isLocked, isPrimaryWindow else { return }
+            controller.isAboutPresented = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("OpenShortcutsModal"))) { _ in
+            guard !lockManager.isLocked, isPrimaryWindow else { return }
+            controller.isShortcutsPresented = true
+        }
+        .onChange(of: sessionStore.sessions) { _, updatedSessions in
+            WorkspaceView.syncActiveTabs(controller.activeTabs, with: updatedSessions)
+            if let selected = controller.selectedSidebarSession {
+                if let refreshed = updatedSessions.first(where: { $0.id == selected.id }) {
+                    controller.selectedSidebarSession = refreshed
+                } else if !selected.isLocal {
+                    controller.selectedSidebarSession = nil
+                }
+            }
+        }
+        .onOpenURL { url in
+            guard appDelegate.shouldHandleIncomingURL(url) else { return }
+            if SessionBundleExporter.isSupportedShareFileURL(url) {
+                appDelegate.enqueueOrDispatchShareImport(url: url)
+                showMainWindow()
+            } else if IncomingURLRouter.isSupportedURL(url) {
+                if IncomingURLRouter.shared.handle(url: url, sessionStore: sessionStore) {
+                    showMainWindow()
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: IncomingURLRouter.connectSessionNotification)) { notif in
+            guard !lockManager.isLocked else { return }
+            guard isPrimaryWindow else { return }
+            if let session = notif.object as? Session {
+                guard confirmExternalURLSessionIfNeeded(session) else { return }
+                controller.connectToSession(session)
+                showMainWindow()
+            }
+        }
+        .onAppear {
+            isPrimaryWindow = appDelegate.registerWindowController(controller)
+            SSHControlMasterPool.isPoolEnabled = settings.controlMasterPoolEnabled
+            appDelegate.reopenMainWindow = { showMainWindow() }
+            appDelegate.onBeforeTerminate = { appDelegate.performGlobalBeforeTerminateCleanup() }
+            UpdateManager.shared.onBeforeTerminateForUpdate = { appDelegate.performGlobalBeforeTerminateCleanup() }
+            lockManager.onDidLock = { appDelegate.dismissAllWindowSheetsForLock() }
+            controller.restoreWorkspaceOnLaunchIfNeeded(
+                sessionStore: sessionStore,
+                settings: settings,
+                isLocked: lockManager.isLocked,
+                isPrimaryWindow: isPrimaryWindow
+            )
+        }
+        .task {
+            if isPrimaryWindow && UpdateManager.shared.distributionChannel == .direct && settings.checkForUpdatesOnLaunch && ProcessInfo.processInfo.environment["APEX_UI_TEST_REOPEN"] != "1" {
+                await UpdateManager.shared.checkForUpdates(manual: false)
+            }
+        }
+    }
+}
+
 @main
 struct ApexTermApp: App {
     @NSApplicationDelegateAdaptor(ApexTermAppDelegate.self) private var appDelegate
@@ -348,15 +728,19 @@ struct ApexTermApp: App {
     @ObservedObject private var lockManager = AppLockManager.shared
     
     @FocusedValue(\.isWorkspaceWindow) private var isWorkspaceWindow
+    @FocusedValue(\.workspaceController) private var focusedWorkspaceController
 
-    @State private var activeTabs: [TerminalTabItem] = []
-    @State private var selectedTabId: UUID?
-    @State private var selectedSidebarSession: Session?
-    
-    @State private var isAboutPresented = false
-    @State private var isShortcutsPresented = false
-    @State private var hasAttemptedSnapshotRestore = false
-    @State private var hasPerformedTerminationCleanup = false
+    private var activeController: WorkspaceWindowController? {
+        focusedWorkspaceController ?? appDelegate.primaryWindowController
+    }
+
+    private var activeTabs: [TerminalTabItem] {
+        activeController?.activeTabs ?? []
+    }
+
+    private var selectedTabId: UUID? {
+        activeController?.selectedTabId
+    }
 
     private var menuBarInsertionBinding: Binding<Bool> {
         Binding(
@@ -386,132 +770,14 @@ struct ApexTermApp: App {
     
     var body: some Scene {
         WindowGroup(id: "main") {
-            ZStack {
-                NavigationSplitView {
-                    SidebarView(
-                        store: sessionStore,
-                        selectedSession: $selectedSidebarSession,
-                        onConnect: { session in
-                            connectToSession(session)
-                        },
-                        onRunSnippet: { snippet in
-                            runSnippet(snippet)
-                        }
-                    )
-                    .navigationSplitViewColumnWidth(
-                        min: ApexStyle.minSidebarWidth,
-                        ideal: ApexStyle.idealSidebarWidth,
-                        max: ApexStyle.maxSidebarWidth
-                    )
-                } detail: {
-                    WorkspaceView(
-                        store: sessionStore,
-                        activeTabs: $activeTabs,
-                        selectedTabId: $selectedTabId
-                    )
-                }
-                .disabled(lockManager.isLocked)
-
-                if lockManager.isLocked {
-                    AppLockOverlayView(lockManager: lockManager)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .transition(.opacity)
-                }
-            }
-            .focusedSceneValue(\.isWorkspaceWindow, true)
-            .onReceive(NotificationCenter.default.publisher(for: AppLockManager.appDidLockNotification)) { _ in
-                dismissAppLevelSheetsForLock()
-            }
-            .onChange(of: lockManager.isLocked) { _, isLocked in
-                if isLocked {
-                    dismissAppLevelSheetsForLock()
-                } else {
-                    restoreWorkspaceOnLaunchIfNeeded()
-                }
-            }
-            .onChange(of: settings.controlMasterPoolEnabled) { _, enabled in
-                SSHControlMasterPool.isPoolEnabled = enabled
-            }
-            .onReceive(NotificationCenter.default.publisher(for: AppSettings.didResetToDefaultsNotification)) { _ in
-                SSHControlMasterPool.isPoolEnabled = settings.controlMasterPoolEnabled
-            }
-            .onChange(of: activeTabs.map(\.id)) { _, _ in
-                persistLastWorkspaceSnapshot()
-            }
-            .onChange(of: selectedTabId) { _, _ in
-                persistLastWorkspaceSnapshot()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-                performBeforeTerminateCleanup()
-            }
-            .navigationSplitViewStyle(.balanced)
-            .background {
-                ZStack {
-                    WindowStateView()
-                    SettingsOpenerBridge()
-                    UpdateSheetPresenterBridge {
-                        if isAboutPresented {
-                            isAboutPresented = false
-                        }
-                    }
-                }
-                .frame(width: 0, height: 0)
-            }
-            .apexTheme()
-            .frame(minWidth: ApexStyle.minWindowWidth, minHeight: ApexStyle.minWindowHeight)
-            .sheet(isPresented: $isAboutPresented) {
-                AboutView().apexTheme()
-            }
-            .sheet(isPresented: $isShortcutsPresented) {
-                ShortcutsSheetView().apexTheme()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("OpenAboutModal"))) { _ in
-                guard !lockManager.isLocked else { return }
-                isAboutPresented = true
-            }
-            .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("OpenShortcutsModal"))) { _ in
-                guard !lockManager.isLocked else { return }
-                isShortcutsPresented = true
-            }
-            .onChange(of: sessionStore.sessions) { _, updatedSessions in
-                WorkspaceView.syncActiveTabs(activeTabs, with: updatedSessions)
-                if let selected = selectedSidebarSession {
-                    if let refreshed = updatedSessions.first(where: { $0.id == selected.id }) {
-                        selectedSidebarSession = refreshed
-                    } else if !selected.isLocal {
-                        selectedSidebarSession = nil
-                    }
-                }
-            }
-            .onOpenURL { url in
-                guard appDelegate.shouldHandleIncomingURL(url) else { return }
-                if SessionBundleExporter.isSupportedShareFileURL(url) {
-                    appDelegate.enqueueOrDispatchShareImport(url: url)
-                    showMainWindow()
-                } else if IncomingURLRouter.isSupportedURL(url) {
-                    if IncomingURLRouter.shared.handle(url: url, sessionStore: sessionStore) {
-                        showMainWindow()
-                    }
-                }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: IncomingURLRouter.connectSessionNotification)) { notif in
-                guard !lockManager.isLocked else { return }
-                guard isWorkspaceWindow != false else { return }
-                if let session = notif.object as? Session {
-                    connectToSession(session)
-                    showMainWindow()
-                }
-            }
-            .onAppear {
-                SSHControlMasterPool.isPoolEnabled = settings.controlMasterPoolEnabled
-                wireLifecycleHandlers()
-                restoreWorkspaceOnLaunchIfNeeded()
-            }
-            .task {
-                if UpdateManager.shared.distributionChannel == .direct && settings.checkForUpdatesOnLaunch && ProcessInfo.processInfo.environment["APEX_UI_TEST_REOPEN"] != "1" {
-                    await UpdateManager.shared.checkForUpdates(manual: false)
-                }
-            }
+            WorkspaceWindowRootView(
+                appDelegate: appDelegate,
+                sessionStore: sessionStore,
+                settings: settings,
+                lockManager: lockManager,
+                showMainWindow: { showMainWindow() },
+                onRunSnippet: { runSnippet($0) }
+            )
         }
         .windowToolbarStyle(.unifiedCompact(showsTitle: true))
         .defaultSize(width: ApexStyle.defaultWindowWidth, height: ApexStyle.defaultWindowHeight)
@@ -570,7 +836,7 @@ struct ApexTermApp: App {
             CommandGroup(replacing: .appInfo) {
                 Button(L10n.menuAbout) {
                     guard !lockManager.isLocked else { return }
-                    isAboutPresented = true
+                    activeController?.isAboutPresented = true
                 }
                 .disabled(lockManager.isLocked)
                 
@@ -598,11 +864,11 @@ struct ApexTermApp: App {
                 Button(L10n.menuDuplicateOrNewTab) {
                     guard !lockManager.isLocked else { return }
                     if activeTabs.contains(where: { $0.id == selectedTabId }) {
-                        duplicateCurrentSession()
-                    } else if let selected = selectedSidebarSession ?? sessionStore.sessions.first {
-                        connectToSession(selected)
+                        activeController?.duplicateCurrentSession()
+                    } else if let selected = activeController?.selectedSidebarSession ?? sessionStore.sessions.first {
+                        activeController?.connectToSession(selected)
                     } else {
-                        openLocalTerminal()
+                        activeController?.openLocalTerminal()
                     }
                 }
                 .keyboardShortcut("t", modifiers: .command)
@@ -814,8 +1080,9 @@ struct ApexTermApp: App {
                     ForEach(1...9, id: \.self) { number in
                         Button(L10n.menuSwitchToTab(number)) {
                             guard !lockManager.isLocked else { return }
-                            guard activeTabs.indices.contains(number - 1) else { return }
-                            selectedTabId = activeTabs[number - 1].id
+                            guard let controller = activeController,
+                                  controller.activeTabs.indices.contains(number - 1) else { return }
+                            controller.selectedTabId = controller.activeTabs[number - 1].id
                         }
                         .keyboardShortcut(KeyEquivalent(Character(String(number))), modifiers: .command)
                         .disabled(lockManager.isLocked || !activeTabs.indices.contains(number - 1))
@@ -900,7 +1167,7 @@ struct ApexTermApp: App {
             CommandGroup(replacing: .help) {
                 Button(L10n.menuShortcuts) {
                     guard !lockManager.isLocked else { return }
-                    isShortcutsPresented = true
+                    activeController?.isShortcutsPresented = true
                 }
                 .keyboardShortcut("/", modifiers: .command)
                 .disabled(lockManager.isLocked)
@@ -962,93 +1229,8 @@ struct ApexTermApp: App {
         .menuBarExtraStyle(.window)
     }
 
-    private func wireLifecycleHandlers() {
-        appDelegate.reopenMainWindow = { showMainWindow() }
-        appDelegate.onBeforeTerminate = { performBeforeTerminateCleanup() }
-        UpdateManager.shared.onBeforeTerminateForUpdate = { performBeforeTerminateCleanup() }
-        lockManager.onDidLock = { dismissAppLevelSheetsForLock() }
-    }
-
-    private func dismissAppLevelSheetsForLock() {
-        isAboutPresented = false
-        isShortcutsPresented = false
-        UpdateManager.shared.isUpdateSheetPresented = false
-    }
-
-    private func performBeforeTerminateCleanup() {
-        guard !hasPerformedTerminationCleanup else { return }
-        hasPerformedTerminationCleanup = true
-        persistLastWorkspaceSnapshot()
-        SSHControlMasterPool.shared.closeAll(synchronous: true)
-        SSHTunnelManager.shared.stopAll(synchronous: true)
-        TransferManager.shared.cancelAllTasks()
-        ExternalEditSessionManager.shared.stopAllSessions()
-        SSHKeyVaultManager.cleanupMaterializedKeys()
-        for tab in activeTabs {
-            for pane in tab.panes {
-                (pane.sshClient as? NativeSSHSession)?.terminatePTYProcess()
-                (pane.sshClient as? LocalTerminalSession)?.terminatePTYProcess()
-            }
-        }
-        NativeSSHSession.cleanupStaleConnectionLogs(olderThan: 0)
-        SSHTunnelManager.cleanupStaleTunnelArtifacts(olderThan: 0)
-    }
-
-    private func persistLastWorkspaceSnapshot() {
-        let isSFTPVisible = UserDefaults.standard.object(forKey: "workspace.filesVisible") as? Bool ?? true
-        let filesSplitRatio = UserDefaults.standard.object(forKey: "workspace.filesSplitRatio") as? Double ?? 0.70
-        let snap = WorkspaceView.makeSnapshot(
-            name: "上次工作区",
-            tabs: activeTabs,
-            selectedTabId: selectedTabId,
-            isSFTPVisible: isSFTPVisible,
-            filesSplitRatio: filesSplitRatio
-        )
-        WorkspaceSnapshotStore.shared.saveLastWorkspace(snap)
-    }
-
-    private func restoreWorkspaceOnLaunchIfNeeded() {
-        guard !hasAttemptedSnapshotRestore else { return }
-        guard settings.restoreWorkspaceOnLaunch, !lockManager.isLocked else { return }
-        guard activeTabs.isEmpty else {
-            hasAttemptedSnapshotRestore = true
-            return
-        }
-        guard ProcessInfo.processInfo.environment["APEX_UI_TEST_REOPEN"] != "1" else {
-            hasAttemptedSnapshotRestore = true
-            return
-        }
-        hasAttemptedSnapshotRestore = true
-        guard let snap = WorkspaceSnapshotStore.shared.loadLastWorkspace() ?? WorkspaceSnapshotStore.shared.snapshots.first,
-              !snap.tabs.isEmpty else {
-            return
-        }
-        let restored = WorkspaceView.restoreSnapshot(
-            snap,
-            store: sessionStore,
-            activeTabs: &activeTabs,
-            selectedTabId: &selectedTabId
-        )
-        UserDefaults.standard.set(restored.isSFTPVisible, forKey: "workspace.filesVisible")
-        UserDefaults.standard.set(restored.filesSplitRatio, forKey: "workspace.filesSplitRatio")
-    }
-
     private func clearActiveTerminalScreen() {
-        guard let current = activeTabs.first(where: { $0.id == selectedTabId }),
-              let pane = current.activePane ?? current.panes.first else {
-            return
-        }
-        guard !pane.ringBuffer.isInAlternateScreen else { return }
-        let hadContent = pane.ringBuffer.totalCommittedCount > 0 || !pane.ringBuffer.currentActiveLine.isEmpty
-        NotificationCenter.default.post(
-            name: WorkspaceView.clearTerminalScreenNotification,
-            object: pane.id,
-            userInfo: ["tabId": current.id, "paneId": pane.id]
-        )
-        if hadContent && (pane.ringBuffer.totalCommittedCount > 0 || !pane.ringBuffer.currentActiveLine.isEmpty) {
-            pane.ringBuffer.clear()
-            Task { try? await pane.sshClient.sendInput(Data([0x0C])) }
-        }
+        activeController?.clearActiveTerminalScreen()
     }
 
     private func showMainWindow() {
@@ -1075,64 +1257,21 @@ struct ApexTermApp: App {
         showMainWindow()
         appDelegate.enqueueOrDispatchShareImport(url: nil)
     }
-    
-    private func closeCurrentConnection() {
-        guard let current = activeTabs.first(where: { $0.id == selectedTabId }) else { return }
-        if current.panes.count > 1, let activeId = current.activePaneId {
-            current.closePane(id: activeId)
-        } else {
-            current.tearDown()
-            activeTabs.removeAll(where: { $0.id == current.id })
-            selectedTabId = activeTabs.first?.id
-        }
-    }
 
     private func duplicateCurrentSession() {
-        guard let current = activeTabs.first(where: { $0.id == selectedTabId }) else { return }
-        let session = current.session
-        let client = SSHClientFactory.makeClient(for: session)
-        let tab = TerminalTabItem(session: session, sshClient: client)
-        tab.currentRemotePath = current.currentRemotePath
-        tab.isDirectoryLinkageEnabled = current.isDirectoryLinkageEnabled
-        
-        if let idx = activeTabs.firstIndex(where: { $0.id == current.id }) {
-            activeTabs.insert(tab, at: idx + 1)
-        } else {
-            activeTabs.append(tab)
-        }
-        selectedTabId = tab.id
-        tab.connect()
+        activeController?.duplicateCurrentSession()
     }
 
     private func selectNextTab() {
-        guard activeTabs.count > 1 else { return }
-        let curIdx = activeTabs.firstIndex(where: { $0.id == selectedTabId }) ?? 0
-        let nextIdx = (curIdx + 1) % activeTabs.count
-        selectedTabId = activeTabs[nextIdx].id
+        activeController?.selectNextTab()
     }
 
     private func selectPreviousTab() {
-        guard activeTabs.count > 1 else { return }
-        let curIdx = activeTabs.firstIndex(where: { $0.id == selectedTabId }) ?? 0
-        let prevIdx = (curIdx - 1 + activeTabs.count) % activeTabs.count
-        selectedTabId = activeTabs[prevIdx].id
+        activeController?.selectPreviousTab()
     }
 
-    private func connectToSession(_ session: Session) {
-        let client = SSHClientFactory.makeClient(for: session)
-        let tab = TerminalTabItem(session: session, sshClient: client)
-        activeTabs.append(tab)
-        selectedTabId = tab.id
-        tab.connect()
-    }
-    
     private func openLocalTerminal() {
-        let local = Session.local()
-        let client = SSHClientFactory.makeClient(for: local)
-        let tab = TerminalTabItem(session: local, sshClient: client)
-        activeTabs.append(tab)
-        selectedTabId = tab.id
-        tab.connect()
+        activeController?.openLocalTerminal()
     }
     
     private func runSnippet(_ snippet: Snippet) {
@@ -1140,33 +1279,10 @@ struct ApexTermApp: App {
     }
 
     private func dispatchPromptJump(_ direction: PromptJumpDirection) {
-        if let textView = NSApp.keyWindow?.firstResponder as? NSTextView, textView.isEditable {
-            switch direction {
-            case .previous:
-                textView.moveToBeginningOfDocument(nil)
-            case .next:
-                textView.moveToEndOfDocument(nil)
-            }
-            return
-        }
-        let hasEligibleKeyWindow = NSApp.keyWindow != nil
-            && NSApp.keyWindow?.sheetParent == nil
-            && NSApp.keyWindow?.attachedSheet == nil
-        let current = activeTabs.first(where: { $0.id == selectedTabId })
-        let pane = current?.activePane ?? current?.panes.first
-        var userInfo: [AnyHashable: Any] = [:]
-        if let tabID = current?.id {
-            userInfo["tabId"] = tabID
-        }
-        if let paneID = pane?.id {
-            userInfo["paneId"] = paneID
-        }
-        _ = PromptJumpDispatcher.postIfEligible(
-            direction: direction,
+        activeController?.dispatchPromptJump(
+            direction,
             isLocked: lockManager.isLocked,
-            isWorkspaceWindow: isWorkspaceWindow == true,
-            hasEligibleKeyWindow: hasEligibleKeyWindow && current != nil,
-            userInfo: userInfo.isEmpty ? nil : userInfo
+            isWorkspaceWindow: isWorkspaceWindow == true
         )
     }
 }

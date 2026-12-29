@@ -94,7 +94,7 @@ public final class SessionStore: ObservableObject {
             self.baseDirectory = Self.defaultDirectory(appSupport: appSupport, bundleIdentifier: Bundle.main.bundleIdentifier)
         }
         
-        try? fileManager.createDirectory(at: self.baseDirectory, withIntermediateDirectories: true)
+        try? SecurityHardeningHelpers.ensurePrivateDirectory(at: self.baseDirectory)
         loadAll()
         
         if snippets.isEmpty && !snippetsQuarantinedOnLoad {
@@ -205,7 +205,7 @@ public final class SessionStore: ObservableObject {
     public func saveSessions() {
         do {
             let data = try JSONEncoder().encode(sessions)
-            try data.write(to: sessionsFileURL, options: .atomic)
+            try SecurityHardeningHelpers.writePrivateFileAtomically(data, to: sessionsFileURL)
             sessionsQuarantinedOnLoad = false
         } catch {
             ApexLog.sync.error("Failed to save sessions.json: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
@@ -215,7 +215,7 @@ public final class SessionStore: ObservableObject {
     public func saveSnippets() {
         do {
             let data = try JSONEncoder().encode(snippets)
-            try data.write(to: snippetsFileURL, options: .atomic)
+            try SecurityHardeningHelpers.writePrivateFileAtomically(data, to: snippetsFileURL)
             snippetsQuarantinedOnLoad = false
         } catch {
             ApexLog.sync.error("Failed to save snippets.json: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
@@ -225,7 +225,7 @@ public final class SessionStore: ObservableObject {
     public func saveTriggers() {
         do {
             let data = try JSONEncoder().encode(triggers)
-            try data.write(to: triggersFileURL, options: .atomic)
+            try SecurityHardeningHelpers.writePrivateFileAtomically(data, to: triggersFileURL)
             triggersQuarantinedOnLoad = false
         } catch {
             ApexLog.sync.error("Failed to save triggers.json: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
@@ -235,7 +235,7 @@ public final class SessionStore: ObservableObject {
     public func saveFolders() {
         do {
             let data = try JSONEncoder().encode(folderRecords)
-            try data.write(to: foldersFileURL, options: .atomic)
+            try SecurityHardeningHelpers.writePrivateFileAtomically(data, to: foldersFileURL)
             foldersQuarantinedOnLoad = false
         } catch {
             ApexLog.sync.error("Failed to save folders.json: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")

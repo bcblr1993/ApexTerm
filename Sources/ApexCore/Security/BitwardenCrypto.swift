@@ -175,6 +175,10 @@ public struct BitwardenCipherString: Equatable, Sendable {
 /// and Encrypt-then-MAC AES-256-CBC + HMAC-SHA256 (`EncString` Type 2 & legacy Type 0).
 public enum BitwardenCrypto {
 
+    public static let minimumPBKDF2Iterations: Int = 5_000
+    public static let maximumPBKDF2Iterations: Int = 2_000_000
+    public static let maximumArgon2Iterations: Int = 100
+
     /// Derives the 32-byte Master Key from email + masterPassword using the server's KDF parameters.
     public static func deriveMasterKey(
         email: String,
@@ -197,6 +201,10 @@ public enum BitwardenCrypto {
 
         switch kdf.type {
         case .pbkdf2SHA256:
+            guard kdf.iterations >= minimumPBKDF2Iterations,
+                  kdf.iterations <= maximumPBKDF2Iterations else {
+                throw BitwardenCryptoError.invalidParameters("PBKDF2 迭代次数超出安全范围 (\(minimumPBKDF2Iterations)-\(maximumPBKDF2Iterations))")
+            }
             return try pbkdf2SHA256(
                 password: passwordBytes,
                 salt: emailBytes,
@@ -204,6 +212,9 @@ public enum BitwardenCrypto {
                 keyLength: 32
             )
         case .argon2id:
+            guard kdf.iterations <= maximumArgon2Iterations else {
+                throw BitwardenCryptoError.invalidParameters("Argon2id 迭代次数超出安全范围 (1-\(maximumArgon2Iterations))")
+            }
             let memoryMB = kdf.memoryMB ?? 64
             let parallelism = kdf.parallelism ?? 4
             guard memoryMB >= 1, memoryMB <= 1024 else {
@@ -310,20 +321,22 @@ public enum BitwardenCrypto {
         try encrypt(Data(plaintext.utf8), key: key)
     }
 
-    /// Decrypts a Bitwarden Type 2 (or legacy Type 0) EncString after constant-time HMAC verification.
+    /// Decrypts a Bitwarden Type 2 (or legacy Type 0 when key has no macKey) EncString after constant-time HMAC verification.
     public static func decrypt(
         _ cipherString: String,
         key: BitwardenSymmetricKey
     ) throws -> Data {
         let parsed = try BitwardenCipherString(parsing: cipherString)
-        if parsed.encryptionType == 2 {
-            guard let macKey = key.macKey, let providedMAC = parsed.mac else {
-                throw BitwardenCryptoError.missingMacKey
+        if let macKey = key.macKey {
+            guard parsed.encryptionType == 2, let providedMAC = parsed.mac else {
+                throw BitwardenCryptoError.macVerificationFailed
             }
             let expectedMAC = computeHMACSHA256(key: macKey, iv: parsed.iv, ciphertext: parsed.ciphertext)
             guard constantTimeEqual(providedMAC, expectedMAC) else {
                 throw BitwardenCryptoError.macVerificationFailed
             }
+        } else if parsed.encryptionType == 2 {
+            throw BitwardenCryptoError.missingMacKey
         }
         return try aes256CBCCrypt(
             operation: CCOperation(kCCDecrypt),
@@ -366,6 +379,9 @@ public enum BitwardenCrypto {
         iterations: Int,
         keyLength: Int
     ) throws -> Data {
+        guard let rounds = UInt32(exactly: iterations), rounds >= 1 else {
+            throw BitwardenCryptoError.invalidParameters("PBKDF2 迭代次数超出有效范围")
+        }
         var derived = Data(count: keyLength)
         let status: Int32 = derived.withUnsafeMutableBytes { derivedPtr in
             password.withUnsafeBytes { pwdPtr in
@@ -380,7 +396,7 @@ public enum BitwardenCrypto {
                         saltBase,
                         salt.count,
                         CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
-                        UInt32(iterations),
+                        rounds,
                         outBase,
                         keyLength
                     )

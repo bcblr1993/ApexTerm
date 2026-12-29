@@ -936,6 +936,21 @@ public struct ZmodemFrameDecoder: Sendable {
                         )
                         continue
                     }
+                    // Resync detection: during ZRPOS recovery, a sender aborts the in-flight subpacket
+                    // and transmits a fresh header (`ZPAD ZDLE ZBIN/ZHEX/ZBIN32`). Recognize `ZDLE + A/B/C`
+                    // preceded by `ZPAD` (`*`) so resync headers are never swallowed as garbage payload.
+                    if payload.last == ZmodemConstants.zpad,
+                       (byte == ZmodemConstants.zbin || byte == ZmodemConstants.zhex || byte == ZmodemConstants.zbin32) {
+                        switch byte {
+                        case ZmodemConstants.zbin:
+                            state = .readingBinary(useCRC32: false, decoded: [], afterZDLE: false)
+                        case ZmodemConstants.zbin32:
+                            state = .readingBinary(useCRC32: true, decoded: [], afterZDLE: false)
+                        default:
+                            state = .readingHex(buffer: [])
+                        }
+                        continue
+                    }
                     guard let unescaped = Self.decodeZDLEByte(byte) else {
                         state = .scanningHeader
                         return (.error(.malformedFrame("Invalid ZDLE escape 0x\(String(byte, radix: 16)) in subpacket")), index)

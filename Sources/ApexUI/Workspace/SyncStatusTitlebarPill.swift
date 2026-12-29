@@ -101,6 +101,9 @@ public struct SyncStatusTitlebarPill: View {
         .help(tooltipText)
         .accessibilityLabel(accessibilityLabelText)
         .accessibilityIdentifier("titlebar.syncStatusPill")
+        .onReceive(NotificationCenter.default.publisher(for: AppLockManager.appDidLockNotification)) { _ in
+            isPopoverPresented = false
+        }
         .popover(isPresented: $isPopoverPresented, arrowEdge: .bottom) {
             popoverContent(isManualSyncing: isManualSyncing)
                 .apexTheme()

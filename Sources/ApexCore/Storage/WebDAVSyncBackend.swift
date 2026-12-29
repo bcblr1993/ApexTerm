@@ -43,7 +43,7 @@ public final class WebDAVSyncBackend: CloudStorageBackend, @unchecked Sendable {
         cfg.httpMaximumConnectionsPerHost = 4
         cfg.timeoutIntervalForRequest = 25
         cfg.timeoutIntervalForResource = 60
-        return URLSession(configuration: cfg)
+        return URLSession(configuration: cfg, delegate: HTTPSOnlyRedirectDelegate.shared, delegateQueue: nil)
     }()
 
     private static let propfindMinimalBody = Data(
@@ -688,6 +688,9 @@ public final class WebDAVSyncBackend: CloudStorageBackend, @unchecked Sendable {
             sem.signal()
         }
         sem.wait()
-        return try box.withLock { $0! }.get()
+        guard let result = box.withLock({ $0 }) else {
+            throw iCloudSyncError.cloudUnavailable("同步任务异常中止")
+        }
+        return try result.get()
     }
 }

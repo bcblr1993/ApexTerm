@@ -276,9 +276,18 @@ struct NativeCodeEditor: NSViewRepresentable {
                     layoutManager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: fullRange)
                 }
                 guard !tokens.isEmpty else { return }
+                var colorByKind: [SyntaxTokenKind: NSColor] = [:]
+                colorByKind.reserveCapacity(8)
                 for token in tokens {
                     guard token.range.location + token.range.length <= storage.length else { continue }
-                    let color = SyntaxHighlighter.color(for: token.kind, palette: activePalette, isDark: isDark)
+                    let color: NSColor
+                    if let cached = colorByKind[token.kind] {
+                        color = cached
+                    } else {
+                        let resolved = SyntaxHighlighter.color(for: token.kind, palette: activePalette, isDark: isDark)
+                        colorByKind[token.kind] = resolved
+                        color = resolved
+                    }
                     layoutManager.addTemporaryAttribute(.foregroundColor, value: color, forCharacterRange: token.range)
                 }
             }

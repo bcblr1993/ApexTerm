@@ -491,6 +491,9 @@ public final class ExternalEditSessionManager: ObservableObject {
             guard FileManager.default.fileExists(atPath: localURL.path) else {
                 throw ExternalEditError.stagedFileMissing
             }
+            // Strip any remote execute bits preserved by `scp -p` and quarantine the staged copy.
+            _ = chmod(localURL.path, 0o600)
+            _ = SecurityHardeningHelpers.applyQuarantine(to: localURL, agentName: "AetherTerm")
             let initialHash = try await Self.streamingSHA256(at: localURL)
             let baselineMetadata = try? await resolvedProbe?(remotePath)
 
@@ -965,7 +968,7 @@ public final class ExternalEditSessionManager: ObservableObject {
 
     public static func defaultRemoteMetadataProbe(session: any SSHSessionProtocol, remotePath: String) async -> RemoteFileMetadata? {
         let quoted = SFTPRemoteOperations.shellQuotedRemotePath(remotePath)
-        let cmd = "stat -c '%Y %s' \(quoted) 2>/dev/null || stat -f '%m %z' \(quoted) 2>/dev/null"
+        let cmd = "stat -c '%Y %s' -- \(quoted) 2>/dev/null || stat -f '%m %z' -- \(quoted) 2>/dev/null"
         guard let result = try? await session.executeCommandWithResult(cmd),
               result.exitCode == 0 else {
             return nil
@@ -1028,7 +1031,13 @@ public final class ExternalEditSessionManager: ObservableObject {
     ]
 
     /// Detects common code/text editors installed on the user's Mac.
-    public static func installedEditors() -> [ExternalEditorApp] {
+    private static var cachedInstalledEditors: (timestamp: TimeInterval, editors: [ExternalEditorApp])?
+
+    public static func installedEditors(forceRefresh: Bool = false) -> [ExternalEditorApp] {
+        let now = ProcessInfo.processInfo.systemUptime
+        if !forceRefresh, let cached = cachedInstalledEditors, (now - cached.timestamp) < 60.0 {
+            return cached.editors
+        }
         var seenBundleIDs = Set<String>()
         var result: [ExternalEditorApp] = []
         for entry in knownEditorBundleIDs {
@@ -1039,6 +1048,7 @@ public final class ExternalEditSessionManager: ObservableObject {
                 result.append(ExternalEditorApp(bundleID: entry.bundleID, name: name, appURL: appURL))
             }
         }
+        cachedInstalledEditors = (now, result)
         return result
     }
 
@@ -1088,11 +1098,44 @@ public final class ExternalEditSessionManager: ObservableObject {
         return "系统默认应用"
     }
 
+    /// File extensions that macOS LaunchServices executes/launches rather than edits when opened via default app.
+    nonisolated public static let dangerousDefaultOpenExtensions: Set<String> = [
+        "command", "tool", "terminal", "pkg", "mpkg", "app", "scpt", "scptd",
+        "workflow", "inetloc", "action", "dmg", "osax", "prefpane", "mobileconfig"
+    ]
+
+    /// Default handler bundle IDs that execute scripts/installers rather than opening text for editing.
+    nonisolated private static let dangerousDefaultHandlerBundleIDs: Set<String> = [
+        "com.apple.terminal",
+        "com.apple.installer",
+        "com.apple.scripteditor2",
+        "com.apple.automator"
+    ]
+
+    /// Returns true if opening `localURL` with the macOS default app (no explicit text editor selected)
+    /// risks executing a remote script/installer instead of editing it.
+    nonisolated public static func isDangerousDefaultOpenTarget(
+        localURL: URL,
+        resolvedAppURL: URL? = nil
+    ) -> Bool {
+        let ext = localURL.pathExtension.lowercased()
+        if dangerousDefaultOpenExtensions.contains(ext) {
+            return true
+        }
+        if let appURL = resolvedAppURL,
+           let bundleID = Bundle(url: appURL)?.bundleIdentifier?.lowercased(),
+           dangerousDefaultHandlerBundleIDs.contains(bundleID) {
+            return true
+        }
+        return false
+    }
+
     private static func defaultOpenInExternalApp(
         localURL: URL,
         editorBundleID: String?,
         editorAppURL: URL?
     ) async throws -> String {
+        let isExplicitEditor = editorAppURL != nil || (editorBundleID?.isEmpty == false)
         let resolvedAppURL: URL?
         if let editorAppURL {
             resolvedAppURL = editorAppURL
@@ -1103,6 +1146,10 @@ public final class ExternalEditSessionManager: ObservableObject {
             resolvedAppURL = url
         } else {
             resolvedAppURL = NSWorkspace.shared.urlForApplication(toOpen: localURL)
+        }
+
+        if !isExplicitEditor && isDangerousDefaultOpenTarget(localURL: localURL, resolvedAppURL: resolvedAppURL) {
+            throw ExternalEditError.unsafeExecutableFile(localURL.lastPathComponent)
         }
 
         if let appURL = resolvedAppURL {
@@ -1128,6 +1175,7 @@ public enum ExternalEditError: LocalizedError, Sendable {
     case stagedFileMissing
     case editorNotFound(String)
     case launchFailed(String)
+    case unsafeExecutableFile(String)
 
     public var errorDescription: String? {
         switch self {
@@ -1139,6 +1187,8 @@ public enum ExternalEditError: LocalizedError, Sendable {
             return "未找到指定的外部编辑器 (\(id))"
         case .launchFailed(let name):
             return "无法在系统默认应用中打开「\(name)」"
+        case .unsafeExecutableFile(let name):
+            return "出于安全限制，禁止使用系统默认应用直接打开可执行/启动器文件「\(name)」。请指定文本编辑器（如 VS Code、Cursor、TextEdit）进行编辑。"
         }
     }
 }

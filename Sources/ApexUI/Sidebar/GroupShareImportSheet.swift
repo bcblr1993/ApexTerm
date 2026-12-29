@@ -39,6 +39,8 @@ public struct GroupShareImportSheet: View {
     @State private var customNewFolder = ""
     @State private var conflictStrategy: SharePackConflictStrategy = .skipExisting
     @State private var importCredentials = true
+    @State private var allowProxyCommand = false
+    @State private var allowStartupCommand = false
     @State private var includeTunnels = true
     @State private var includeSnippets = true
     @State private var includeTriggers = true
@@ -344,9 +346,31 @@ public struct GroupShareImportSheet: View {
         let candidates = bundle.pack.sessions.filter { !$0.isLocal }
         let grouped = SidebarView.folderNames(sessions: candidates, extraFolders: [], searchFilter: "")
         let relevantTunnelCount = bundle.pack.tunnels.filter { selectedSessionIDs.contains($0.sessionId) }.count
+        let proxyCommandSessions = candidates.filter { !($0.proxyCommand?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
+        let startupCommandSessions = candidates.filter { !($0.startupCommand?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
 
         return ScrollView {
             VStack(alignment: .leading, spacing: ApexStyle.s3) {
+                if !proxyCommandSessions.isEmpty || !startupCommandSessions.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("安全提醒：该分享包含可执行命令字段（默认已剥离）", systemImage: "exclamationmark.shield.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(ApexStyle.warning)
+                        if !proxyCommandSessions.isEmpty {
+                            Text("包含 ProxyCommand（本地执行）的主机：\(proxyCommandSessions.map(\.name).joined(separator: "、"))")
+                                .font(.caption2)
+                                .foregroundColor(ApexStyle.secondary)
+                        }
+                        if !startupCommandSessions.isEmpty {
+                            Text("包含登录后自动执行命令的主机：\(startupCommandSessions.map(\.name).joined(separator: "、"))")
+                                .font(.caption2)
+                                .foregroundColor(ApexStyle.secondary)
+                        }
+                    }
+                    .padding(ApexStyle.s3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(ApexStyle.warning.opacity(0.1), in: RoundedRectangle(cornerRadius: ApexStyle.panelRadius))
+                }
                 HStack(spacing: ApexStyle.s2) {
                     protectionBadge
                     Spacer()
@@ -422,6 +446,27 @@ public struct GroupShareImportSheet: View {
                                             .font(.system(size: 11, design: .monospaced))
                                             .foregroundColor(ApexStyle.secondary)
                                             .lineLimit(1)
+                                        if let proxy = session.proxyCommand?.trimmingCharacters(in: .whitespacesAndNewlines), !proxy.isEmpty {
+                                            Text("ProxyCommand: \(proxy)")
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundColor(ApexStyle.warning)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                        }
+                                        if let startup = session.startupCommand?.trimmingCharacters(in: .whitespacesAndNewlines), !startup.isEmpty {
+                                            Text("启动命令: \(startup)")
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundColor(ApexStyle.warning)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                        }
+                                        if let opts = session.customSSHOptions, !opts.isEmpty {
+                                            Text("SSH 选项: \(opts.joined(separator: ", "))")
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundColor(ApexStyle.secondary)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                        }
                                     }
 
                                     Spacer()
@@ -514,6 +559,12 @@ public struct GroupShareImportSheet: View {
                     ) {
                         if bundle.credentials.hasAnySecret {
                             Toggle("写入加密凭据", isOn: $importCredentials)
+                        }
+                        if !proxyCommandSessions.isEmpty {
+                            Toggle("保留 ProxyCommand (高风险)", isOn: $allowProxyCommand)
+                        }
+                        if !startupCommandSessions.isEmpty {
+                            Toggle("保留启动命令", isOn: $allowStartupCommand)
                         }
                         if !bundle.pack.tunnels.isEmpty {
                             Toggle("关联隧道 (\(relevantTunnelCount))", isOn: $includeTunnels)
@@ -715,7 +766,9 @@ public struct GroupShareImportSheet: View {
             includeBookmarks: includeBookmarks,
             conflictStrategy: conflictStrategy,
             targetFolderMode: effectiveTargetFolderMode,
-            importCredentials: importCredentials
+            importCredentials: importCredentials,
+            allowProxyCommand: allowProxyCommand,
+            allowStartupCommand: allowStartupCommand
         )
         Task { @MainActor in
             await Task.yield()

@@ -244,7 +244,9 @@ public enum SFTPRemoteOperations: Sendable {
         guard cleanItems.allSatisfy(isSafeRelativeName) else { return nil }
 
         let safeDir = shellQuotedRemotePath(dir)
-        let safeArchive = posixSingleQuoted(targetArchive.hasPrefix("-") ? "./\(targetArchive)" : targetArchive)
+        let cdPrefix = dir.hasPrefix("-") ? "cd -- " : "cd "
+        let archiveNeedsPrefix = targetArchive.hasPrefix("-") || targetArchive.contains(":")
+        let safeArchive = posixSingleQuoted(archiveNeedsPrefix ? "./\(targetArchive)" : targetArchive)
         let safeOperands = cleanItems.map { item -> String in
             let safeName = item.hasPrefix("-") ? "./\(item)" : item
             return posixSingleQuoted(safeName)
@@ -252,9 +254,9 @@ public enum SFTPRemoteOperations: Sendable {
 
         switch format {
         case .tarGz:
-            return "cd \(safeDir) && tar -czf \(safeArchive) \(safeOperands) 2>&1"
+            return "\(cdPrefix)\(safeDir) && tar -czf \(safeArchive) \(safeOperands) 2>&1"
         case .zip:
-            return "cd \(safeDir) && if command -v zip >/dev/null 2>&1; then zip -rq \(safeArchive) \(safeOperands) 2>&1; else echo 'zip command not found on remote host' >&2; exit 127; fi"
+            return "\(cdPrefix)\(safeDir) && if command -v zip >/dev/null 2>&1; then zip -rq \(safeArchive) \(safeOperands) 2>&1; else echo 'zip command not found on remote host' >&2; exit 127; fi"
         }
     }
 
@@ -269,8 +271,12 @@ public enum SFTPRemoteOperations: Sendable {
             return nil
         }
 
-        let safeArchive = shellQuotedRemotePath(archive)
-        let safeTarget = shellQuotedRemotePath(target)
+        let normalizedArchive = (archive.hasPrefix("-") || (!archive.hasPrefix("/") && !archive.hasPrefix("~") && archive.contains(":")))
+            ? "./\(archive)"
+            : archive
+        let normalizedTarget = target.hasPrefix("-") ? "./\(target)" : target
+        let safeArchive = shellQuotedRemotePath(normalizedArchive)
+        let safeTarget = shellQuotedRemotePath(normalizedTarget)
         let lower = archive.lowercased()
 
         if lower.hasSuffix(".tar.gz") || lower.hasSuffix(".tgz") {
@@ -298,7 +304,8 @@ public enum SFTPRemoteOperations: Sendable {
         }
         let depth = min(max(1, maxDepth), 10)
         let limit = min(max(1, maxResults), 500)
-        let safeBase = shellQuotedRemotePath(base)
+        let normalizedBase = base.hasPrefix("-") ? "./\(base)" : base
+        let safeBase = shellQuotedRemotePath(normalizedBase)
 
         switch mode {
         case .filename:

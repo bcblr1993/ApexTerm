@@ -599,6 +599,7 @@ public struct WorkspaceView: View {
             }
             .frame(width: 0, height: 0)
             .opacity(0)
+            .disabled(isCommandPalettePresented)
             .accessibilityHidden(true)
             
             // Workspace Split: Terminal on Top, SFTP on Bottom (electerm layout), optional right-docked Metrics panel

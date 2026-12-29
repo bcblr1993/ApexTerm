@@ -43,6 +43,7 @@ public final class NetworkWakeMonitor: @unchecked Sendable {
         var isSystemSleeping: Bool = false
         var interfaceSignature: String = ""
         var isStarted: Bool = false
+        var startGeneration: UInt64 = 0
         var streamContinuations: [UUID: AsyncStream<NetworkWakeEvent>.Continuation] = [:]
         var observers: [UUID: @Sendable (NetworkWakeEvent, NetworkWakeState) -> Void] = [:]
     }
@@ -94,12 +95,13 @@ public final class NetworkWakeMonitor: @unchecked Sendable {
 
     /// Starts observing `NWPathMonitor` and `NSWorkspace` sleep/wake notifications if not already started.
     public func start() {
-        let shouldStart = lock.withLock { () -> Bool in
-            guard !state.isStarted else { return false }
+        let generation: UInt64? = lock.withLock {
+            guard !state.isStarted else { return nil }
             state.isStarted = true
-            return true
+            state.startGeneration &+= 1
+            return state.startGeneration
         }
-        guard shouldStart else { return }
+        guard let generation else { return }
 
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
@@ -128,15 +130,18 @@ public final class NetworkWakeMonitor: @unchecked Sendable {
             self?.simulateSystemDidWake()
         }
 
-        lock.withLock {
-            if state.isStarted {
-                pathMonitor = monitor
-                workspaceObservers = [willSleepToken, didWakeToken]
-            } else {
-                monitor.cancel()
-                nc.removeObserver(willSleepToken)
-                nc.removeObserver(didWakeToken)
+        let installed = lock.withLock { () -> Bool in
+            guard state.isStarted, state.startGeneration == generation, pathMonitor == nil else {
+                return false
             }
+            pathMonitor = monitor
+            workspaceObservers = [willSleepToken, didWakeToken]
+            return true
+        }
+        if !installed {
+            monitor.cancel()
+            nc.removeObserver(willSleepToken)
+            nc.removeObserver(didWakeToken)
         }
     }
 
@@ -260,13 +265,18 @@ public final class NetworkWakeMonitor: @unchecked Sendable {
     private func handleNetworkPathUpdate(isAvailable: Bool, interfaceSignature: String) {
         let dispatch: (NetworkWakeEvent, NetworkWakeState, [AsyncStream<NetworkWakeEvent>.Continuation], [@Sendable (NetworkWakeEvent, NetworkWakeState) -> Void])? =
             lock.withLock {
-                let availabilityChanged = state.isNetworkAvailable != isAvailable
-                let interfaceChanged = !interfaceSignature.isEmpty && !state.interfaceSignature.isEmpty && state.interfaceSignature != interfaceSignature
+                let wasAvailable = state.isNetworkAvailable
+                let availabilityChanged = wasAvailable != isAvailable
+                let recoveredAfterOutage = !wasAvailable && isAvailable
+                let interfaceChanged = recoveredAfterOutage
+                    || (!interfaceSignature.isEmpty && !state.interfaceSignature.isEmpty && state.interfaceSignature != interfaceSignature)
                 guard availabilityChanged || interfaceChanged || state.interfaceSignature != interfaceSignature else {
                     return nil
                 }
                 state.isNetworkAvailable = isAvailable
-                if !interfaceSignature.isEmpty {
+                if !isAvailable {
+                    state.interfaceSignature = ""
+                } else if !interfaceSignature.isEmpty {
                     state.interfaceSignature = interfaceSignature
                 }
                 guard availabilityChanged || interfaceChanged else {

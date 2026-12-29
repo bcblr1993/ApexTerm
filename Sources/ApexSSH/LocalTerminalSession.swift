@@ -840,14 +840,12 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
         }
         connectionState = .disconnected
 
+        // Synchronously terminate/reap child process group and clean temp dir so app exit / update relaunch
+        // never orphans local shells or leaks `$TMPDIR/apexterm-si-*` directories.
         if pid > 0 {
-            queue.async {
-                Self.reapAndKillIfNeeded(pid: pid)
-                if let tempDir {
-                    try? FileManager.default.removeItem(at: tempDir)
-                }
-            }
-        } else if let tempDir {
+            Self.reapAndKillIfNeeded(pid: pid)
+        }
+        if let tempDir {
             try? FileManager.default.removeItem(at: tempDir)
         }
     }
@@ -926,6 +924,9 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
             let fd = fcntl(ptyMasterFd, F_DUPFD_CLOEXEC, 0)
             guard fd >= 0 else { return (-1, false) }
             if data.count <= 512 && pendingAsyncWrites == 0 {
+                // Reserve ordering slot while fast-path write executes so concurrent callers
+                // cannot jump ahead if this write partially succeeds and hits EAGAIN.
+                pendingAsyncWrites += 1
                 return (fd, false)
             }
             pendingAsyncWrites += 1
@@ -955,7 +956,7 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
             }
             if needsAsyncRemainder && offset < data.count {
                 let remainder = data.subdata(in: offset..<data.count)
-                stateLock.withLock { self.pendingAsyncWrites += 1 }
+                // Keep the already-incremented `pendingAsyncWrites` reservation until inputQueue finishes.
                 inputQueue.async {
                     defer {
                         close(descriptor)
@@ -967,6 +968,9 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
                 }
             } else {
                 close(descriptor)
+                stateLock.withLock {
+                    self.pendingAsyncWrites = max(0, self.pendingAsyncWrites - 1)
+                }
             }
         } else {
             inputQueue.async {
@@ -1136,8 +1140,7 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
     
     private func startLocalMetricsCollector() {
         guard session.agentlessMonitorEnabled else { return }
-        metricsTimer?.cancel()
-        metricsTimer = Task { [weak self] in
+        let newTask = Task { [weak self] in
             let monitor = AgentlessMonitor()
             while !Task.isCancelled {
                 guard let self = self, self.connectionState == .connected else { break }
@@ -1154,14 +1157,24 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
                 try? await Task.sleep(nanoseconds: 1_500_000_000) // 1.5s smooth sampling interval
             }
         }
+        let previousTimer = stateLock.withLock { () -> Task<Void, Never>? in
+            let prev = metricsTimer
+            metricsTimer = newTask
+            return prev
+        }
+        previousTimer?.cancel()
     }
     
     private func sampleLocalMacOSMetrics() async -> String {
-        let activeProcess = OSAllocatedUnfairLock<Process?>(initialState: nil)
+        struct SampleState {
+            var process: Process?
+            var cancelled: Bool = false
+        }
+        let sampleState = OSAllocatedUnfairLock<SampleState>(initialState: SampleState())
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .utility).async {
-                    guard !Task.isCancelled else {
+                    if sampleState.withLock({ $0.cancelled }) {
                         continuation.resume(returning: "")
                         return
                     }
@@ -1172,27 +1185,43 @@ public final class LocalTerminalSession: SSHSessionProtocol, @unchecked Sendable
                     process.standardInput = FileHandle.nullDevice
                     process.standardOutput = pipe
                     process.standardError = FileHandle.nullDevice
-                    activeProcess.withLock { $0 = process }
+                    let alreadyCancelled = sampleState.withLock { st -> Bool in
+                        if st.cancelled { return true }
+                        st.process = process
+                        return false
+                    }
+                    if alreadyCancelled {
+                        try? pipe.fileHandleForWriting.close()
+                        continuation.resume(returning: "")
+                        return
+                    }
                     do {
                         try process.run()
                         try? pipe.fileHandleForWriting.close()
-                        if Task.isCancelled {
+                        if sampleState.withLock({ $0.cancelled }) {
                             Self.terminateProcessSubtree(process)
                         }
                         let data = pipe.fileHandleForReading.readDataToEndOfFile()
                         process.waitUntilExit()
-                        activeProcess.withLock { $0 = nil }
-                        let output = String(data: data, encoding: .utf8) ?? ""
+                        let wasCancelled = sampleState.withLock { st -> Bool in
+                            st.process = nil
+                            return st.cancelled
+                        }
+                        let output = wasCancelled ? "" : (String(data: data, encoding: .utf8) ?? "")
                         continuation.resume(returning: output)
                     } catch {
                         try? pipe.fileHandleForWriting.close()
-                        activeProcess.withLock { $0 = nil }
+                        sampleState.withLock { $0.process = nil }
                         continuation.resume(returning: "")
                     }
                 }
             }
         } onCancel: {
-            if let proc = activeProcess.withLock({ $0 }) {
+            let proc = sampleState.withLock { st -> Process? in
+                st.cancelled = true
+                return st.process
+            }
+            if let proc {
                 Self.terminateProcessSubtree(proc)
             }
         }

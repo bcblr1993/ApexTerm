@@ -229,7 +229,20 @@ public final class ChildProcessFileGrants: @unchecked Sendable {
         lock.withLock {
             guard !closed else { return }
             closed = true
-            try? FileManager.default.removeItem(at: fileURL)
+            SecurityHardeningHelpers.zeroAndRemoveFile(at: fileURL)
+        }
+    }
+
+    /// Purges leftover grant JSON files from previous crashed or killed runs.
+    public static func cleanupStaleGrantFiles() {
+        let dir = directory
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        for entry in entries where entry.lastPathComponent.hasPrefix("grant-") && entry.pathExtension == "json" {
+            SecurityHardeningHelpers.zeroAndRemoveFile(at: entry)
         }
     }
     deinit { close() }

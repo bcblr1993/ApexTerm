@@ -126,15 +126,41 @@ public final class SSHControlMasterPool: @unchecked Sendable {
     private let teardownHandler: SocketTeardownHandler
     private let usesCustomTeardownHandler: Bool
 
-    public convenience init(directSocketDirectory: URL = URL(fileURLWithPath: "/tmp", isDirectory: true)) {
+    /// Creates and validates a private `0700` per-user socket directory under `/tmp` (short path < 30 bytes
+    /// to preserve Darwin's 104-byte `sun_path` budget while eliminating `/tmp` world-writable pre-creation DoS).
+    public static func defaultPrivateDirectSocketDirectory() -> URL {
+        let dirPath = "/tmp/apx-\(getuid())"
+        var st = stat()
+        if lstat(dirPath, &st) == 0 {
+            if (st.st_mode & S_IFMT) == S_IFDIR && st.st_uid == getuid() {
+                if (st.st_mode & 0o077) != 0 {
+                    _ = chmod(dirPath, 0o700)
+                }
+                return URL(fileURLWithPath: dirPath, isDirectory: true)
+            }
+            // Path exists but is a symlink or owned by another user — fall back to per-user TMPDIR.
+            let fallback = FileManager.default.temporaryDirectory.appendingPathComponent("apx-mux", isDirectory: true)
+            try? SecurityHardeningHelpers.ensurePrivateDirectory(at: fallback)
+            return fallback
+        }
+        if mkdir(dirPath, 0o700) == 0 {
+            _ = chmod(dirPath, 0o700)
+            return URL(fileURLWithPath: dirPath, isDirectory: true)
+        }
+        let fallback = FileManager.default.temporaryDirectory.appendingPathComponent("apx-mux", isDirectory: true)
+        try? SecurityHardeningHelpers.ensurePrivateDirectory(at: fallback)
+        return fallback
+    }
+
+    public convenience init(directSocketDirectory: URL? = nil) {
         self.init(directSocketDirectory: directSocketDirectory, teardownHandler: nil)
     }
 
     init(
-        directSocketDirectory: URL = URL(fileURLWithPath: "/tmp", isDirectory: true),
+        directSocketDirectory: URL? = nil,
         teardownHandler: SocketTeardownHandler? = nil
     ) {
-        self.directSocketDirectory = directSocketDirectory
+        self.directSocketDirectory = directSocketDirectory ?? Self.defaultPrivateDirectSocketDirectory()
         self.usesCustomTeardownHandler = teardownHandler != nil
         self.teardownHandler = teardownHandler ?? Self.defaultPerformControlSocketExit
     }
@@ -213,7 +239,11 @@ public final class SSHControlMasterPool: @unchecked Sendable {
 
     // MARK: - Lease Lifecycle
 
-    private static let teardownQueue = DispatchQueue(label: "com.apexterm.controlmaster.teardown", qos: .utility)
+    private static let teardownQueue = DispatchQueue(
+        label: "com.apexterm.controlmaster.teardown",
+        qos: .utility,
+        attributes: .concurrent
+    )
     private var nextGeneration: UInt64 = 0
 
     public func acquireSocket(
@@ -292,6 +322,32 @@ public final class SSHControlMasterPool: @unchecked Sendable {
             socketPath: socketPath,
             controlSocketOption: controlOpt,
             canUseControlSocket: canUseSocket
+        )
+    }
+
+    /// Force-evicts a broken/unresponsive pooled ControlMaster entry even if sibling tabs still hold leases,
+    /// scheduling immediate teardown so subsequent reconnects acquire a fresh generation socket without livelocking.
+    public func invalidateSocket(for key: ConnectionKey, expectedSocketPath: String? = nil) {
+        let evicted: PoolEntry? = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = entries[key] else { return nil }
+            if let expectedSocketPath, entry.socketPath != expectedSocketPath {
+                return nil
+            }
+            entries.removeValue(forKey: key)
+            creationGates.removeValue(forKey: key)
+            return entry
+        }()
+        guard let entry = evicted else { return }
+        teardownHandler(
+            entry.socketPath,
+            entry.controlSocketOption,
+            entry.destination,
+            entry.port,
+            entry.distributionChannel,
+            entry.bridgeExecutableURL,
+            entry.sandboxPaths
         )
     }
 

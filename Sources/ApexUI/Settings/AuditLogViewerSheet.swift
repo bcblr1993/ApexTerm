@@ -189,12 +189,13 @@ public struct AuditLogViewerSheet: View {
                         )
 
                         if let current = selectedFile {
+                            let previewText = displayedPreview
                             ApexActionButton("复制预览", icon: "doc.on.doc", tint: ApexStyle.accent, size: .small) {
                                 NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(displayedPreview, forType: .string)
+                                NSPasteboard.general.setString(previewText, forType: .string)
                                 showToast("已复制日志内容到剪贴板")
                             }
-                            .disabled(displayedPreview.isEmpty)
+                            .disabled(previewText.isEmpty)
 
                             ApexIconButton(icon: "trash", label: "删除选中日志", size: 24, iconSize: 11, tint: ApexStyle.error) {
                                 fileToDelete = current
@@ -226,8 +227,9 @@ public struct AuditLogViewerSheet: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(ApexStyle.surface)
                     } else {
+                        let previewText = displayedPreview
                         ScrollView([.vertical, .horizontal]) {
-                            Text(displayedPreview.isEmpty ? "（无匹配日志行）" : displayedPreview)
+                            Text(previewText.isEmpty ? "（无匹配日志行）" : previewText)
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(ApexStyle.primary)
                                 .frame(maxWidth: .infinity, alignment: .leading)

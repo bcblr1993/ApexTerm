@@ -193,6 +193,24 @@ public final class SSHConfigParser: Sendable {
         var results: [SSHConfigHost] = []
         let lines = content.components(separatedBy: .newlines)
         
+        struct RawHostBlock {
+            let patterns: [String]
+            let hostName: String
+            let user: String
+            let port: Int?
+            let identityFile: String?
+            let certificateFile: String?
+            let remoteCommand: String?
+            let envVars: [String: String]
+            let forwardAgent: Bool?
+            let compression: Bool?
+            let proxyCommand: String?
+            let proxyJump: [String]
+            let identityAgent: String?
+            let forwardX11: Bool?
+        }
+
+        var rawBlocks: [RawHostBlock] = []
         var currentHostPatterns: [String] = []
         var currentHostName = ""
         var currentUser = ""
@@ -213,35 +231,22 @@ public final class SSHConfigParser: Sendable {
         
         func flushCurrent() {
             guard !currentHostPatterns.isEmpty else { return }
-            for pattern in currentHostPatterns {
-                let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
-                // Filter wildcard and negated patterns like "*", "*.*", or "!bastion"
-                if trimmed.isEmpty || trimmed == "*" || trimmed.contains("*") || trimmed.contains("?") || trimmed.hasPrefix("!") {
-                    continue
-                }
-                
-                let targetHost = currentHostName.isEmpty ? trimmed : currentHostName
-                let entry = SSHConfigHost(
-                    hostPattern: trimmed,
-                    hostName: targetHost,
-                    user: currentUser,
-                    port: currentPort,
-                    identityFile: currentIdentityFile,
-                    certificateFile: currentCertificateFile,
-                    remoteCommand: currentRemoteCommand,
-                    environmentVariables: currentEnvVars,
-                    forwardAgent: currentForwardAgent ?? false,
-                    compression: currentCompression ?? false,
-                    explicitForwardAgent: currentForwardAgent,
-                    explicitCompression: currentCompression,
-                    proxyCommand: currentProxyCommand,
-                    proxyJump: currentProxyJump,
-                    identityAgent: currentIdentityAgent,
-                    forwardX11: currentForwardX11 ?? false,
-                    explicitForwardX11: currentForwardX11
-                )
-                results.append(entry)
-            }
+            rawBlocks.append(RawHostBlock(
+                patterns: currentHostPatterns,
+                hostName: currentHostName,
+                user: currentUser,
+                port: portWasSet ? currentPort : nil,
+                identityFile: currentIdentityFile,
+                certificateFile: currentCertificateFile,
+                remoteCommand: currentRemoteCommand,
+                envVars: currentEnvVars,
+                forwardAgent: currentForwardAgent,
+                compression: currentCompression,
+                proxyCommand: currentProxyCommand,
+                proxyJump: currentProxyJump,
+                identityAgent: currentIdentityAgent,
+                forwardX11: currentForwardX11
+            ))
             currentHostPatterns = []
             currentHostName = ""
             currentUser = ""
@@ -289,7 +294,9 @@ public final class SSHConfigParser: Sendable {
             guard !directive.isEmpty else { continue }
             
             var cleanValue = rawValue
-            if (cleanValue.hasPrefix("\"") && cleanValue.hasSuffix("\"")) || (cleanValue.hasPrefix("'") && cleanValue.hasSuffix("'")) {
+            if cleanValue.count >= 2,
+               ((cleanValue.hasPrefix("\"") && cleanValue.hasSuffix("\"") && !cleanValue.dropFirst().dropLast().contains("\""))
+                || (cleanValue.hasPrefix("'") && cleanValue.hasSuffix("'") && !cleanValue.dropFirst().dropLast().contains("'"))) {
                 cleanValue = String(cleanValue.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
             }
             
@@ -401,7 +408,151 @@ public final class SSHConfigParser: Sendable {
         }
         
         flushCurrent()
+
+        // Partition blocks in O(N) into exact-alias buckets and wildcard pattern blocks so 500+ host configs
+        // resolve in O(N) instead of O(N^2), while supporting both duplicate concrete Host merging and
+        // wildcard (`Host *`, `Host *.prod`) inheritance with concrete blocks taking priority over wildcards.
+        var concreteOrder: [String] = []
+        var concreteBlocksByAlias: [String: [RawHostBlock]] = [:]
+        concreteBlocksByAlias.reserveCapacity(rawBlocks.count)
+        var wildcardBlocks: [RawHostBlock] = []
+
+        for block in rawBlocks {
+            var hasWildcardPattern = false
+            for rawPattern in block.patterns {
+                let trimmed = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                if trimmed == "*" || trimmed.contains("*") || trimmed.contains("?") || trimmed.hasPrefix("!") {
+                    hasWildcardPattern = true
+                    continue
+                }
+                let lower = trimmed.lowercased()
+                if concreteBlocksByAlias[lower] == nil {
+                    concreteOrder.append(trimmed)
+                    concreteBlocksByAlias[lower] = [block]
+                } else {
+                    concreteBlocksByAlias[lower]?.append(block)
+                }
+            }
+            if hasWildcardPattern {
+                wildcardBlocks.append(block)
+            }
+        }
+
+        for alias in concreteOrder {
+            let lower = alias.lowercased()
+            var hostName = ""
+            var user = ""
+            var port: Int? = nil
+            var identityFile: String? = nil
+            var certificateFile: String? = nil
+            var remoteCommand: String? = nil
+            var envVars: [String: String] = [:]
+            var forwardAgent: Bool? = nil
+            var compression: Bool? = nil
+            var proxyCommand: String? = nil
+            var proxyJump: [String] = []
+            var identityAgent: String? = nil
+            var forwardX11: Bool? = nil
+
+            @inline(__always)
+            func apply(_ block: RawHostBlock) {
+                if hostName.isEmpty && !block.hostName.isEmpty { hostName = block.hostName }
+                if user.isEmpty && !block.user.isEmpty { user = block.user }
+                if port == nil, let p = block.port { port = p }
+                if identityFile == nil, let idf = block.identityFile { identityFile = idf }
+                if certificateFile == nil, let cert = block.certificateFile { certificateFile = cert }
+                if remoteCommand == nil, let rcmd = block.remoteCommand { remoteCommand = rcmd }
+                for (k, v) in block.envVars where envVars[k] == nil {
+                    envVars[k] = v
+                }
+                if forwardAgent == nil, let fa = block.forwardAgent { forwardAgent = fa }
+                if compression == nil, let comp = block.compression { compression = comp }
+                if proxyCommand == nil, let pc = block.proxyCommand { proxyCommand = pc }
+                if proxyJump.isEmpty && !block.proxyJump.isEmpty { proxyJump = block.proxyJump }
+                if identityAgent == nil, let ia = block.identityAgent { identityAgent = ia }
+                if forwardX11 == nil, let x11 = block.forwardX11 { forwardX11 = x11 }
+            }
+
+            if let exactBlocks = concreteBlocksByAlias[lower] {
+                for block in exactBlocks {
+                    apply(block)
+                }
+            }
+            for block in wildcardBlocks where Self.blockMatches(alias: alias, patterns: block.patterns) {
+                apply(block)
+            }
+
+            let targetHost = hostName.isEmpty ? alias : hostName
+            results.append(SSHConfigHost(
+                hostPattern: alias,
+                hostName: targetHost,
+                user: user,
+                port: port ?? 22,
+                identityFile: identityFile,
+                certificateFile: certificateFile,
+                remoteCommand: remoteCommand,
+                environmentVariables: envVars,
+                forwardAgent: forwardAgent ?? false,
+                compression: compression ?? false,
+                explicitForwardAgent: forwardAgent,
+                explicitCompression: compression,
+                proxyCommand: proxyCommand,
+                proxyJump: proxyJump,
+                identityAgent: identityAgent,
+                forwardX11: forwardX11 ?? false,
+                explicitForwardX11: forwardX11
+            ))
+        }
         return results
+    }
+
+    /// Evaluates whether a concrete `Host` alias matches an OpenSSH `Host` pattern list (`*`, `?`, `!negation`).
+    private static func blockMatches(alias: String, patterns: [String]) -> Bool {
+        let lowerAlias = alias.lowercased()
+        var positiveMatch = false
+        for raw in patterns {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if trimmed.hasPrefix("!") {
+                let negated = String(trimmed.dropFirst()).lowercased()
+                if wildcardMatch(text: lowerAlias, pattern: negated) {
+                    return false
+                }
+            } else if wildcardMatch(text: lowerAlias, pattern: trimmed.lowercased()) {
+                positiveMatch = true
+            }
+        }
+        return positiveMatch
+    }
+
+    private static func wildcardMatch(text: String, pattern: String) -> Bool {
+        let t = Array(text)
+        let p = Array(pattern)
+        var ti = 0
+        var pi = 0
+        var starIdx: Int? = nil
+        var matchIdx = 0
+        while ti < t.count {
+            if pi < p.count && (p[pi] == "?" || p[pi] == t[ti]) {
+                ti += 1
+                pi += 1
+            } else if pi < p.count && p[pi] == "*" {
+                starIdx = pi
+                matchIdx = ti
+                pi += 1
+            } else if let s = starIdx {
+                pi = s + 1
+                matchIdx += 1
+                ti = matchIdx
+            } else {
+                return false
+            }
+        }
+        while pi < p.count && p[pi] == "*" {
+            pi += 1
+        }
+        return pi == p.count
     }
 
     /// Splits a directive value into tokens while preserving whitespace inside `'...'` or `"..."` quotes.

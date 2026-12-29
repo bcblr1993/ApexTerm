@@ -308,6 +308,9 @@ private struct InlineDetailPopover<Detail: View>: ViewModifier {
                     .apexTheme()
                     .onExitCommand { isPresented = false }
             }
+            .onReceive(NotificationCenter.default.publisher(for: AppLockManager.appDidLockNotification)) { _ in
+                isPresented = false
+            }
         } else {
             content
         }

@@ -97,7 +97,7 @@ public final class SSHKeyVaultManager: ObservableObject {
             self.baseDirectory = SessionStore.defaultDirectory(appSupport: appSupport, bundleIdentifier: Bundle.main.bundleIdentifier)
         }
         
-        try? fileManager.createDirectory(at: self.baseDirectory, withIntermediateDirectories: true)
+        try? SecurityHardeningHelpers.ensurePrivateDirectory(at: self.baseDirectory)
         loadKeys()
     }
     
@@ -114,7 +114,7 @@ public final class SSHKeyVaultManager: ObservableObject {
     public func saveKeys() {
         do {
             let data = try JSONEncoder().encode(keys)
-            try data.write(to: vaultFileURL, options: .atomic)
+            try SecurityHardeningHelpers.writePrivateFileAtomically(data, to: vaultFileURL)
         } catch {
             ApexLog.keychain.error("Failed to save key_vault.json: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
         }
@@ -224,9 +224,14 @@ public final class SSHKeyVaultManager: ObservableObject {
         }
     }
 
-    /// Removes all materialized temporary key files on application exit.
+    /// Removes all materialized temporary key files on application exit (zero-filling regular files first).
     nonisolated public static func cleanupMaterializedKeys(directory: URL? = nil) {
         let dir = directory ?? defaultMaterializedDirectory
+        if let entries = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for entry in entries {
+                SecurityHardeningHelpers.zeroAndRemoveFile(at: entry)
+            }
+        }
         try? FileManager.default.removeItem(at: dir)
     }
 

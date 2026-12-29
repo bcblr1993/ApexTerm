@@ -152,6 +152,8 @@ else:
                   'Bundled helpers must use a distribution certificate authorized by the application profile.')
     check('file-metadata-reason-declared', 'NSPrivacyAccessedAPICategoryFileTimestamp' in categories,
           {'declared': 'NSPrivacyAccessedAPICategoryFileTimestamp' in categories, 'scopeNote': 'Source uses fstat and user-selected transfer file metadata; final helper API audit remains required.'}, gate=False)
+    check('system-boot-time-reason-declared', 'NSPrivacyAccessedAPICategorySystemBootTime' in categories,
+          {'declared': 'NSPrivacyAccessedAPICategorySystemBootTime' in categories, 'scopeNote': 'NativeSSHSession uses ProcessInfo.processInfo.systemUptime for monotonic PTY idle/reconnect timing.'}, gate=False)
     check('plist-stable-during-audit', hashlib.sha256(info_path.read_bytes()).digest() == hashlib.sha256(original).digest(),
           'Metadata was read before and after inspection; this does not prove stability of an in-flight build.')
     report['technicalRequirementsMet'] = all(c['passed'] for c in report['checks'] if c['blocksTechnicalReadiness'])

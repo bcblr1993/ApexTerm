@@ -252,23 +252,44 @@ public struct SSHConfigImportSheet: View {
     }
     
     private func scanHosts() {
-        let content: String
-        do {
-            let url = URL(fileURLWithPath: configPath)
-            let access = DistributionChannel.current == .appStore ? try FileAccessStore.shared.acquire(url) : nil
-            defer { access?.close() }
-            content = try String(contentsOf: access?.url ?? url, encoding: .utf8)
-            if let access { configPath = access.url.path }
-            configReadError = nil
-        } catch {
-            discoveredHosts = []
-            selectedHostIds = []
-            configReadError = DistributionChannel.current == .appStore ? "无法读取配置文件，请重新选择文件。" : nil
-            return
+        let currentPath = configPath
+        let isAppStore = DistributionChannel.current == .appStore
+        Task { @MainActor in
+            let url = URL(fileURLWithPath: currentPath)
+            let access: FileAccessLease?
+            if isAppStore {
+                do {
+                    access = try FileAccessStore.shared.acquire(url)
+                } catch {
+                    discoveredHosts = []
+                    selectedHostIds = []
+                    configReadError = "无法读取配置文件，请重新选择文件。"
+                    return
+                }
+            } else {
+                access = nil
+            }
+            let targetURL = access?.url ?? url
+            let outcome: Result<[SSHConfigHost], Error> = await Task.detached(priority: .userInitiated) {
+                Result {
+                    let content = try String(contentsOf: targetURL, encoding: .utf8)
+                    return SSHConfigParser.parse(content: content)
+                }
+            }.value
+            access?.close()
+            guard configPath == currentPath else { return }
+            switch outcome {
+            case .success(let hosts):
+                if let access { configPath = access.url.path }
+                configReadError = nil
+                self.discoveredHosts = hosts
+                self.selectedHostIds = Set(hosts.map(\.id))
+            case .failure:
+                discoveredHosts = []
+                selectedHostIds = []
+                configReadError = isAppStore ? "无法读取配置文件，请重新选择文件。" : nil
+            }
         }
-        let hosts = SSHConfigParser.parse(content: content)
-        self.discoveredHosts = hosts
-        self.selectedHostIds = Set(hosts.map(\.id))
     }
     
     private func toggleSelectAll() {

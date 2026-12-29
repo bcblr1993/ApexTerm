@@ -82,6 +82,9 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
     private let sandboxPaths: SandboxSSHPaths
     private let connectionLogDirectory: URL
     private let stateLock = NSLock()
+    /// Dedicated lock serializing `@Published var lastLatencyMs` mutations outside `stateLock`
+    /// to prevent Combine data races without creating a lock-order inversion with `stateLock`.
+    private let latencyPublishLock = NSLock()
     private var storedConnectionState: SSHConnectionState = .disconnected
     public private(set) var connectionState: SSHConnectionState {
         get { stateLock.withLock { storedConnectionState } }
@@ -150,6 +153,7 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
     private var stateChangeHandler: (@Sendable (SSHConnectionState) -> Void)?
     private var zmodemProgressHandler: (@Sendable (ZmodemTransferProgress) -> Void)?
     private var zmodemSendRequestHandler: (@Sendable (ZmodemHeader) -> Void)?
+    private var zmodemReceiveRequestHandler: (@Sendable () -> Void)?
     private var zmodemSession: ZmodemTransferSession?
     private var zmodemSessionDownloadDir: URL?
     private var zmodemIdleFlushTimer: DispatchSourceTimer?
@@ -159,6 +163,7 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
     private var ptyMasterFd: Int32 = -1
     private var connectionLogFd: Int32 = -1
     private var connectionLogPath: String?
+    private var ptyPasswordFilePath: String?
     private var logReadSource: DispatchSourceFileSystemObject?
     private var handshakeProcessSource: DispatchSourceProcess?
     private var handshakeState: HandshakeTracker?
@@ -345,13 +350,15 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
 
     func recordLatencySample(ms: Int) {
         let clamped = max(1, ms)
-        // Publish outside `stateLock` so subscribers reading `connectionState` or other
-        // lock-protected properties never deadlock on the non-recursive `NSLock`.
-        lastLatencyMs = clamped
+        latencyPublishLock.withLock {
+            lastLatencyMs = clamped
+        }
     }
 
     private func clearLatencySample() {
-        lastLatencyMs = nil
+        latencyPublishLock.withLock {
+            lastLatencyMs = nil
+        }
     }
 
     /// Removes stale `apx-conn-*.log` files left behind by abnormal process termination or crashes.
@@ -587,13 +594,16 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         }
     }
     
-    /// Locate bundled sshpass first, then Homebrew/system locations
+    /// Locate bundled sshpass first; only fall back to Homebrew/system locations outside signed `.app` bundles.
     public var sshpassExecutablePath: String? {
         let inBundle = Bundle.main.bundlePath + "/Contents/MacOS/sshpass"
         if FileManager.default.isExecutableFile(atPath: inBundle) {
             return inBundle
         }
         if distributionChannel == .appStore { return nil }
+        if Bundle.main.bundleURL.pathExtension.lowercased() == "app" {
+            return nil
+        }
         let candidates = [
             "/opt/homebrew/bin/sshpass",
             "/usr/local/bin/sshpass",
@@ -693,6 +703,29 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         stateLock.withLock { self.zmodemSendRequestHandler = handler }
     }
 
+    public func setZmodemReceiveRequestHandler(_ handler: (@Sendable () -> Void)?) {
+        let previous = stateLock.withLock { () -> ZmodemTransferSession? in
+            self.zmodemReceiveRequestHandler = handler
+            if let existing = zmodemSession, !existing.isActive {
+                zmodemSession = nil
+                zmodemSessionDownloadDir = nil
+                return existing
+            }
+            return nil
+        }
+        previous?.reset()
+    }
+
+    public func approvePendingZmodemReceive() {
+        let zmodem = stateLock.withLock { self.zmodemSession }
+        zmodem?.approvePendingReceive()
+    }
+
+    public func rejectPendingZmodemReceive() {
+        let zmodem = stateLock.withLock { self.zmodemSession }
+        zmodem?.rejectPendingReceive()
+    }
+
     public func startZmodemUpload(files: [URL]) throws {
         let zmodem = ensureZmodemSession()
         try zmodem.startSending(files: files)
@@ -726,6 +759,15 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
                existing.isActive || existing.hasPendingDetectorBytes || zmodemSessionDownloadDir == targetDir {
                 return existing
             }
+            let receiveCallback: (@Sendable () -> Void)?
+            if zmodemReceiveRequestHandler != nil {
+                receiveCallback = { [weak self] in
+                    let handler = self?.stateLock.withLock { self?.zmodemReceiveRequestHandler }
+                    handler?()
+                }
+            } else {
+                receiveCallback = nil
+            }
             let created = ZmodemTransferSession(
                 downloadDirectory: targetDir,
                 securityPolicy: .default,
@@ -740,7 +782,8 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
                 onSendRequested: { [weak self] header in
                     let handler = self?.stateLock.withLock { self?.zmodemSendRequestHandler }
                     handler?(header)
-                }
+                },
+                onReceiveRequested: receiveCallback
             )
             zmodemSession = created
             zmodemSessionDownloadDir = targetDir
@@ -918,6 +961,40 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         return args
     }
 
+    /// Builds `sshpass -f <0o600-file>` arguments so plaintext secrets never appear in `argv` or linger in `envp` (`ControlPersist` / `ProxyCommand`).
+    func sshpassFileArguments(passwordFilePath: String, tool: String) -> [String] {
+        var args = ["-f", passwordFilePath]
+        if usesKeyPassphrase { args.append(contentsOf: ["-P", "passphrase"]) }
+        args.append(tool)
+        return args
+    }
+
+    private static func writePrivateSSHPassFile(_ secret: String) -> String? {
+        guard !secret.contains("\n"), !secret.contains("\r"), !secret.contains("\0") else {
+            return nil
+        }
+        let path = FileManager.default.temporaryDirectory
+            .appendingPathComponent("apx-pty-pw-\(UUID().uuidString)")
+            .path
+        let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        let bytes = Array((secret + "\n").utf8)
+        let written = bytes.withUnsafeBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return -1 }
+            return Darwin.write(fd, base, raw.count)
+        }
+        guard written == bytes.count else {
+            unlink(path)
+            return nil
+        }
+        return path
+    }
+
+    private static func removePrivateSSHPassFile(at path: String) {
+        SecurityHardeningHelpers.zeroAndRemoveFile(at: URL(fileURLWithPath: path))
+    }
+
     /// Builds `sshpass -e` arguments (reading from `SSHPASS` env) so plaintext secrets never appear in `argv`.
     func sshpassEnvArguments(tool: String) -> [String] {
         var args = ["-e"]
@@ -981,6 +1058,9 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
             if arguments[0] == "-p" {
                 guard arguments.count >= 3 else { throw CocoaError(.fileReadCorruptFile) }
                 extractedInlineSecret = arguments[1]
+                toolIndex = arguments[2] == "-P" ? 4 : 2
+            } else if arguments[0] == "-f" {
+                guard arguments.count >= 3 else { throw CocoaError(.fileReadCorruptFile) }
                 toolIndex = arguments[2] == "-P" ? 4 : 2
             } else if arguments[0] == "-e" {
                 toolIndex = arguments[1] == "-P" ? 3 : 1
@@ -1321,19 +1401,33 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         )
         
         let usesSSHPAss = (currentResolvedPassword?.isEmpty == false) && (sshpassExecutablePath != nil)
+        var createdPTYPasswordFile: String? = nil
+        var useEnvSSHPassFallback = false
         if let pw = currentResolvedPassword, !pw.isEmpty, let sshpass = sshpassExecutablePath {
             binaryPath = sshpass
-            sshArgs = sshpassEnvArguments(tool: "/usr/bin/ssh") + sshArgs
+            if distributionChannel != .appStore, let pwFile = Self.writePrivateSSHPassFile(pw) {
+                createdPTYPasswordFile = pwFile
+                sshArgs = sshpassFileArguments(passwordFilePath: pwFile, tool: "/usr/bin/ssh") + sshArgs
+            } else {
+                useEnvSSHPassFallback = true
+                sshArgs = sshpassEnvArguments(tool: "/usr/bin/ssh") + sshArgs
+            }
         }
         
         let storeCommand: PreparedStoreCommand?
         do { storeCommand = try prepareStoreCommand(binaryPath: binaryPath, arguments: sshArgs, accesses: [keyAccess, certAccess]) }
         catch {
+            if let pwFile = createdPTYPasswordFile { Self.removePrivateSSHPassFile(at: pwFile) }
             releasePoolLeaseIfNeeded(for: attemptId)
             transitionConnectionState(for: attemptId, to: .failed(error.localizedDescription))
             throw error
         }
+        if storeCommand != nil, let pwFile = createdPTYPasswordFile {
+            Self.removePrivateSSHPassFile(at: pwFile)
+            createdPTYPasswordFile = nil
+        }
         defer { if !transferredKeyAccess { storeCommand?.grants.close() } }
+        defer { if !transferredKeyAccess, let pwFile = createdPTYPasswordFile { Self.removePrivateSSHPassFile(at: pwFile) } }
         if let command = storeCommand { binaryPath = command.binaryPath; sshArgs = command.arguments }
         let usesExternalAuthHelper = usesSSHPAss || (storeCommand?.hasAuthentication ?? false)
 
@@ -1385,7 +1479,7 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
             terminalType: terminalType,
             inherited: ProcessInfo.processInfo.environment,
             grantsPath: storeCommand?.grants.fileURL.path,
-            sshpassSecret: (usesSSHPAss && storeCommand == nil) ? currentResolvedPassword : nil
+            sshpassSecret: (usesSSHPAss && useEnvSSHPassFallback && storeCommand == nil) ? currentResolvedPassword : nil
         )
         var cEnv: [UnsafeMutablePointer<CChar>?] = envVars.map { strdup($0) }
         cEnv.append(nil)
@@ -1685,6 +1779,11 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
             self.handshakeState = tracker
             self.connectionLogFd = logFd
             self.connectionLogPath = logPath
+            let oldPwFile = self.ptyPasswordFilePath
+            self.ptyPasswordFilePath = createdPTYPasswordFile
+            if let oldPwFile, oldPwFile != createdPTYPasswordFile {
+                Self.removePrivateSSHPassFile(at: oldPwFile)
+            }
             self.logReadSource = logSource
             self.handshakeProcessSource = processSource
             self.readSource = source
@@ -1955,6 +2054,10 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
                     self.logReadSource = nil
                     self.handshakeProcessSource = nil
                     self.connectionLogPath = nil
+                    if let pwFile = self.ptyPasswordFilePath {
+                        self.ptyPasswordFilePath = nil
+                        Self.removePrivateSSHPassFile(at: pwFile)
+                    }
                     didEstablish = true
                     let targetState: SSHConnectionState = self.isPTYClosed ? .disconnected : .connected
                     shouldEndAssertion = self.isPTYClosed
@@ -2579,6 +2682,8 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
             let kAccess = connectionKeyAccess; connectionKeyAccess = nil
             let cAccess = connectionCertAccess; connectionCertAccess = nil
             let gReq = connectionGrantRequest; connectionGrantRequest = nil
+            let pwFile = ptyPasswordFilePath; ptyPasswordFilePath = nil
+            if let pwFile { Self.removePrivateSSHPassFile(at: pwFile) }
             let p = childPid; childPid = -1
             return (ka, pr, si, s, descriptor, kAccess, cAccess, gReq, p)
         }
@@ -2800,7 +2905,20 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         if let lease = stateLock.withLock({ pooledLease }) {
             return lease.socketPath
         }
-        return distributionChannel == .appStore ? sandboxPaths.controlSocket.path : "/tmp/apex_ctrl_\(controlSocketIdentifier)"
+        if distributionChannel == .appStore {
+            return sandboxPaths.controlSocket.path
+        }
+        let dir = SSHControlMasterPool.defaultPrivateDirectSocketDirectory()
+        return dir.appendingPathComponent("ctrl_\(controlSocketIdentifier)", isDirectory: false).path
+    }
+
+    /// Evicts the active pooled ControlMaster socket even when sibling tabs still hold leases,
+    /// breaking multi-tab reconnect livelocks after network outages or sleep/wake.
+    func invalidatePoolLeaseIfNeeded() {
+        let lease = stateLock.withLock { pooledLease }
+        if let lease {
+            controlPool.invalidateSocket(for: lease.key, expectedSocketPath: lease.socketPath)
+        }
     }
 
     private var controlSocketOption: String {
@@ -3345,7 +3463,11 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
             private let lock = NSLock()
             private var utf8 = UTF8StreamDecoder()
             private var decoder = AgentlessMonitor.AgentlessFrameDecoder()
-            var yieldedCount = 0
+            private var yieldedCount = 0
+
+            var hasYieldedFrames: Bool {
+                lock.withLock { yieldedCount > 0 }
+            }
 
             func consume(_ chunk: Data) -> [String] {
                 lock.withLock {
@@ -3367,22 +3489,47 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         }
 
         let parseBox = StreamParseBox()
-        outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty {
-                handle.readabilityHandler = nil
-                let trailingFrames = parseBox.finish()
-                for frame in trailingFrames {
-                    guard let self, self.connectionState == .connected else { break }
-                    self.dispatchParsedAgentlessFrame(frame)
+        // Use a DispatchSourceRead on a dedicated non-cooperative queue with FD ownership transfer:
+        // avoids Foundation's readabilityHandler vs close() NSFileHandleOperationException race.
+        let dupFd = fcntl(outPipe.fileHandleForReading.fileDescriptor, F_DUPFD_CLOEXEC, 0)
+        try? outPipe.fileHandleForReading.close()
+        let streamReadSource: DispatchSourceRead?
+        if dupFd >= 0 {
+            let flags = fcntl(dupFd, F_GETFL, 0)
+            if flags >= 0 { _ = fcntl(dupFd, F_SETFL, flags | O_NONBLOCK) }
+            let src = DispatchSource.makeReadSource(fileDescriptor: dupFd, queue: Self.pipeDrainQueue)
+            src.setEventHandler { [weak self] in
+                var buf = [UInt8](repeating: 0, count: 16_384)
+                while true {
+                    let n = Darwin.read(dupFd, &buf, buf.count)
+                    if n > 0 {
+                        let frames = parseBox.consume(Data(buf.prefix(n)))
+                        for frame in frames {
+                            guard let self, self.connectionState == .connected else { break }
+                            self.dispatchParsedAgentlessFrame(frame)
+                        }
+                    } else if n == 0 {
+                        let trailingFrames = parseBox.finish()
+                        for frame in trailingFrames {
+                            guard let self, self.connectionState == .connected else { break }
+                            self.dispatchParsedAgentlessFrame(frame)
+                        }
+                        src.cancel()
+                        break
+                    } else if errno == EINTR {
+                        continue
+                    } else {
+                        break
+                    }
                 }
-                return
             }
-            let frames = parseBox.consume(chunk)
-            for frame in frames {
-                guard let self, !Task.isCancelled, self.connectionState == .connected else { break }
-                self.dispatchParsedAgentlessFrame(frame)
+            src.setCancelHandler {
+                Darwin.close(dupFd)
             }
+            src.resume()
+            streamReadSource = src
+        } else {
+            streamReadSource = nil
         }
 
         stateLock.withLock {
@@ -3395,15 +3542,14 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
             // Cancelled or failed
         }
 
-        outPipe.fileHandleForReading.readabilityHandler = nil
         try? outPipe.fileHandleForWriting.close()
-        try? outPipe.fileHandleForReading.close()
+        streamReadSource?.cancel()
 
         let currentForeground = stateLock.withLock { storedMonitorForegroundActive }
         if !Task.isCancelled && connectionState == .connected && currentForeground != foregroundActive {
             return .intervalChanged
         }
-        return .disconnected(yieldedFrames: parseBox.yieldedCount > 0)
+        return .disconnected(yieldedFrames: parseBox.hasYieldedFrames)
     }
 
     private func startAgentlessProbeLoop() {
@@ -3473,15 +3619,34 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
             networkWakeMonitor.removeObserver(prevObs)
         }
 
+        let pendingWakeCheck = OSAllocatedUnfairLock<Bool>(initialState: false)
         let obsID = networkWakeMonitor.addObserver { [weak self] event, state in
             guard let self else { return }
             let shouldCheck: Bool
             switch event {
             case .systemDidWake:
-                shouldCheck = state.canAttemptReconnect
+                if state.canAttemptReconnect {
+                    pendingWakeCheck.withLock { $0 = false }
+                    shouldCheck = true
+                } else {
+                    // macOS frequently delivers didWakeNotification 1–3s before Wi-Fi re-associates;
+                    // defer the fast health check until connectivity returns.
+                    pendingWakeCheck.withLock { $0 = true }
+                    shouldCheck = false
+                }
             case .networkChanged(let isAvailable, let interfaceChanged):
-                shouldCheck = isAvailable && interfaceChanged && !state.isSystemSleeping
+                if isAvailable && !state.isSystemSleeping {
+                    let hadPendingWake = pendingWakeCheck.withLock { flag -> Bool in
+                        let prev = flag
+                        flag = false
+                        return prev
+                    }
+                    shouldCheck = interfaceChanged || hadPendingWake
+                } else {
+                    shouldCheck = false
+                }
             case .systemWillSleep:
+                pendingWakeCheck.withLock { $0 = false }
                 shouldCheck = false
             }
             guard shouldCheck else { return }
@@ -3543,6 +3708,9 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
             }
             guard shouldRecover else { return }
 
+            // Evict the unresponsive pooled ControlMaster socket so reconnects allocate a fresh generation
+            // rather than looping on the dead mux master while sibling tabs still hold leases.
+            self.invalidatePoolLeaseIfNeeded()
             await self.disconnect(cancelSelfHeal: false)
             if self.autoSelfHealEnabled {
                 self.scheduleSelfHealingReconnectIfNeeded()
@@ -4080,33 +4248,70 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         return collected
     }
 
+    /// Dedicated concurrent GCD queue for blocking POSIX `read(2)` pipe draining so slow SSH/SFTP
+    /// subprocesses NEVER occupy or starve Swift Concurrency's fixed-size cooperative thread pool.
+    private static let pipeDrainQueue = DispatchQueue(
+        label: "com.apexterm.ssh.pipedrain",
+        qos: .utility,
+        attributes: .concurrent
+    )
+
+    private static func drainCappedStreamOffCooperativePool(
+        from handle: FileHandle,
+        maxBytes: Int
+    ) async -> Data {
+        await withCheckedContinuation { continuation in
+            pipeDrainQueue.async {
+                let data = Self.readCappedStream(from: handle, maxBytes: maxBytes)
+                continuation.resume(returning: data)
+            }
+        }
+    }
+
+    private static func drainStreamToEndOffCooperativePool(from handle: FileHandle) async -> Data {
+        await withCheckedContinuation { continuation in
+            pipeDrainQueue.async {
+                let data = (try? handle.readToEnd()) ?? Data()
+                continuation.resume(returning: data)
+            }
+        }
+    }
+
+    private static func drainTailStreamOffCooperativePool(from handle: FileHandle, maxTailBytes: Int = 65_536) async -> Data {
+        await withCheckedContinuation { continuation in
+            pipeDrainQueue.async {
+                var tail = Data()
+                while let chunk = try? handle.read(upToCount: 16_384), !chunk.isEmpty {
+                    tail.append(chunk)
+                    if tail.count > maxTailBytes { tail = Data(tail.suffix(maxTailBytes)) }
+                }
+                continuation.resume(returning: tail)
+            }
+        }
+    }
+
     /// Drain stdout and stderr while process runs without deadlocking on full pipe buffers
+    /// or blocking Swift Concurrency cooperative pool threads.
     static func runProcessWithOutput(
         _ process: Process,
         outPipe: Pipe,
         errPipe: Pipe,
         maxBytesPerStream: Int = defaultMaxOutputBytesPerStream
     ) async throws -> (Data, Data) {
-        let outReader = Task.detached(priority: .utility) { () -> Data in
-            Self.readCappedStream(from: outPipe.fileHandleForReading, maxBytes: maxBytesPerStream)
-        }
-        let errReader = Task.detached(priority: .utility) { () -> Data in
-            Self.readCappedStream(from: errPipe.fileHandleForReading, maxBytes: maxBytesPerStream)
-        }
+        async let outDataTask = Self.drainCappedStreamOffCooperativePool(from: outPipe.fileHandleForReading, maxBytes: maxBytesPerStream)
+        async let errDataTask = Self.drainCappedStreamOffCooperativePool(from: errPipe.fileHandleForReading, maxBytes: maxBytesPerStream)
         do {
             try await runTransferProcess(process)
             try? outPipe.fileHandleForWriting.close()
             try? errPipe.fileHandleForWriting.close()
-            let outData = await outReader.value
-            let errData = await errReader.value
+            let (outData, errData) = await (outDataTask, errDataTask)
             try? outPipe.fileHandleForReading.close()
             try? errPipe.fileHandleForReading.close()
             return (outData, errData)
         } catch {
             try? outPipe.fileHandleForWriting.close()
             try? errPipe.fileHandleForWriting.close()
-            _ = await outReader.value
-            _ = await errReader.value
+            _ = await (outDataTask, errDataTask)
             try? outPipe.fileHandleForReading.close()
             try? errPipe.fileHandleForReading.close()
             throw error
@@ -4139,10 +4344,12 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         let (data, errorData, status): (Data, Data, Int32) = try await withControlSocketGate {
             let process = Process()
             let sshpass = self.sshpassExecutablePath
-            // Ensure trailing slash so that symbolic links pointing to directories are properly traversed by ls
+            // Ensure trailing slash so that symbolic links pointing to directories are properly traversed by ls.
+            // Wrap in `sh -c '...'` so non-POSIX remote login shells (`csh`, `tcsh`, legacy `fish`) execute cleanly.
             let targetPath = path.hasSuffix("/") ? path : "\(path)/"
             let quotedPath = Self.quoteRemotePath(targetPath)
-            let cmd = "LC_ALL=C ls -la --time-style=+%s \(quotedPath) 2>/dev/null || LC_ALL=C ls -la -D '%s' \(quotedPath) 2>/dev/null || LC_ALL=C ls -la \(quotedPath)"
+            let innerCmd = "LC_ALL=C ls -la --time-style=+%s -- \(quotedPath) 2>/dev/null || LC_ALL=C ls -la -D '%s' -- \(quotedPath) 2>/dev/null || LC_ALL=C ls -la -- \(quotedPath)"
+            let cmd = "sh -c \(SessionStartupHelper.shellSingleQuoted(innerCmd))"
             let ctrlArgs = [
                 "-o", "ConnectTimeout=10"
             ] + controlMasterArguments
@@ -4181,23 +4388,21 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
             process.standardError = errPipe
             let grants = try configureStoreProcess(process, accesses: [keyAccess, certAccess])
             defer { grants?.close() }
-            let outReader = Task.detached(priority: .utility) { (try? pipe.fileHandleForReading.readToEnd()) ?? Data() }
-            let errReader = Task.detached(priority: .utility) { (try? errPipe.fileHandleForReading.readToEnd()) ?? Data() }
+            async let outTask = Self.drainStreamToEndOffCooperativePool(from: pipe.fileHandleForReading)
+            async let errTask = Self.drainStreamToEndOffCooperativePool(from: errPipe.fileHandleForReading)
             do {
                 try await Self.runTransferProcess(process)
             } catch {
                 try? pipe.fileHandleForWriting.close()
                 try? errPipe.fileHandleForWriting.close()
-                _ = await outReader.value
-                _ = await errReader.value
+                _ = await (outTask, errTask)
                 try? pipe.fileHandleForReading.close()
                 try? errPipe.fileHandleForReading.close()
                 throw error
             }
             try? pipe.fileHandleForWriting.close()
             try? errPipe.fileHandleForWriting.close()
-            let out = await outReader.value
-            let err = await errReader.value
+            let (out, err) = await (outTask, errTask)
             try? pipe.fileHandleForReading.close()
             try? errPipe.fileHandleForReading.close()
             return (out, err, process.terminationStatus)
@@ -4217,6 +4422,20 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         SFTPItem.parseDirectoryListing(output, path: path)
     }
     
+    /// Escapes SFTP/OpenSSH 9 `scp` remote glob metacharacters (`\`, `*`, `?`, `[`, `]`) so literal
+    /// remote filenames such as `[2026] report?.pdf` download cleanly without glob expansion failures.
+    static func escapeRemoteGlobForSCP(_ path: String) -> String {
+        var result = ""
+        result.reserveCapacity(path.count)
+        for ch in path {
+            if ch == "\\" || ch == "*" || ch == "?" || ch == "[" || ch == "]" {
+                result.append("\\")
+            }
+            result.append(ch)
+        }
+        return result
+    }
+
     static func scpRemoteSpecifier(username: String, host: String, path: String) -> String {
         let address = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
         return "\(username)@\(address):\(path)"
@@ -4273,9 +4492,9 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
             baseArgs.append(contentsOf: scpControlMasterArguments())
             baseArgs.append(contentsOf: sshAuthArgs(privateKeyURL: keyAccess?.url, certificateURL: certAccess?.url))
             baseArgs.append(contentsOf: advancedConnectionArgs(channel: .scp))
-            // Modern scp uses SFTP: the remote path is already one argv operand.
-            // Shell quote characters would become part of the filename.
-            let escapedRemote = resolvedRemotePath
+            // Modern OpenSSH scp (SFTP mode) runs `sftp_glob()` on remote download operands:
+            // escape glob metacharacters (`*`, `?`, `[`, `]`, `\`) so literal filenames don't expand or fail.
+            let escapedRemote = Self.escapeRemoteGlobForSCP(resolvedRemotePath)
             baseArgs.append(contentsOf: [
                 "-P", "\(session.port)",
                 "--",
@@ -4334,8 +4553,7 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
             baseArgs.append(contentsOf: scpControlMasterArguments())
             baseArgs.append(contentsOf: sshAuthArgs(privateKeyURL: keyAccess?.url, certificateURL: certAccess?.url))
             baseArgs.append(contentsOf: advancedConnectionArgs(channel: .scp))
-            // Modern scp uses SFTP: the remote path is already one argv operand.
-            // Shell quote characters would become part of the filename.
+            // For scp upload, the remote destination path is a literal target operand (not globbed).
             let escapedRemote = resolvedRemotePath
             baseArgs.append(contentsOf: [
                 "-P", "\(session.port)",
@@ -4430,21 +4648,21 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         return maxOffset
     }
     
-    /// Drain probe output while SSH runs, rather than waiting with a full pipe.
+    /// Drain probe output off the cooperative thread pool while SSH runs, rather than waiting with a full pipe.
     static func runProbeProcess(_ process: Process) async throws -> Data {
         let pipe = Pipe()
         process.standardOutput = pipe
-        let reader = Task.detached { (try? pipe.fileHandleForReading.readToEnd()) ?? Data() }
+        async let readerTask = Self.drainStreamToEndOffCooperativePool(from: pipe.fileHandleForReading)
         do {
             try await runTransferProcess(process)
             try? pipe.fileHandleForWriting.close()
-            let output = await reader.value
+            let output = await readerTask
             try? pipe.fileHandleForReading.close()
             try Task.checkCancellation()
             return output
         } catch {
             try? pipe.fileHandleForWriting.close()
-            _ = await reader.value
+            _ = await readerTask
             try? pipe.fileHandleForReading.close()
             throw error
         }
@@ -4486,26 +4704,18 @@ public final class NativeSSHSession: SSHSessionProtocol, ObservableObject, @unch
         }
     }
 
-    /// Drain scp's stderr while it runs. Waiting first can deadlock once the pipe fills.
+    /// Drain scp's stderr off the cooperative thread pool while it runs. Waiting first can deadlock once the pipe fills.
     static func runSCPProcess(_ process: Process, standardError pipe: Pipe) async throws -> Data {
-        let reader = Task.detached(priority: .utility) { () -> Data in
-            var tail = Data()
-            while let chunk = try? pipe.fileHandleForReading.read(upToCount: 16_384),
-                  !chunk.isEmpty {
-                tail.append(chunk)
-                if tail.count > 65_536 { tail = Data(tail.suffix(65_536)) }
-            }
-            return tail
-        }
+        async let readerTask = Self.drainTailStreamOffCooperativePool(from: pipe.fileHandleForReading, maxTailBytes: 65_536)
         do {
             try await runTransferProcess(process)
             try? pipe.fileHandleForWriting.close()
-            let output = await reader.value
+            let output = await readerTask
             try? pipe.fileHandleForReading.close()
             return output
         } catch {
             try? pipe.fileHandleForWriting.close()
-            _ = await reader.value
+            _ = await readerTask
             try? pipe.fileHandleForReading.close()
             throw error
         }

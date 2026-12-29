@@ -386,12 +386,12 @@ public struct TriggerManagerSheet: View {
     }
 
     private var sandboxPane: some View {
-        VStack(alignment: .leading, spacing: ApexStyle.s2) {
+        let matches = sandboxMatches
+        return VStack(alignment: .leading, spacing: ApexStyle.s2) {
             HStack {
                 Text(L10n.triggerSandboxTitle)
                     .font(.system(size: 12.5, weight: .semibold))
                 Spacer()
-                let matches = sandboxMatches
                 Text(L10n.triggerSandboxMatchSummary(matches.count))
                     .font(.system(size: 11, weight: .semibold))
                     .monospacedDigit()
@@ -423,10 +423,10 @@ public struct TriggerManagerSheet: View {
                         .stroke(ApexStyle.border, lineWidth: 0.75)
                 )
 
-            if !sandboxMatches.isEmpty {
+            if !matches.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        ForEach(sandboxMatches) { item in
+                        ForEach(matches) { item in
                             Text(item.matchedText)
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .padding(.horizontal, 6)

@@ -359,7 +359,7 @@ public struct SessionLogRedactor: Sendable {
             return prefixRaw + "[REDACTED PRIVATE KEY BLOCK]\n"
         }
 
-        return redactRawAnsiLineSecrets(rawLine)
+        return redactRawAnsiLineSecrets(rawLine, precomputedShadow: (plain, utf16Map))
     }
 
     private func buildShadowMap(for raw: String) -> (plain: String, utf16ToRaw: [(start: String.Index, end: String.Index)]) {
@@ -399,9 +399,12 @@ public struct SessionLogRedactor: Sendable {
         return (plain, map)
     }
 
-    private func redactRawAnsiLineSecrets(_ rawLine: String) -> String {
+    private func redactRawAnsiLineSecrets(
+        _ rawLine: String,
+        precomputedShadow: (plain: String, utf16ToRaw: [(start: String.Index, end: String.Index)])? = nil
+    ) -> String {
         guard !rawLine.isEmpty else { return rawLine }
-        let (plain, map) = buildShadowMap(for: rawLine)
+        let (plain, map) = precomputedShadow ?? buildShadowMap(for: rawLine)
         guard !plain.isEmpty, !map.isEmpty else { return rawLine }
 
         let plainNSRange = NSRange(plain.startIndex..<plain.endIndex, in: plain)
@@ -724,23 +727,40 @@ public final class SessionLogger: @unchecked Sendable {
         }
     }
     
+    /// Maximum number of rotated `.1`..`.N` archive files kept per session log before pruning oldest.
+    public static let maxRotatedFileCount = 10
+    private var rotationSequence: Int = 0
+
     private func rotateLogFile() {
         guard let oldURL = currentFileURL else { return }
         try? fileHandle?.close()
         fileHandle = nil
-        
-        // Find next rotation index .1, .2...
-        var index = 1
-        var rotatedURL: URL
-        repeat {
-            rotatedURL = oldURL.appendingPathExtension("\(index)")
+
+        let fm = FileManager.default
+        // Use a strictly monotonic sequence so pruned low indices are never recycled alongside newer archives.
+        var index = rotationSequence + 1
+        var rotatedURL = oldURL.appendingPathExtension("\(index)")
+        while fm.fileExists(atPath: rotatedURL.path) {
             index += 1
-        } while FileManager.default.fileExists(atPath: rotatedURL.path)
+            rotatedURL = oldURL.appendingPathExtension("\(index)")
+        }
+        rotationSequence = index
         
         do {
-            try FileManager.default.moveItem(at: oldURL, to: rotatedURL)
+            try fm.moveItem(at: oldURL, to: rotatedURL)
         } catch {
             _lastWriteError = error.localizedDescription
+        }
+
+        // Enforce bounded disk retention by pruning oldest rotated files beyond `maxRotatedFileCount`.
+        if rotationSequence > Self.maxRotatedFileCount {
+            let pruneUpTo = rotationSequence - Self.maxRotatedFileCount
+            for staleIdx in 1...pruneUpTo {
+                let staleURL = oldURL.appendingPathExtension("\(staleIdx)")
+                if fm.fileExists(atPath: staleURL.path) {
+                    try? fm.removeItem(at: staleURL)
+                }
+            }
         }
         
         currentFileSize = 0

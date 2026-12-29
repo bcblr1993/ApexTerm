@@ -29,6 +29,7 @@ public struct CommandPaletteModalView: View {
     @State private var searchQuery: String = ""
     @State private var historyStatusFilter: CommandBlockStatusFilter = .all
     @State private var selectedIndex: Int = 0
+    @State private var cachedOutputPreviews: [UUID: String] = [:]
     @FocusState private var isInputFocused: Bool
     
     public init(
@@ -179,6 +180,27 @@ public struct CommandPaletteModalView: View {
         return CommandPaletteSearchEngine.search(items: allItems, query: searchQuery, maxResults: 40)
     }
 
+    private var memoizedPreviewProvider: ((CommandExecutionRecord) -> String?)? {
+        guard outputPreviewProvider != nil else { return nil }
+        let cache = cachedOutputPreviews
+        return { record in cache[record.id] }
+    }
+
+    private func populateOutputPreviewCache() {
+        guard let provider = outputPreviewProvider else {
+            cachedOutputPreviews = [:]
+            return
+        }
+        var next: [UUID: String] = [:]
+        next.reserveCapacity(commandHistory.count)
+        for record in commandHistory {
+            if let text = provider(record) {
+                next[record.id] = text
+            }
+        }
+        cachedOutputPreviews = next
+    }
+
     private var filteredHistoryRecords: [CommandExecutionRecord] {
         guard isHistoryMode else { return [] }
         return bookmarkStore.model.filter(
@@ -186,7 +208,7 @@ public struct CommandPaletteModalView: View {
             statusFilter: historyStatusFilter,
             query: searchQuery,
             scopeID: paneScopeID,
-            outputPreviewProvider: outputPreviewProvider,
+            outputPreviewProvider: memoizedPreviewProvider,
             maxResults: 50
         )
     }
@@ -222,7 +244,7 @@ public struct CommandPaletteModalView: View {
             statusFilter: filter,
             query: searchQuery,
             scopeID: paneScopeID,
-            outputPreviewProvider: outputPreviewProvider
+            outputPreviewProvider: memoizedPreviewProvider
         )
     }
     
@@ -420,6 +442,12 @@ public struct CommandPaletteModalView: View {
             } else if selectedIndex >= newCount {
                 selectedIndex = newCount - 1
             }
+        }
+        .onAppear {
+            populateOutputPreviewCache()
+        }
+        .onChange(of: commandHistory.count) { _, _ in
+            populateOutputPreviewCache()
         }
         .background(
             // Key listeners for Up / Down / Esc

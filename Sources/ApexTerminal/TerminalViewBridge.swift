@@ -402,8 +402,20 @@ public final class TerminalFindBarView: NSView, NSTextFieldDelegate {
         hide()
     }
     
+    private var debounceSearchTask: Task<Void, Never>?
+
     public func controlTextDidChange(_ obj: Notification) {
-        updateSearch()
+        debounceSearchTask?.cancel()
+        let bufferLength = terminalView?.textStorage?.length ?? 0
+        if bufferLength <= 65_536 {
+            updateSearch()
+            return
+        }
+        debounceSearchTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(90))
+            guard !Task.isCancelled, let self else { return }
+            self.updateSearch()
+        }
     }
     
     public func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -1316,6 +1328,10 @@ public final class NativeTerminalView: NSTextView {
     private var cachedThemeANSIColors: [NSColor] = []
     private var scrollDeltaAccumulator: CGFloat = 0
     private var glyphAdvanceCache: [String: CGFloat] = [:]
+    private var cachedHoverLineRange: NSRange = NSRange(location: NSNotFound, length: 0)
+    private var cachedHoverLineText: String = ""
+    private var cachedHoverURLs: [DetectedURLMatch] = []
+    private var cachedHoverFileLocations: [DetectedFileLocation] = []
     public static let maxColorCacheEntries: Int = 1024
     private static var colorCache: [String: NSColor] = [:]
     private static let colorCacheLock = NSLock()
@@ -2421,7 +2437,7 @@ public final class NativeTerminalView: NSTextView {
         }
         lastRenderedCursorRect = rect
         let theme = Self.resolvedThemePreset(for: window?.effectiveAppearance ?? effectiveAppearance)
-        let themeCursor = NSColor(hex: theme.cursorColorHex)
+        let themeCursor = Self.cachedNSColor(hex: theme.cursorColorHex)
         let shape = AppSettings.shared.cursorShape
         if focused {
             let baseColor = themeCursor ?? NSColor(red: 0.20, green: 0.78, blue: 0.95, alpha: 0.95)
@@ -2642,7 +2658,8 @@ public final class NativeTerminalView: NSTextView {
         query: String,
         caseSensitive: Bool,
         isRegex: Bool,
-        scrollToMatch: Bool = true
+        scrollToMatch: Bool = true,
+        preferredMatchIndex: Int = 0
     ) -> Int {
         isFindCaseSensitive = caseSensitive
         isFindRegexEnabled = isRegex
@@ -2665,7 +2682,15 @@ public final class NativeTerminalView: NSTextView {
             let options: NSRegularExpression.Options = caseSensitive ? [] : [.caseInsensitive]
             do {
                 let regex = try NSRegularExpression(pattern: query, options: options)
-                regex.enumerateMatches(in: storage.string, options: [], range: NSRange(location: 0, length: totalLength)) { result, _, stop in
+                // Time-budget regex enumeration on @MainActor so pathological backtracking cannot hang the UI.
+                let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ 180_000_000
+                var matchChecks = 0
+                regex.enumerateMatches(in: storage.string, options: [.reportProgress], range: NSRange(location: 0, length: totalLength)) { result, _, stop in
+                    matchChecks &+= 1
+                    if (matchChecks & 0x3F) == 0 && DispatchTime.now().uptimeNanoseconds >= deadlineNs {
+                        stop.pointee = true
+                        return
+                    }
                     guard let range = result?.range, range.length > 0 else { return }
                     currentMatches.append(range)
                     if currentMatches.count >= maxMatches {
@@ -2692,7 +2717,7 @@ public final class NativeTerminalView: NSTextView {
         }
         
         if !currentMatches.isEmpty {
-            currentMatchIndex = 0
+            currentMatchIndex = min(max(0, preferredMatchIndex), currentMatches.count - 1)
             highlightAllMatches()
             if scrollToMatch {
                 scrollToCurrentMatch()
@@ -2703,17 +2728,14 @@ public final class NativeTerminalView: NSTextView {
 
     public func resyncFindIfNeeded() {
         guard !lastFindQuery.isEmpty else { return }
-        let prevIndex = currentMatchIndex
-        let count = performFind(
+        let prevIndex = max(0, currentMatchIndex)
+        _ = performFind(
             query: lastFindQuery,
             caseSensitive: isFindCaseSensitive,
             isRegex: isFindRegexEnabled,
-            scrollToMatch: false
+            scrollToMatch: false,
+            preferredMatchIndex: prevIndex
         )
-        if count > 0, prevIndex >= 0 {
-            currentMatchIndex = min(prevIndex, count - 1)
-            highlightAllMatches()
-        }
         (enclosingScrollView as? NativeTerminalScrollView)?.searchBarOverlay.updateMatchLabel()
     }
 
@@ -2735,8 +2757,9 @@ public final class NativeTerminalView: NSTextView {
             (enclosingScrollView as? NativeTerminalScrollView)?.searchBarOverlay.updateMatchLabel()
             return nil
         }
+        let previousIndex = currentMatchIndex
         currentMatchIndex = (currentMatchIndex + 1) % currentMatches.count
-        highlightAllMatches()
+        updateActiveMatchHighlight(previousIndex: previousIndex, newIndex: currentMatchIndex)
         scrollToCurrentMatch()
         return currentMatchIndex >= 0 && currentMatchIndex < currentMatches.count ? currentMatches[currentMatchIndex] : nil
     }
@@ -2748,8 +2771,9 @@ public final class NativeTerminalView: NSTextView {
             (enclosingScrollView as? NativeTerminalScrollView)?.searchBarOverlay.updateMatchLabel()
             return nil
         }
+        let previousIndex = currentMatchIndex
         currentMatchIndex = (currentMatchIndex - 1 + currentMatches.count) % currentMatches.count
-        highlightAllMatches()
+        updateActiveMatchHighlight(previousIndex: previousIndex, newIndex: currentMatchIndex)
         scrollToCurrentMatch()
         return currentMatchIndex >= 0 && currentMatchIndex < currentMatches.count ? currentMatches[currentMatchIndex] : nil
     }
@@ -2763,23 +2787,49 @@ public final class NativeTerminalView: NSTextView {
         currentMatches.removeAll()
         currentMatchIndex = -1
     }
+
+    private func resolvedFindColors() -> (matchBg: NSColor, matchFg: NSColor, currentBg: NSColor, currentFg: NSColor) {
+        let palette = Self.resolvedThemePreset(for: window?.effectiveAppearance ?? effectiveAppearance).palette
+        let matchBg = Self.cachedNSColor(hex: palette.selection) ?? .selectedTextBackgroundColor
+        let matchFg = Self.cachedNSColor(hex: palette.foreground) ?? .labelColor
+        let currentBg = Self.cachedNSColor(hex: palette.accent) ?? .selectedTextBackgroundColor
+        let currentFgHex = ThemePalette.contrast("#FFFFFF", palette.accent) >= 4.5 ? "#FFFFFF" : "#000000"
+        let currentFg = Self.cachedNSColor(hex: currentFgHex) ?? .labelColor
+        return (matchBg, matchFg, currentBg, currentFg)
+    }
+
+    /// Incrementally swaps temporary highlight attributes on only the old and new active matches (O(1) instead of O(5000)).
+    private func updateActiveMatchHighlight(previousIndex: Int, newIndex: Int) {
+        guard let layoutManager = self.layoutManager, let storage = self.textStorage else { return }
+        let colors = resolvedFindColors()
+        if previousIndex >= 0 && previousIndex < currentMatches.count && previousIndex != newIndex {
+            let oldRange = currentMatches[previousIndex]
+            if NSMaxRange(oldRange) <= storage.length {
+                layoutManager.addTemporaryAttribute(.backgroundColor, value: colors.matchBg, forCharacterRange: oldRange)
+                layoutManager.addTemporaryAttribute(.foregroundColor, value: colors.matchFg, forCharacterRange: oldRange)
+            }
+        }
+        if newIndex >= 0 && newIndex < currentMatches.count {
+            let newRange = currentMatches[newIndex]
+            if NSMaxRange(newRange) <= storage.length {
+                layoutManager.addTemporaryAttribute(.backgroundColor, value: colors.currentBg, forCharacterRange: newRange)
+                layoutManager.addTemporaryAttribute(.foregroundColor, value: colors.currentFg, forCharacterRange: newRange)
+            }
+        }
+    }
     
     private func highlightAllMatches() {
         guard let layoutManager = self.layoutManager, let storage = self.textStorage else { return }
         let fullRange = NSRange(location: 0, length: storage.length)
         layoutManager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: fullRange)
-        
         layoutManager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: fullRange)
-        let palette = Self.resolvedThemePreset(for: window?.effectiveAppearance ?? effectiveAppearance).palette
-        let matchBg = NSColor(hex: palette.selection) ?? .selectedTextBackgroundColor
-        let currentBg = NSColor(hex: palette.accent) ?? .selectedTextBackgroundColor
-        let currentForeground = NSColor(hex: ThemePalette.contrast("#FFFFFF", palette.accent) >= 4.5 ? "#FFFFFF" : "#000000") ?? .labelColor
+        let colors = resolvedFindColors()
         
         for (index, range) in currentMatches.enumerated() {
             guard range.location + range.length <= storage.length else { continue }
-            let color = (index == currentMatchIndex) ? currentBg : matchBg
-            layoutManager.addTemporaryAttribute(.backgroundColor, value: color, forCharacterRange: range)
-            layoutManager.addTemporaryAttribute(.foregroundColor, value: index == currentMatchIndex ? currentForeground : (NSColor(hex: palette.foreground) ?? .labelColor), forCharacterRange: range)
+            let isCurrent = (index == currentMatchIndex)
+            layoutManager.addTemporaryAttribute(.backgroundColor, value: isCurrent ? colors.currentBg : colors.matchBg, forCharacterRange: range)
+            layoutManager.addTemporaryAttribute(.foregroundColor, value: isCurrent ? colors.currentFg : colors.matchFg, forCharacterRange: range)
         }
     }
     
@@ -2910,19 +2960,33 @@ public final class NativeTerminalView: NSTextView {
         return (charIndex, lineRange, lineText)
     }
 
+    private func cachedLineDetections(for context: (charIndex: Int, lineRange: NSRange, lineText: String)) -> (urls: [DetectedURLMatch], fileLocations: [DetectedFileLocation]) {
+        if cachedHoverLineRange == context.lineRange && cachedHoverLineText == context.lineText {
+            return (cachedHoverURLs, cachedHoverFileLocations)
+        }
+        let urls = Self.detectURLs(in: context.lineText)
+        let locations = Self.detectFileLocations(in: context.lineText)
+        cachedHoverLineRange = context.lineRange
+        cachedHoverLineText = context.lineText
+        cachedHoverURLs = urls
+        cachedHoverFileLocations = locations
+        return (urls, locations)
+    }
+
     public func fileLocationAtPoint(_ point: NSPoint) -> DetectedFileLocation? {
         guard let storage = self.textStorage,
               let context = resolvedPointLineContext(at: point) else { return nil }
         if (storage.attribute(.link, at: context.charIndex, effectiveRange: nil) as? URL) != nil {
             return nil
         }
-        for match in Self.detectURLs(in: context.lineText) {
+        let detected = cachedLineDetections(for: context)
+        for match in detected.urls {
             let globalRange = NSRange(location: context.lineRange.location + match.range.location, length: match.range.length)
             if NSLocationInRange(context.charIndex, globalRange) {
                 return nil
             }
         }
-        for location in Self.detectFileLocations(in: context.lineText) {
+        for location in detected.fileLocations {
             let globalRange = NSRange(location: context.lineRange.location + location.range.location, length: location.range.length)
             if NSLocationInRange(context.charIndex, globalRange) {
                 return DetectedFileLocation(
@@ -2973,15 +3037,23 @@ public final class NativeTerminalView: NSTextView {
             return osc8URL
         }
         
-        let matches = Self.detectURLs(in: context.lineText)
-        for match in matches {
+        let detected = cachedLineDetections(for: context)
+        for match in detected.urls {
             let globalRange = NSRange(location: context.lineRange.location + match.range.location, length: match.range.length)
             if NSLocationInRange(context.charIndex, globalRange) {
                 return match.url
             }
         }
-        if let fileLocation = fileLocationAtPoint(point) {
-            return fileURL(for: fileLocation)
+        for location in detected.fileLocations {
+            let globalRange = NSRange(location: context.lineRange.location + location.range.location, length: location.range.length)
+            if NSLocationInRange(context.charIndex, globalRange) {
+                return fileURL(for: DetectedFileLocation(
+                    path: location.path,
+                    line: location.line,
+                    column: location.column,
+                    range: globalRange
+                ))
+            }
         }
         return nil
     }
@@ -4276,7 +4348,10 @@ public final class NativeTerminalView: NSTextView {
                         else {
                             let line = CTLineCreateWithAttributedString(NSAttributedString(string: grapheme, attributes: [.font: renderFont, .ligature: 0, .kern: 0]))
                             advance = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-                            if glyphAdvanceCache.count < 4096 { glyphAdvanceCache[key] = advance }
+                            if glyphAdvanceCache.count >= 4096 {
+                                glyphAdvanceCache.removeAll(keepingCapacity: true)
+                            }
+                            glyphAdvanceCache[key] = advance
                         }
                         let target = CGFloat(TerminalCharacterWidth.columns(character)) * columnWidth
                         run.addAttribute(.kern, value: target - advance, range: NSRange(location: offset, length: length))

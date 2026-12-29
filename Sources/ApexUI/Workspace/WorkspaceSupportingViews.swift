@@ -901,6 +901,9 @@ struct StatusBarTunnelCapsule: View {
             )
             .apexTheme()
         }
+        .onReceive(NotificationCenter.default.publisher(for: AppLockManager.appDidLockNotification)) { _ in
+            isPopoverPresented = false
+        }
     }
 }
 
@@ -1424,6 +1427,9 @@ struct SessionNotesPopoverButton: View {
         .help("查看主机备注 / 运维手册")
         .accessibilityLabel("查看 \(sessionName) 主机备注")
         .accessibilityIdentifier("workspace.sessionNotesButton")
+        .onReceive(NotificationCenter.default.publisher(for: AppLockManager.appDidLockNotification)) { _ in
+            isPopoverPresented = false
+        }
         .popover(isPresented: $isPopoverPresented, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: ApexStyle.s2) {
                 HStack(spacing: ApexStyle.s2) {

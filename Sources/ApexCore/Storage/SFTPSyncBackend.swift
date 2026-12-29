@@ -33,9 +33,14 @@ public protocol SyncSSHCommandExecutor: Sendable {
     ) async throws -> SyncSSHExecutionResult
 }
 
-/// Production `Process`-based SSH executor draining stdout/stderr concurrently without pipe deadlock.
+/// Production `Process`-based SSH executor draining stdout/stderr concurrently without pipe deadlock,
+/// with explicit task cancellation propagation and execution timeout to prevent unbounded sync hangs.
 public final class ProcessSyncSSHCommandExecutor: SyncSSHCommandExecutor, @unchecked Sendable {
-    public init() {}
+    public let timeoutSeconds: TimeInterval
+
+    public init(timeoutSeconds: TimeInterval = 45.0) {
+        self.timeoutSeconds = max(1.0, timeoutSeconds)
+    }
 
     public func execute(
         executablePath: String,
@@ -43,11 +48,18 @@ public final class ProcessSyncSSHCommandExecutor: SyncSSHCommandExecutor, @unche
         environment: [String: String],
         stdinData: Data?
     ) async throws -> SyncSSHExecutionResult {
-        let activeProcess = OSAllocatedUnfairLock<Process?>(initialState: nil)
+        struct ExecutionState {
+            var process: Process?
+            var cancelled: Bool = false
+            var timedOut: Bool = false
+        }
+        let state = OSAllocatedUnfairLock<ExecutionState>(initialState: ExecutionState())
+        let timeoutSeconds = self.timeoutSeconds
+
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
-                    if Task.isCancelled {
+                    if state.withLock({ $0.cancelled }) {
                         continuation.resume(throwing: CancellationError())
                         return
                     }
@@ -67,11 +79,23 @@ public final class ProcessSyncSSHCommandExecutor: SyncSSHCommandExecutor, @unche
                     process.standardError = stderrPipe
                     process.standardInput = stdinPipe
 
-                    activeProcess.withLock { $0 = process }
+                    let alreadyCancelled = state.withLock { st -> Bool in
+                        if st.cancelled { return true }
+                        st.process = process
+                        return false
+                    }
+                    if alreadyCancelled {
+                        try? stdoutPipe.fileHandleForWriting.close()
+                        try? stderrPipe.fileHandleForWriting.close()
+                        try? stdinPipe.fileHandleForWriting.close()
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+
                     do {
                         try process.run()
                     } catch {
-                        activeProcess.withLock { $0 = nil }
+                        state.withLock { $0.process = nil }
                         try? stdoutPipe.fileHandleForWriting.close()
                         try? stderrPipe.fileHandleForWriting.close()
                         try? stdinPipe.fileHandleForWriting.close()
@@ -80,7 +104,27 @@ public final class ProcessSyncSSHCommandExecutor: SyncSSHCommandExecutor, @unche
                     }
                     try? stdoutPipe.fileHandleForWriting.close()
                     try? stderrPipe.fileHandleForWriting.close()
-                    if Task.isCancelled, process.isRunning {
+
+                    let timeoutTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                    timeoutTimer.schedule(deadline: .now() + timeoutSeconds)
+                    timeoutTimer.setEventHandler {
+                        let procToKill = state.withLock { st -> Process? in
+                            st.timedOut = true
+                            return st.process
+                        }
+                        if let proc = procToKill, proc.isRunning {
+                            proc.terminate()
+                            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.15) {
+                                if proc.isRunning {
+                                    kill(proc.processIdentifier, SIGKILL)
+                                }
+                            }
+                        }
+                    }
+                    timeoutTimer.resume()
+                    defer { timeoutTimer.cancel() }
+
+                    if state.withLock({ $0.cancelled }), process.isRunning {
                         process.terminate()
                     }
 
@@ -114,10 +158,17 @@ public final class ProcessSyncSSHCommandExecutor: SyncSSHCommandExecutor, @unche
 
                     process.waitUntilExit()
                     group.wait()
-                    activeProcess.withLock { $0 = nil }
+                    let finalState = state.withLock { st -> (cancelled: Bool, timedOut: Bool) in
+                        st.process = nil
+                        return (st.cancelled, st.timedOut)
+                    }
 
-                    if Task.isCancelled {
+                    if finalState.cancelled {
                         continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    if finalState.timedOut {
+                        continuation.resume(throwing: iCloudSyncError.cloudUnavailable("SFTP 同步远端命令执行超时（>\(Int(timeoutSeconds))s），已中止防止同步阻塞"))
                         return
                     }
 
@@ -129,7 +180,11 @@ public final class ProcessSyncSSHCommandExecutor: SyncSSHCommandExecutor, @unche
                 }
             }
         } onCancel: {
-            if let proc = activeProcess.withLock({ $0 }), proc.isRunning {
+            let proc = state.withLock { st -> Process? in
+                st.cancelled = true
+                return st.process
+            }
+            if let proc, proc.isRunning {
                 proc.terminate()
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.15) {
                     if proc.isRunning {
@@ -324,7 +379,10 @@ public final class SFTPSyncBackend: CloudStorageBackend, @unchecked Sendable {
         }
         if let certPath = certificatePath?.trimmingCharacters(in: .whitespacesAndNewlines), !certPath.isEmpty {
             let expandedCert = SSHTunnelManager.expandPath(certPath)
-            args.append(contentsOf: ["-o", "CertificateFile=\(expandedCert)"])
+            let formattedCert = expandedCert.contains(where: { $0.isWhitespace || $0 == "\"" || $0 == "\\" })
+                ? SandboxSSHEnvironment.quotedPath(expandedCert)
+                : expandedCert
+            args.append(contentsOf: ["-o", "CertificateFile=\(formattedCert)"])
         }
         if let keyPath = privateKeyPath?.trimmingCharacters(in: .whitespacesAndNewlines), !keyPath.isEmpty {
             args.append(contentsOf: ["-i", SSHTunnelManager.expandPath(keyPath)])
@@ -572,6 +630,7 @@ public final class SFTPSyncBackend: CloudStorageBackend, @unchecked Sendable {
 
     private func runSSH(endpoint: ResolvedEndpoint, remoteCommand: String, stdinData: Data?) async throws -> SyncSSHExecutionResult {
         let hasSecret = (endpoint.secret?.isEmpty == false)
+        let wrappedCommand = "sh -c \(SessionStartupHelper.shellSingleQuoted(remoteCommand))"
         let sshArgs = Self.buildSSHArguments(
             host: endpoint.host,
             port: endpoint.port,
@@ -580,7 +639,7 @@ public final class SFTPSyncBackend: CloudStorageBackend, @unchecked Sendable {
             certificatePath: endpoint.certificatePath,
             useBatchMode: !hasSecret,
             advancedOptions: endpoint.advancedOptions,
-            remoteCommand: remoteCommand
+            remoteCommand: wrappedCommand
         )
 
         guard hasSecret, let secret = endpoint.secret else {
@@ -638,7 +697,7 @@ public final class SFTPSyncBackend: CloudStorageBackend, @unchecked Sendable {
         bundleURL: URL = Bundle.main.bundleURL,
         executableURL: URL? = Bundle.main.executableURL,
         resourceURL: URL? = Bundle.main.resourceURL,
-        includeSystemPaths: Bool = true
+        includeSystemPaths: Bool? = nil
     ) -> String? {
         var candidates: [String] = [
             executableURL?.deletingLastPathComponent().appendingPathComponent("sshpass").path,
@@ -646,7 +705,10 @@ public final class SFTPSyncBackend: CloudStorageBackend, @unchecked Sendable {
             resourceURL?.appendingPathComponent("sshpass").path,
             bundleURL.appendingPathComponent("Contents/Resources/sshpass").path
         ].compactMap { $0 }
-        if includeSystemPaths {
+        let allowSystemFallback = includeSystemPaths ?? (
+            DistributionChannel.current != .appStore && bundleURL.pathExtension.lowercased() != "app"
+        )
+        if allowSystemFallback {
             candidates.append(contentsOf: [
                 "/opt/homebrew/bin/sshpass",
                 "/usr/local/bin/sshpass",
@@ -713,6 +775,9 @@ public final class SFTPSyncBackend: CloudStorageBackend, @unchecked Sendable {
             sem.signal()
         }
         sem.wait()
-        return try box.withLock { $0! }.get()
+        guard let result = box.withLock({ $0 }) else {
+            throw iCloudSyncError.cloudUnavailable("SFTP 同步任务异常中止")
+        }
+        return try result.get()
     }
 }

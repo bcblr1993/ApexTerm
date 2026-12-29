@@ -74,6 +74,13 @@ if [ -f "/opt/homebrew/bin/sshpass" ]; then
     echo "📦 Bundling standalone arm64 sshpass helper into ${MACOS_DIR}/sshpass..."
     cp "/opt/homebrew/bin/sshpass" "${MACOS_DIR}/sshpass"
     chmod +x "${MACOS_DIR}/sshpass"
+elif [ "${APEX_ALLOW_MISSING_SSHPASS:-0}" != "1" ]; then
+    echo "❌ Missing /opt/homebrew/bin/sshpass required for direct release bundle (set APEX_ALLOW_MISSING_SSHPASS=1 to override)." >&2
+    exit 1
+fi
+
+if [ -f "Resources/AppStore/PrivacyInfo.xcprivacy" ]; then
+    cp "Resources/AppStore/PrivacyInfo.xcprivacy" "${RESOURCES_DIR}/PrivacyInfo.xcprivacy"
 fi
 
 # Create standard Info.plist aligned with AetherRoute standards
@@ -251,7 +258,8 @@ sign_with_retry() {
 if [ -f "${MACOS_DIR}/sshpass" ]; then
     sign_with_retry "${MACOS_DIR}/sshpass"
 fi
-sign_with_retry "${APP_DIR}" --deep
+sign_with_retry "${MACOS_DIR}/ApexTerm"
+sign_with_retry "${APP_DIR}"
 
 # Verify signature
 echo "🔍 Verifying code signature..."

@@ -172,7 +172,8 @@ public final class BatchOperationsManager: ObservableObject {
             guard !sub.isEmpty else { return nil }
             return "mkdir -p \"$HOME/\"\(AgentlessMonitor.posixSingleQuoted(sub))"
         }
-        return "mkdir -p \(AgentlessMonitor.posixSingleQuoted(trimmed))"
+        let normalized = trimmed.hasPrefix("-") ? "./\(trimmed)" : trimmed
+        return "mkdir -p \(AgentlessMonitor.posixSingleQuoted(normalized))"
     }
 
     // MARK: - Progress & Summary Helpers

@@ -655,12 +655,15 @@ public struct QuickEditorView: View {
         Task {
             do {
                 let remoteLatest = try await onReload()
-                await MainActor.run {
-                    self.isComparingRemote = false
-                    self.remoteDiffComparison = QuickEditorDiffSnapshot.build(
+                let snapshot = await Task.detached(priority: .userInitiated) {
+                    QuickEditorDiffSnapshot.build(
                         localText: localSnapshot,
                         remoteText: remoteLatest
                     )
+                }.value
+                await MainActor.run {
+                    self.isComparingRemote = false
+                    self.remoteDiffComparison = snapshot
                 }
             } catch {
                 await MainActor.run {

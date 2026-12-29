@@ -504,11 +504,18 @@ public struct LiveSSHDoctorProbeDriver: SSHDoctorProbeDriver, Sendable {
                         if !v4.contains(ip) { v4.append(ip) }
                     }
                 } else if info.pointee.ai_family == AF_INET6, let sa = info.pointee.ai_addr {
-                    let addrIn6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
-                    var in6Addr = addrIn6.sin6_addr
-                    var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-                    if let ptr = inet_ntop(AF_INET6, &in6Addr, &buf, socklen_t(INET6_ADDRSTRLEN)) {
-                        let ip = String(cString: ptr)
+                    // Use getnameinfo(NI_NUMERICHOST) to preserve link-local IPv6 scope IDs (e.g. fe80::1%en0).
+                    var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(
+                        sa,
+                        info.pointee.ai_addrlen,
+                        &hostBuf,
+                        socklen_t(hostBuf.count),
+                        nil,
+                        0,
+                        NI_NUMERICHOST
+                    ) == 0 {
+                        let ip = String(decoding: hostBuf.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
                         if !v6.contains(ip) { v6.append(ip) }
                     }
                 }
@@ -591,7 +598,7 @@ public struct LiveSSHDoctorProbeDriver: SSHDoctorProbeDriver, Sendable {
             var collected = Data()
             var chunk = [UInt8](repeating: 0, count: 512)
 
-            while elapsedWaitMs < budgetMs && collected.count < 2048 {
+            while elapsedWaitMs < budgetMs && collected.count < 8192 {
                 if Task.isCancelled {
                     let ms = Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000)
                     return .error("已取消", durationMs: ms)
@@ -612,17 +619,25 @@ public struct LiveSSHDoctorProbeDriver: SSHDoctorProbeDriver, Sendable {
                 var pfd = pollfd(fd: fd, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
                 let pollRc = Darwin.poll(&pfd, 1, sliceMs)
                 if pollRc > 0 {
-                    while collected.count < 2048 {
-                        let n = Darwin.read(fd, &chunk, min(chunk.count, 2048 - collected.count))
+                    while collected.count < 8192 {
+                        let n = Darwin.read(fd, &chunk, min(chunk.count, 8192 - collected.count))
                         if n > 0 {
                             collected.append(contentsOf: chunk.prefix(n))
                             if let text = String(data: collected, encoding: .utf8) ?? String(data: collected, encoding: .isoLatin1),
                                text.contains("\n") {
+                                let lines = text.components(separatedBy: .newlines)
                                 let ms = Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000)
-                                if text.components(separatedBy: .newlines).contains(where: { $0.hasPrefix("SSH-") }) {
+                                if lines.contains(where: { $0.hasPrefix("SSH-") }) {
                                     return .banner(text, durationMs: ms)
                                 }
-                                if !text.hasPrefix("SSH-") && collected.count >= 8 {
+                                // RFC 4253 §4.2 allows arbitrary non-"SSH-" preamble lines before `SSH-2.0-...`.
+                                // Only classify immediately as non-SSH if it's unmistakably HTTP/TLS/SMTP or exceeds preamble cap.
+                                let upper = text.uppercased()
+                                let isObviousNonSSH = upper.hasPrefix("HTTP/")
+                                    || upper.hasPrefix("220 ")
+                                    || upper.hasPrefix("+OK")
+                                    || lines.count > 32
+                                if isObviousNonSSH {
                                     return .nonSSHBanner(text, durationMs: ms)
                                 }
                             }
@@ -1075,78 +1090,150 @@ public struct SSHConnectionDoctor: Sendable {
         let isViaJump = !stage1Evaluation.resolvedJumpHops.isEmpty
         let hopPrefix = isViaJump ? "[首跳堡垒机 \(entryEndpoint.host):\(entryEndpoint.port)] " : ""
 
-        // MARK: Stage 2 — DNS Resolution
-        emit { rep in
-            if let idx = rep.stages.firstIndex(where: { $0.kind == .dnsResolution }) {
-                rep.stages[idx].status = .running
-                rep.stages[idx].detail = "\(hopPrefix)正在解析主机地址…"
+        // When `ProxyCommand` is configured (e.g. Cloudflare Tunnel, AWS SSM, corporate proxy),
+        // the target hostname may not be directly DNS-resolvable or TCP-reachable locally;
+        // skip direct Stages 2–4 and diagnose end-to-end through Stage 5 (`ssh` with `ProxyCommand`).
+        let hasProxyCommand = !(session.proxyCommand?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        if hasProxyCommand {
+            emit { rep in
+                for stageKind in [SSHDoctorStageKind.dnsResolution, .tcpHandshake, .sshProtocolBanner] {
+                    rep.setStage(
+                        stageKind,
+                        SSHDoctorStageResult(
+                            kind: stageKind,
+                            status: .skipped,
+                            detail: "已配置 ProxyCommand，跳过本地直连探测，直接通过代理执行阶段 5 SSH 握手探测"
+                        )
+                    )
+                }
             }
-        }
+        } else {
+            // MARK: Stage 2 — DNS Resolution
+            emit { rep in
+                if let idx = rep.stages.firstIndex(where: { $0.kind == .dnsResolution }) {
+                    rep.stages[idx].status = .running
+                    rep.stages[idx].detail = "\(hopPrefix)正在解析主机地址…"
+                }
+            }
 
-        let dnsResult: SSHDoctorDNSResult
-        do {
-            dnsResult = try await driver.resolveDNS(host: entryEndpoint.host, port: entryEndpoint.port)
-            if Task.isCancelled {
+            let dnsResult: SSHDoctorDNSResult
+            do {
+                dnsResult = try await driver.resolveDNS(host: entryEndpoint.host, port: entryEndpoint.port)
+                if Task.isCancelled {
+                    emit { $0.isCancelled = true; $0.isComplete = true }
+                    return report
+                }
+                var addrParts: [String] = []
+                if !dnsResult.ipv4Addresses.isEmpty {
+                    addrParts.append("IPv4: \(dnsResult.ipv4Addresses.joined(separator: ", "))")
+                }
+                if !dnsResult.ipv6Addresses.isEmpty {
+                    addrParts.append("IPv6: \(dnsResult.ipv6Addresses.joined(separator: ", "))")
+                }
+                let summary = "\(hopPrefix)解析成功 · \(addrParts.joined(separator: " | "))"
+                emit { rep in
+                    rep.resolvedAddresses = dnsResult.allAddresses
+                    rep.setStage(
+                        .dnsResolution,
+                        SSHDoctorStageResult(
+                            kind: .dnsResolution,
+                            status: .passed,
+                            latencyMs: dnsResult.durationMs,
+                            detail: summary
+                        )
+                    )
+                }
+            } catch is CancellationError {
                 emit { $0.isCancelled = true; $0.isComplete = true }
                 return report
-            }
-            var addrParts: [String] = []
-            if !dnsResult.ipv4Addresses.isEmpty {
-                addrParts.append("IPv4: \(dnsResult.ipv4Addresses.joined(separator: ", "))")
-            }
-            if !dnsResult.ipv6Addresses.isEmpty {
-                addrParts.append("IPv6: \(dnsResult.ipv6Addresses.joined(separator: ", "))")
-            }
-            let summary = "\(hopPrefix)解析成功 · \(addrParts.joined(separator: " | "))"
-            emit { rep in
-                rep.resolvedAddresses = dnsResult.allAddresses
-                rep.setStage(
-                    .dnsResolution,
-                    SSHDoctorStageResult(
-                        kind: .dnsResolution,
-                        status: .passed,
-                        latencyMs: dnsResult.durationMs,
-                        detail: summary
+            } catch {
+                if Task.isCancelled {
+                    emit { $0.isCancelled = true; $0.isComplete = true }
+                    return report
+                }
+                let netErr = error as? SSHDoctorNetworkError
+                emit { rep in
+                    rep.setStage(
+                        .dnsResolution,
+                        SSHDoctorStageResult(
+                            kind: .dnsResolution,
+                            status: .failed,
+                            detail: "\(hopPrefix)\(netErr?.message ?? error.localizedDescription)",
+                            remediation: netErr?.remediation ?? "请检查主机域名拼写、本地 DNS 服务器或 VPN 状态。"
+                        )
                     )
-                )
-            }
-        } catch is CancellationError {
-            emit { $0.isCancelled = true; $0.isComplete = true }
-            return report
-        } catch {
-            if Task.isCancelled {
-                emit { $0.isCancelled = true; $0.isComplete = true }
+                    rep.skipRemaining(after: .dnsResolution, reason: "DNS 域名解析失败")
+                    rep.isComplete = true
+                }
                 return report
             }
-            let netErr = error as? SSHDoctorNetworkError
+
+            // MARK: Stage 3 — TCP Handshake
             emit { rep in
-                rep.setStage(
-                    .dnsResolution,
-                    SSHDoctorStageResult(
-                        kind: .dnsResolution,
-                        status: .failed,
-                        detail: "\(hopPrefix)\(netErr?.message ?? error.localizedDescription)",
-                        remediation: netErr?.remediation ?? "请检查主机域名拼写、本地 DNS 服务器或 VPN 状态。"
-                    )
+                if let idx = rep.stages.firstIndex(where: { $0.kind == .tcpHandshake }) {
+                    rep.stages[idx].status = .running
+                    rep.stages[idx].detail = "\(hopPrefix)正在建立非阻塞 TCP 连接 (端口 \(entryEndpoint.port))…"
+                }
+            }
+
+            let tcpResult: SSHDoctorTCPResult
+            do {
+                tcpResult = try await driver.probeTCPHandshake(
+                    addresses: dnsResult.allAddresses,
+                    host: entryEndpoint.host,
+                    port: entryEndpoint.port,
+                    timeoutSeconds: timeoutSeconds
                 )
-                rep.skipRemaining(after: .dnsResolution, reason: "DNS 域名解析失败")
-                rep.isComplete = true
+                if Task.isCancelled {
+                    emit { $0.isCancelled = true; $0.isComplete = true }
+                    return report
+                }
+                emit { rep in
+                    rep.setStage(
+                        .tcpHandshake,
+                        SSHDoctorStageResult(
+                            kind: .tcpHandshake,
+                            status: .passed,
+                            latencyMs: tcpResult.rttMs,
+                            detail: "\(hopPrefix)TCP 三次握手成功 (\(tcpResult.connectedAddress):\(entryEndpoint.port)) · RTT \(tcpResult.rttMs) ms"
+                        )
+                    )
+                }
+            } catch is CancellationError {
+                emit { $0.isCancelled = true; $0.isComplete = true }
+                return report
+            } catch {
+                if Task.isCancelled {
+                    emit { $0.isCancelled = true; $0.isComplete = true }
+                    return report
+                }
+                let netErr = error as? SSHDoctorNetworkError
+                emit { rep in
+                    rep.setStage(
+                        .tcpHandshake,
+                        SSHDoctorStageResult(
+                            kind: .tcpHandshake,
+                            status: .failed,
+                            detail: "\(hopPrefix)\(netErr?.message ?? error.localizedDescription)",
+                            remediation: netErr?.remediation ?? "请检查目标端口是否监听、防火墙/云安全组入站策略及路由连通性。"
+                        )
+                    )
+                    rep.skipRemaining(after: .tcpHandshake, reason: "TCP 端口无法连通")
+                    rep.isComplete = true
+                }
+                return report
             }
-            return report
-        }
 
-        // MARK: Stage 3 — TCP Handshake
-        emit { rep in
-            if let idx = rep.stages.firstIndex(where: { $0.kind == .tcpHandshake }) {
-                rep.stages[idx].status = .running
-                rep.stages[idx].detail = "\(hopPrefix)正在建立非阻塞 TCP 连接 (端口 \(entryEndpoint.port))…"
+            // MARK: Stage 4 — SSH Protocol Banner
+            emit { rep in
+                if let idx = rep.stages.firstIndex(where: { $0.kind == .sshProtocolBanner }) {
+                    rep.stages[idx].status = .running
+                    rep.stages[idx].detail = "\(hopPrefix)正在读取服务端 SSH-2.0 协议标识横幅…"
+                }
             }
-        }
 
-        let tcpResult: SSHDoctorTCPResult
-        do {
-            tcpResult = try await driver.probeTCPHandshake(
-                addresses: dnsResult.allAddresses,
+            let bannerOutcome = await driver.probeSSHBanner(
+                addresses: [tcpResult.connectedAddress] + dnsResult.allAddresses.filter { $0 != tcpResult.connectedAddress },
                 host: entryEndpoint.host,
                 port: entryEndpoint.port,
                 timeoutSeconds: timeoutSeconds
@@ -1155,76 +1242,23 @@ public struct SSHConnectionDoctor: Sendable {
                 emit { $0.isCancelled = true; $0.isComplete = true }
                 return report
             }
-            emit { rep in
-                rep.setStage(
-                    .tcpHandshake,
-                    SSHDoctorStageResult(
-                        kind: .tcpHandshake,
-                        status: .passed,
-                        latencyMs: tcpResult.rttMs,
-                        detail: "\(hopPrefix)TCP 三次握手成功 (\(tcpResult.connectedAddress):\(entryEndpoint.port)) · RTT \(tcpResult.rttMs) ms"
-                    )
-                )
+
+            var bannerStage = Self.evaluateBannerStage(bannerOutcome)
+            if !hopPrefix.isEmpty {
+                bannerStage.detail = hopPrefix + bannerStage.detail
             }
-        } catch is CancellationError {
-            emit { $0.isCancelled = true; $0.isComplete = true }
-            return report
-        } catch {
-            if Task.isCancelled {
-                emit { $0.isCancelled = true; $0.isComplete = true }
+            let bannerPassed = bannerStage.status == .passed
+            let finalBannerStage = bannerStage
+            emit { rep in
+                rep.setStage(.sshProtocolBanner, finalBannerStage)
+                if !bannerPassed {
+                    rep.skipRemaining(after: .sshProtocolBanner, reason: "服务端未完成有效的 SSH-2.0 协议横幅握手")
+                    rep.isComplete = true
+                }
+            }
+            guard bannerPassed else {
                 return report
             }
-            let netErr = error as? SSHDoctorNetworkError
-            emit { rep in
-                rep.setStage(
-                    .tcpHandshake,
-                    SSHDoctorStageResult(
-                        kind: .tcpHandshake,
-                        status: .failed,
-                        detail: "\(hopPrefix)\(netErr?.message ?? error.localizedDescription)",
-                        remediation: netErr?.remediation ?? "请检查目标端口是否监听、防火墙/云安全组入站策略及路由连通性。"
-                    )
-                )
-                rep.skipRemaining(after: .tcpHandshake, reason: "TCP 端口无法连通")
-                rep.isComplete = true
-            }
-            return report
-        }
-
-        // MARK: Stage 4 — SSH Protocol Banner
-        emit { rep in
-            if let idx = rep.stages.firstIndex(where: { $0.kind == .sshProtocolBanner }) {
-                rep.stages[idx].status = .running
-                rep.stages[idx].detail = "\(hopPrefix)正在读取服务端 SSH-2.0 协议标识横幅…"
-            }
-        }
-
-        let bannerOutcome = await driver.probeSSHBanner(
-            addresses: [tcpResult.connectedAddress] + dnsResult.allAddresses.filter { $0 != tcpResult.connectedAddress },
-            host: entryEndpoint.host,
-            port: entryEndpoint.port,
-            timeoutSeconds: timeoutSeconds
-        )
-        if Task.isCancelled {
-            emit { $0.isCancelled = true; $0.isComplete = true }
-            return report
-        }
-
-        var bannerStage = Self.evaluateBannerStage(bannerOutcome)
-        if !hopPrefix.isEmpty {
-            bannerStage.detail = hopPrefix + bannerStage.detail
-        }
-        let bannerPassed = bannerStage.status == .passed
-        let finalBannerStage = bannerStage
-        emit { rep in
-            rep.setStage(.sshProtocolBanner, finalBannerStage)
-            if !bannerPassed {
-                rep.skipRemaining(after: .sshProtocolBanner, reason: "服务端未完成有效的 SSH-2.0 协议横幅握手")
-                rep.isComplete = true
-            }
-        }
-        guard bannerPassed else {
-            return report
         }
 
         // MARK: Stage 5 — Auth & HostKey Probe

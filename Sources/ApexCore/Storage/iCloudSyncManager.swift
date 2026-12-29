@@ -940,7 +940,31 @@ public final class iCloudSyncManager: ObservableObject {
 
         let result: iCloudSyncResult
 
-        if let data = rawCloudData {
+        if strategy == .overwriteCloud {
+            do {
+                result = try await performForceUpload(backend: backend)
+            } catch {
+                ApexLog.sync.error("Cloud force upload failed: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
+                perSourceStatus[source] = SyncSourceStatusSnapshot(
+                    source: source,
+                    isSuccess: false,
+                    summary: "上传失败",
+                    detail: error.localizedDescription
+                )
+                if recordGlobalStatus {
+                    recordSyncFailure(error, sourceName: sourceName)
+                } else {
+                    appendActivityLog(SyncActivityLogEntry(
+                        timestamp: Date(),
+                        sourceName: sourceName,
+                        isSuccess: false,
+                        summary: "上传失败",
+                        detail: error.localizedDescription
+                    ))
+                }
+                throw error
+            }
+        } else if let data = rawCloudData {
             let remotePayload: iCloudSyncPayload
             do {
                 remotePayload = try decoder.decode(iCloudSyncPayload.self, from: data)
@@ -1166,12 +1190,20 @@ public final class iCloudSyncManager: ObservableObject {
         syncStatus = .syncing(step: "正在从云端下载并恢复本地...")
         
         // Replace local stores without triggering change-push feedback loop
+        let sanitizedRemoteSessions: [Session] = remotePayload.sessions.map { remoteSession in
+            var copy = remoteSession
+            if let opts = copy.customSSHOptions {
+                let safe = opts.compactMap { SSHArgumentBuilder.validateCustomSSHOption($0) }
+                copy.customSSHOptions = safe.isEmpty ? nil : safe
+            }
+            return copy
+        }
         let targetFolders = remotePayload.folders ?? []
         let targetCustomBookmarks = remotePayload.bookmarks.filter { !$0.isPreset }
         let currentCustomBookmarks = bookmarkManager.customBookmarks.filter { !$0.isPreset }
         withApplyingRemoteChanges {
-            if sessionStore.sessions != remotePayload.sessions {
-                sessionStore.replaceAllSessions(remotePayload.sessions)
+            if sessionStore.sessions != sanitizedRemoteSessions {
+                sessionStore.replaceAllSessions(sanitizedRemoteSessions)
             }
             if sessionStore.snippets != remotePayload.snippets {
                 sessionStore.replaceAllSnippets(remotePayload.snippets)
@@ -1246,9 +1278,16 @@ public final class iCloudSyncManager: ObservableObject {
             try await backend.writePayloadDataAsync(data)
         }
 
-        // Reconcile any mid-flight local additions/edits that occurred while awaiting remote write
+        // Reconcile any mid-flight local additions/edits/deletions that occurred while awaiting remote write
         var finalSessions = outcome.mergedPayload.sessions
         var hadMidFlightChanges = false
+        let currentSessionIDs = Set(sessionStore.sessions.map(\.id))
+        for deletedID in preWriteSessionIDs where !currentSessionIDs.contains(deletedID) {
+            if finalSessions.contains(where: { $0.id == deletedID }) {
+                finalSessions.removeAll { $0.id == deletedID }
+                hadMidFlightChanges = true
+            }
+        }
         for current in sessionStore.sessions {
             if !preWriteSessionIDs.contains(current.id) {
                 if !finalSessions.contains(where: { $0.id == current.id }) {
@@ -1840,6 +1879,8 @@ public final class iCloudSyncManager: ObservableObject {
                 survivingBookmarkTombstones[path] = date
             }
         }
+        let bookmarkCutoff = now.addingTimeInterval(-90 * 24 * 3600)
+        survivingBookmarkTombstones = survivingBookmarkTombstones.filter { $0.value >= bookmarkCutoff }
 
         // 4. Tunnels
         let tunnelMerge = mergeUUIDEntities(
@@ -2355,6 +2396,16 @@ public final class iCloudSyncManager: ObservableObject {
                let tomb = working.deletedTombstones[folder.id],
                ts > tomb {
                 working.deletedTombstones.removeValue(forKey: folder.id)
+            }
+        }
+        for bookmark in currentBookmarks where !bookmark.isPreset {
+            let path = bookmark.path.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isNewLocally = !working.knownBookmarkPaths.contains(path)
+            if isNewLocally || itemTimestamps[bookmark.id] == nil {
+                itemTimestamps[bookmark.id] = now
+            }
+            if isNewLocally, working.deletedBookmarkPaths[path] != nil {
+                working.deletedBookmarkPaths.removeValue(forKey: path)
             }
         }
 

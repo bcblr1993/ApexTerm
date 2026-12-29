@@ -141,17 +141,27 @@ public final class UpdateManager: ObservableObject {
     private let extractPackageHandler: ExtractHandler?
     private let signatureValidator: SignatureValidator?
     private let sha256Validator: SHA256Validator
+    private let requireSHA256Verification: Bool
     
     private var activeDownloadSession: URLSession?
     private var activeDownloadTask: URLSessionDownloadTask?
 
+    private static let ephemeralFetchSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        cfg.httpShouldSetCookies = false
+        return URLSession(configuration: cfg, delegate: HTTPSOnlyRedirectDelegate.shared, delegateQueue: nil)
+    }()
+
     public init(distributionChannel: DistributionChannel = .current) {
         self.distributionChannel = distributionChannel
-        self.fetch = { try await URLSession.shared.data(for: $0) }
+        self.fetch = { try await Self.ephemeralFetchSession.data(for: $0) }
         self.downloadFileHandler = nil
         self.extractPackageHandler = nil
         self.signatureValidator = Self.verifyCodeSignature(at:)
         self.sha256Validator = Self.verifyArchiveSHA256(at:expectedHex:)
+        self.requireSHA256Verification = true
     }
 
     public init(
@@ -160,7 +170,8 @@ public final class UpdateManager: ObservableObject {
         downloadHandler: DownloadHandler? = nil,
         extractHandler: ExtractHandler? = nil,
         signatureValidator: SignatureValidator? = nil,
-        sha256Validator: SHA256Validator? = nil
+        sha256Validator: SHA256Validator? = nil,
+        requireSHA256: Bool? = nil
     ) {
         self.distributionChannel = distributionChannel
         self.fetch = fetch
@@ -174,6 +185,53 @@ public final class UpdateManager: ObservableObject {
             self.signatureValidator = nil
         }
         self.sha256Validator = sha256Validator ?? Self.verifyArchiveSHA256(at:expectedHex:)
+        self.requireSHA256Verification = requireSHA256 ?? (downloadHandler == nil && extractHandler == nil)
+    }
+
+    /// Validates that an update download or checksum URL uses HTTPS with a non-empty host.
+    nonisolated public static func validateUpdateDownloadURL(_ url: URL) throws {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host, !host.isEmpty else {
+            throw NSError(
+                domain: "UpdateManager",
+                code: 115,
+                userInfo: [NSLocalizedDescriptionKey: "更新地址必须使用安全的 HTTPS 协议"]
+            )
+        }
+    }
+
+    /// Verifies that an extracted app bundle's `Info.plist` version matches the expected release version
+    /// and is not a downgrade from `currentVersion` when `CFBundleShortVersionString` is present.
+    nonisolated public static func verifyExtractedBundleVersion(
+        at appURL: URL,
+        expectedVersion: String,
+        currentVersion: String? = nil
+    ) throws {
+        let infoPlistURL = appURL.appendingPathComponent("Contents/Info.plist")
+        guard let plistData = try? Data(contentsOf: infoPlistURL),
+              let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
+              let rawBundleVer = plist["CFBundleShortVersionString"] as? String else {
+            return
+        }
+        let bundleVer = rawBundleVer.trimmingCharacters(in: CharacterSet(charactersIn: "vV \t\r\n"))
+        let expected = expectedVersion.trimmingCharacters(in: CharacterSet(charactersIn: "vV \t\r\n"))
+        guard !bundleVer.isEmpty, !expected.isEmpty else { return }
+        if isVersion(expected, higherThan: bundleVer) {
+            throw NSError(
+                domain: "UpdateManager",
+                code: 116,
+                userInfo: [NSLocalizedDescriptionKey: "更新包内部版本 (\(bundleVer)) 低于目标版本 (\(expected))，已拦截疑似降级包"]
+            )
+        }
+        if let current = currentVersion?.trimmingCharacters(in: CharacterSet(charactersIn: "vV \t\r\n")),
+           !current.isEmpty,
+           isVersion(current, higherThan: bundleVer) {
+            throw NSError(
+                domain: "UpdateManager",
+                code: 117,
+                userInfo: [NSLocalizedDescriptionKey: "更新包版本 (\(bundleVer)) 低于当前已安装版本 (\(current))，已拒绝降级安装"]
+            )
+        }
     }
     
     /// Compares two semver strings like "1.2.1" and "1.2.0" or "v2.0.0" and "1.9.9"
@@ -236,6 +294,7 @@ public final class UpdateManager: ObservableObject {
         
         do {
             var request = URLRequest(url: url)
+            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
             request.timeoutInterval = 8.0
             request.setValue("application/vnd.github.v3+json", forHTTPHeaderField: "Accept")
             request.setValue("AetherTerm-Updater", forHTTPHeaderField: "User-Agent")
@@ -295,6 +354,12 @@ public final class UpdateManager: ObservableObject {
             self.status = .failed("当前发布中未检测到直接二进制更新包，请前往 GitHub 网页下载。")
             return
         }
+        do {
+            try Self.validateUpdateDownloadURL(packageURL)
+        } catch {
+            self.status = .failed(error.localizedDescription)
+            return
+        }
         
         let filename = rel.packageName ?? packageURL.lastPathComponent
         self.isDownloading = true
@@ -333,7 +398,9 @@ public final class UpdateManager: ObservableObject {
                 if let explicit = rel.expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
                     expectedDigest = explicit
                 } else if let sumsUrlStr = rel.sha256SumsUrl, let sumsURL = URL(string: sumsUrlStr) {
+                    try Self.validateUpdateDownloadURL(sumsURL)
                     var req = URLRequest(url: sumsURL)
+                    req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
                     req.timeoutInterval = 15.0
                     req.setValue("AetherTerm-Updater", forHTTPHeaderField: "User-Agent")
                     let (sumsData, sumsResp) = try await fetch(req)
@@ -343,6 +410,8 @@ public final class UpdateManager: ObservableObject {
                         throw NSError(domain: "UpdateManager", code: 109, userInfo: [NSLocalizedDescriptionKey: "更新包 SHA-256 校验清单解析失败"])
                     }
                     expectedDigest = parsed
+                } else if self.requireSHA256Verification {
+                    throw NSError(domain: "UpdateManager", code: 118, userInfo: [NSLocalizedDescriptionKey: "当前发布缺少 SHA-256 校验清单，已拒绝自动安装"])
                 } else {
                     expectedDigest = nil
                 }
@@ -374,8 +443,15 @@ public final class UpdateManager: ObservableObject {
 
             if let sigValidator = self.signatureValidator {
                 do {
+                    let targetVersion = rel.version
+                    let currentVer = self.currentVersion
                     try await Task.detached(priority: .userInitiated) {
                         try sigValidator(stagedAppURL)
+                        try Self.verifyExtractedBundleVersion(
+                            at: stagedAppURL,
+                            expectedVersion: targetVersion,
+                            currentVersion: currentVer
+                        )
                     }.value
                 } catch {
                     try? FileManager.default.removeItem(at: stagedAppURL.deletingLastPathComponent())
@@ -843,8 +919,9 @@ public final class UpdateManager: ObservableObject {
                 let detach = Process()
                 detach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
                 detach.arguments = ["detach", mountPoint.path, "-force"]
-                try? detach.run()
-                detach.waitUntilExit()
+                if (try? detach.run()) != nil {
+                    detach.waitUntilExit()
+                }
             }
             
             let sourceApp = try Self.bundledUpdateApp(in: mountPoint)
@@ -881,7 +958,10 @@ public final class UpdateManager: ObservableObject {
         guard fileManager.fileExists(atPath: execURL.path) else {
             throw NSError(domain: "UpdateManager", code: 108, userInfo: [NSLocalizedDescriptionKey: "更新包中可执行主程序缺失"])
         }
-        
+
+        // Prevent signed downgrade attacks when bundle declares CFBundleShortVersionString
+        try Self.verifyExtractedBundleVersion(at: appURL, expectedVersion: version)
+
         succeeded = true
         return appURL
     }
@@ -916,7 +996,10 @@ public final class UpdateManager: ObservableObject {
                 onProgress: onProgress,
                 continuation: continuation
             )
-            let config = URLSessionConfiguration.default
+            let config = URLSessionConfiguration.ephemeral
+            config.urlCache = nil
+            config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            config.httpShouldSetCookies = false
             config.timeoutIntervalForRequest = 60.0
             config.timeoutIntervalForResource = 600.0
             let session = URLSession(configuration: config, delegate: coordinator, delegateQueue: nil)
@@ -1036,6 +1119,30 @@ private final class DownloadCoordinator: NSObject, URLSessionDownloadDelegate, @
         self.continuation = continuation
     }
     
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        if SecurityHardeningHelpers.isHTTPSDowngradeRedirect(
+            from: task.originalRequest?.url ?? task.currentRequest?.url,
+            to: request.url
+        ) {
+            lock.lock()
+            self.validationError = NSError(
+                domain: "UpdateManager",
+                code: 115,
+                userInfo: [NSLocalizedDescriptionKey: "更新下载重定向降级至非 HTTPS 协议，已中止"]
+            )
+            lock.unlock()
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+
     func urlSession(
         _ session: URLSession,
         downloadTask: URLSessionDownloadTask,

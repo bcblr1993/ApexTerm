@@ -19,6 +19,7 @@ public struct GroupShareExportSheet: View {
     @State private var selectedSessionIDs: Set<UUID>
     @State private var includeCrossGroupJumps = true
     @State private var includeCredentials = true
+    @State private var allowWeakAppSealed = false
     @State private var passphrase = ""
     @State private var confirmPassphrase = ""
     @State private var showPassphrase = false
@@ -94,13 +95,17 @@ public struct GroupShareExportSheet: View {
         includeCredentials && !passphrase.isEmpty && passphrase != confirmPassphrase
     }
 
+    private var requiresPassphraseToExport: Bool {
+        includeCredentials && passphrase.isEmpty && !allowWeakAppSealed
+    }
+
     private var protectionMode: SharePackProtectionMode {
         guard includeCredentials else { return .zeroCredential }
         return passphrase.isEmpty ? .appSealed : .passphrase
     }
 
     private var canExport: Bool {
-        !resolvedSelection.sessions.isEmpty && !hasPassphraseMismatch && !isExporting
+        !resolvedSelection.sessions.isEmpty && !hasPassphraseMismatch && !requiresPassphraseToExport && !isExporting
     }
 
     public var body: some View {
@@ -388,13 +393,28 @@ public struct GroupShareExportSheet: View {
                             .foregroundColor(ApexStyle.success)
                     }
 
-                    Text(
-                        passphrase.isEmpty
-                            ? "加密方式：内置加密封装（AES-256-GCM，仅防明文直读，跨团队分发请设独立口令），可在另一台 AetherTerm 直接导入。"
-                            : "加密方式：口令强加密（PBKDF2 20万次 + AES-256-GCM），适合公网群聊或邮件发送。"
-                    )
-                    .font(.caption)
-                    .foregroundColor(ApexStyle.secondary)
+                    if passphrase.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label(
+                                "含凭据导出强烈建议设置独立分享口令（PBKDF2 20万次 + AES-256-GCM）。",
+                                systemImage: "exclamationmark.shield.fill"
+                            )
+                            .font(.caption)
+                            .foregroundColor(ApexStyle.warning)
+
+                            Toggle(
+                                "我了解无口令封装仅使用应用固定封装键（防明文直读，不防离线提取），仅限受信任个人设备间迁移",
+                                isOn: $allowWeakAppSealed
+                            )
+                            .toggleStyle(.checkbox)
+                            .font(.caption2)
+                            .foregroundColor(ApexStyle.secondary)
+                        }
+                    } else {
+                        Text("加密方式：口令强加密（PBKDF2 20万次 + AES-256-GCM），适合公网群聊或邮件发送。")
+                            .font(.caption)
+                            .foregroundColor(ApexStyle.secondary)
+                    }
                 }
                 .padding(.leading, 20)
             } else {

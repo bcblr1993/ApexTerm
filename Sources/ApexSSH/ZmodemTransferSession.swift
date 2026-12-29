@@ -1,5 +1,6 @@
 import Foundation
 import os
+import ApexCore
 
 // MARK: - Stream Trigger & Progress Models
 
@@ -344,6 +345,7 @@ public struct ZmodemStreamDetector: Sendable {
 public final class ZmodemTransferSession: @unchecked Sendable {
     private enum Mode {
         case idle
+        case awaitingReceiveApproval(pendingData: Data)
         case awaitingFiles(remoteHeader: ZmodemHeader)
         case receiving(ReceiveContext)
         case sending(SendContext)
@@ -398,6 +400,7 @@ public final class ZmodemTransferSession: @unchecked Sendable {
         var currentOffset: UInt64 = 0
         var windowStartOffset: UInt64 = 0
         var useCRC32: Bool
+        var escapeControlChars: Bool = false
         var remoteBufferSize: UInt16
         var phase: Phase
         var completedFiles: [ZmodemCompletedFile] = []
@@ -446,6 +449,7 @@ public final class ZmodemTransferSession: @unchecked Sendable {
     private let onPassthroughBytes: (@Sendable (Data) -> Void)?
     private let onProgress: (@Sendable (ZmodemTransferProgress) -> Void)?
     private let onSendRequested: (@Sendable (ZmodemHeader) -> Void)?
+    private let onReceiveRequested: (@Sendable () -> Void)?
     /// Fast-path snapshot lock for `@MainActor` queries (`isActive`, `currentProgress`, `hasPendingDetectorBytes`, `cancel()`).
     /// NEVER held across filesystem operations (`open`, `write`, `read`, `synchronize`, `rename`, `createDirectory`).
     private let snapshotLock: OSAllocatedUnfairLock<SnapshotState>
@@ -466,7 +470,8 @@ public final class ZmodemTransferSession: @unchecked Sendable {
         onSendBytes: @escaping @Sendable (Data) -> Void,
         onPassthroughBytes: (@Sendable (Data) -> Void)? = nil,
         onProgress: (@Sendable (ZmodemTransferProgress) -> Void)? = nil,
-        onSendRequested: (@Sendable (ZmodemHeader) -> Void)? = nil
+        onSendRequested: (@Sendable (ZmodemHeader) -> Void)? = nil,
+        onReceiveRequested: (@Sendable () -> Void)? = nil
     ) {
         self.downloadDirectory = downloadDirectory
         self.securityPolicy = securityPolicy
@@ -478,6 +483,7 @@ public final class ZmodemTransferSession: @unchecked Sendable {
         self.onPassthroughBytes = onPassthroughBytes
         self.onProgress = onProgress
         self.onSendRequested = onSendRequested
+        self.onReceiveRequested = onReceiveRequested
         self.protocolState = InternalState(
             decoder: ZmodemFrameDecoder(maxSubpacketBytes: securityPolicy.maxSubpacketBytes)
         )
@@ -508,7 +514,7 @@ public final class ZmodemTransferSession: @unchecked Sendable {
         case .idle:
             active = false
             timeoutSpec = nil
-        case .awaitingFiles:
+        case .awaitingFiles, .awaitingReceiveApproval:
             active = true
             timeoutSpec = (inactivityTimeout, .inactivity)
         case .receiving(let ctx):
@@ -562,7 +568,7 @@ public final class ZmodemTransferSession: @unchecked Sendable {
             try? ctx.currentHandle?.close()
             ctx.currentHandle = nil
             s.mode = .sending(ctx)
-        case .idle, .awaitingFiles:
+        case .idle, .awaitingFiles, .awaitingReceiveApproval:
             break
         }
     }
@@ -663,6 +669,19 @@ public final class ZmodemTransferSession: @unchecked Sendable {
                 protocolState.detector.reset()
                 protocolState.decoder.reset()
                 progress = failed
+
+            case .awaitingReceiveApproval:
+                outgoing.append(ZmodemConstants.cancelSequence)
+                let failed = ZmodemTransferProgress(
+                    direction: .receive,
+                    phase: .cancelled,
+                    errorMessage: "等待确认 ZMODEM 下载超时，已取消接收"
+                )
+                protocolState.lastProgress = failed
+                protocolState.mode = .idle
+                protocolState.detector.reset()
+                protocolState.decoder.reset()
+                progress = failed
             }
 
             let nextGen = snapshotLock.withLock { snap -> UInt64 in
@@ -709,7 +728,8 @@ public final class ZmodemTransferSession: @unchecked Sendable {
             passthrough: Data,
             pendingOutgoing: [Data],
             pendingProgress: [ZmodemTransferProgress],
-            pendingSendRequest: ZmodemHeader?
+            pendingSendRequest: ZmodemHeader?,
+            shouldRequestReceiveApproval: Bool
         ) = ioLock.withLock {
             _ = reconcilePendingCancelUnderIOLock()
             let generation = snapshotLock.withLock { $0.generation }
@@ -717,6 +737,7 @@ public final class ZmodemTransferSession: @unchecked Sendable {
             var pendingOutgoing: [Data] = []
             var pendingProgress: [ZmodemTransferProgress] = []
             var pendingSendRequest: ZmodemHeader?
+            var shouldRequestReceiveApproval = false
             var passthrough = Data()
             var remainingToProcess = data
 
@@ -760,14 +781,31 @@ public final class ZmodemTransferSession: @unchecked Sendable {
                         switch trigger {
                         case .receiveReady:
                             protocolState.decoder.reset()
-                            protocolState.mode = .receiving(ReceiveContext())
-                            let progress = ZmodemTransferProgress(
-                                direction: .receive,
-                                phase: .handshaking
-                            )
-                            protocolState.lastProgress = progress
-                            pendingProgress.append(progress)
-                            remainingToProcess = scan.remainingZmodemData
+                            if onReceiveRequested != nil {
+                                // Require explicit user approval before answering ZRINIT and writing to disk.
+                                var held = scan.remainingZmodemData
+                                if held.count > 131_072 {
+                                    held = Data(held.prefix(131_072))
+                                }
+                                protocolState.mode = .awaitingReceiveApproval(pendingData: held)
+                                let progress = ZmodemTransferProgress(
+                                    direction: .receive,
+                                    phase: .handshaking
+                                )
+                                protocolState.lastProgress = progress
+                                pendingProgress.append(progress)
+                                shouldRequestReceiveApproval = true
+                                remainingToProcess = Data()
+                            } else {
+                                protocolState.mode = .receiving(ReceiveContext())
+                                let progress = ZmodemTransferProgress(
+                                    direction: .receive,
+                                    phase: .handshaking
+                                )
+                                protocolState.lastProgress = progress
+                                pendingProgress.append(progress)
+                                remainingToProcess = scan.remainingZmodemData
+                            }
 
                         case .sendRequested(let remoteHeader):
                             if !protocolState.queuedSendFiles.isEmpty {
@@ -803,6 +841,15 @@ public final class ZmodemTransferSession: @unchecked Sendable {
                             remainingToProcess = scan.remainingZmodemData
                         }
                     }
+
+                case .awaitingReceiveApproval(var pendingData):
+                    // Hold a bounded prefix of remote ZMODEM frames until user approves or rejects.
+                    let remainingCap = max(0, 131_072 - pendingData.count)
+                    if remainingCap > 0 {
+                        pendingData.append(remainingToProcess.prefix(remainingCap))
+                    }
+                    protocolState.mode = .awaitingReceiveApproval(pendingData: pendingData)
+                    remainingToProcess = Data()
 
                 case .awaitingFiles:
                     // Ignore terminal echo noise until caller either calls `startSending(files:)` or `cancel()`.
@@ -855,7 +902,7 @@ public final class ZmodemTransferSession: @unchecked Sendable {
                                     outgoing: &pendingOutgoing,
                                     progressOut: &pendingProgress
                                 )
-                            case .idle, .awaitingFiles:
+                            case .idle, .awaitingFiles, .awaitingReceiveApproval:
                                 break
                             }
 
@@ -883,7 +930,7 @@ public final class ZmodemTransferSession: @unchecked Sendable {
             let cancelledDuringProcessing = snapshotLock.withLock { $0.cancelRequestedGeneration != nil }
             if cancelledDuringProcessing {
                 _ = reconcilePendingCancelUnderIOLock()
-                return (passthrough, [], [], nil)
+                return (passthrough, [], [], nil, false)
             }
 
             let nextGeneration = snapshotLock.withLock { snap -> UInt64 in
@@ -891,7 +938,7 @@ public final class ZmodemTransferSession: @unchecked Sendable {
                 return snap.generation
             }
             syncSnapshotAndTimer(from: protocolState, generation: nextGeneration)
-            return (passthrough, pendingOutgoing, pendingProgress, pendingSendRequest)
+            return (passthrough, pendingOutgoing, pendingProgress, pendingSendRequest, shouldRequestReceiveApproval)
         }
 
         if !result.passthrough.isEmpty {
@@ -906,8 +953,61 @@ public final class ZmodemTransferSession: @unchecked Sendable {
         if let pendingSendRequest = result.pendingSendRequest {
             onSendRequested?(pendingSendRequest)
         }
+        if result.shouldRequestReceiveApproval {
+            onReceiveRequested?()
+        }
 
         return result.passthrough
+    }
+
+    /// Approves a pending remote-initiated ZMODEM download (`.awaitingReceiveApproval`) and resumes handshake.
+    public func approvePendingReceive() {
+        let replay: Data? = ioLock.withLock { () -> Data? in
+            _ = reconcilePendingCancelUnderIOLock()
+            guard case .awaitingReceiveApproval(let pendingData) = protocolState.mode else {
+                return nil
+            }
+            protocolState.decoder.reset()
+            protocolState.mode = .receiving(ReceiveContext())
+            let nextGen = snapshotLock.withLock { snap -> UInt64 in
+                snap.generation &+= 1
+                return snap.generation
+            }
+            syncSnapshotAndTimer(from: protocolState, generation: nextGen)
+            return pendingData
+        }
+        guard let replay else { return }
+        if !replay.isEmpty {
+            _ = consumeIncomingBytes(replay)
+        } else {
+            onSendBytes(makeZRINITHeader().encode())
+        }
+    }
+
+    /// Rejects a pending remote-initiated ZMODEM download, aborting the remote `sz` cleanly.
+    public func rejectPendingReceive() {
+        let rejectedProgress: ZmodemTransferProgress? = ioLock.withLock { () -> ZmodemTransferProgress? in
+            _ = reconcilePendingCancelUnderIOLock()
+            guard case .awaitingReceiveApproval = protocolState.mode else { return nil }
+            let progress = ZmodemTransferProgress(
+                direction: .receive,
+                phase: .cancelled,
+                errorMessage: "已拒绝远端发起的 ZMODEM 文件传输"
+            )
+            protocolState.lastProgress = progress
+            protocolState.mode = .idle
+            protocolState.detector.reset()
+            protocolState.decoder.reset()
+            let nextGen = snapshotLock.withLock { snap -> UInt64 in
+                snap.generation &+= 1
+                return snap.generation
+            }
+            syncSnapshotAndTimer(from: protocolState, generation: nextGen)
+            return progress
+        }
+        guard let rejectedProgress else { return }
+        onSendBytes(ZmodemConstants.cancelSequence)
+        onProgress?(rejectedProgress)
     }
 
     /// Flushes any held ambiguous idle bytes (e.g. trailing `*` or `r`) to terminal passthrough.
@@ -974,7 +1074,7 @@ public final class ZmodemTransferSession: @unchecked Sendable {
                 } else {
                     protocolState.queuedSendFiles = validFiles
                 }
-            case .receiving, .sending:
+            case .receiving, .sending, .awaitingReceiveApproval:
                 protocolState.queuedSendFiles = validFiles
             }
 
@@ -1112,8 +1212,14 @@ public final class ZmodemTransferSession: @unchecked Sendable {
                             position: UInt32(truncatingIfNeeded: active.bytesWritten)
                         ).encode()
                     )
+                    // Do not enter `.readingSubpacket` after sending ZRPOS; the sender may abort
+                    // the mismatched subpacket mid-stream and transmit a resynchronized header.
+                    ctx.expectingSubpacketFor = nil
+                    s.decoder.reset()
+                    s.mode = .receiving(ctx)
+                    return
                 }
-                ctx.expectingSubpacketFor = .zdata(offsetMatches: offsetMatches)
+                ctx.expectingSubpacketFor = .zdata(offsetMatches: true)
                 s.decoder.expectDataSubpacket(useCRC32: header.encoding == .bin32)
                 s.mode = .receiving(ctx)
 
@@ -1472,6 +1578,7 @@ public final class ZmodemTransferSession: @unchecked Sendable {
         var ctx = SendContext(
             files: files,
             useCRC32: preferCRC32 && remoteHeader.capabilities.contains(.canFC32),
+            escapeControlChars: remoteHeader.capabilities.contains(.escapeControl),
             remoteBufferSize: remoteHeader.bufferSize,
             phase: .waitingZRPOS,
             totalBytesAllFiles: totalBytes
@@ -1494,6 +1601,7 @@ public final class ZmodemTransferSession: @unchecked Sendable {
             switch header.type {
             case .zrinit:
                 ctx.useCRC32 = preferCRC32 && header.capabilities.contains(.canFC32)
+                ctx.escapeControlChars = header.capabilities.contains(.escapeControl)
                 ctx.remoteBufferSize = header.bufferSize
                 ctx.consecutiveErrors = 0
 
@@ -1669,12 +1777,13 @@ public final class ZmodemTransferSession: @unchecked Sendable {
                 filesRemaining: remainingFiles,
                 bytesRemaining: remainingBytes
             )
-            var frame = zfileHeader.encode()
+            var frame = zfileHeader.encode(escapeControlChars: ctx.escapeControlChars)
             frame.append(
                 ZmodemEscaping.encodeDataSubpacket(
                     info.encodeSubpacketPayload(),
                     end: .zcrcw,
-                    useCRC32: ctx.useCRC32
+                    useCRC32: ctx.useCRC32,
+                    escapeControlChars: ctx.escapeControlChars
                 )
             )
             outgoing.append(frame)
@@ -1719,7 +1828,7 @@ public final class ZmodemTransferSession: @unchecked Sendable {
                     encoding: encoding,
                     type: .zeof,
                     position: UInt32(truncatingIfNeeded: ctx.currentFileSize)
-                ).encode()
+                ).encode(escapeControlChars: ctx.escapeControlChars)
             )
             s.mode = .sending(ctx)
             return
@@ -1734,7 +1843,7 @@ public final class ZmodemTransferSession: @unchecked Sendable {
                 encoding: encoding,
                 type: .zdata,
                 position: UInt32(truncatingIfNeeded: offset)
-            ).encode()
+            ).encode(escapeControlChars: ctx.escapeControlChars)
 
             // Bound in-flight ZDATA bursts even when peer advertises bufferSize == 0 (streaming)
             // so large uploads never buffer entire files in RAM or overflow PTY write backpressure.
@@ -1778,7 +1887,8 @@ public final class ZmodemTransferSession: @unchecked Sendable {
                     ZmodemEscaping.encodeDataSubpacket(
                         chunk,
                         end: subpacketEnd,
-                        useCRC32: ctx.useCRC32
+                        useCRC32: ctx.useCRC32,
+                        escapeControlChars: ctx.escapeControlChars
                     )
                 )
 
@@ -1795,7 +1905,7 @@ public final class ZmodemTransferSession: @unchecked Sendable {
                         encoding: encoding,
                         type: .zeof,
                         position: UInt32(truncatingIfNeeded: ctx.currentOffset)
-                    ).encode()
+                    ).encode(escapeControlChars: ctx.escapeControlChars)
                 )
                 ctx.phase = .waitingEOFConfirm
             }
@@ -1895,12 +2005,21 @@ public final class ZmodemTransferSession: @unchecked Sendable {
             throw ZmodemError.invalidFilename("No files provided")
         }
         let fm = FileManager.default
+        let maxZmodemProtocolFileSize = UInt64(UInt32.max)
         for url in files {
             var isDirectory: ObjCBool = false
             guard fm.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
                 throw ZmodemError.ioError("File does not exist or is a directory: \(url.path)")
             }
             _ = try ZmodemPathSanitizer.sanitizeFilename(url.lastPathComponent, policy: securityPolicy)
+            let fileSize = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
+            if fileSize > maxZmodemProtocolFileSize {
+                throw ZmodemError.fileTooLarge(
+                    filename: url.lastPathComponent,
+                    size: fileSize,
+                    maxAllowed: maxZmodemProtocolFileSize
+                )
+            }
         }
         return files
     }
@@ -1921,6 +2040,10 @@ public final class ZmodemTransferSession: @unchecked Sendable {
         in directory: URL,
         policy: ZmodemSecurityPolicy
     ) throws -> URL {
+        // Always apply macOS Gatekeeper quarantine and strip execute bits before exposing file in Downloads.
+        _ = chmod(stagingURL.path, 0o644)
+        _ = SecurityHardeningHelpers.applyQuarantine(to: stagingURL, agentName: "AetherTerm")
+
         if policy.allowOverwrite {
             if Darwin.rename(stagingURL.path, intendedDestinationURL.path) == 0 {
                 return intendedDestinationURL

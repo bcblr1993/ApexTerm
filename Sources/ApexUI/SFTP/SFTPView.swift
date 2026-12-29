@@ -178,6 +178,11 @@ public struct SFTPView: View {
                 size: 24,
                 iconSize: 12
             ) {
+                // Only intercept ⌘L when focus is not inside a terminal view so terminal shortcuts are preserved.
+                if let responder = NSApp.keyWindow?.firstResponder,
+                   String(describing: type(of: responder)).contains("NativeTerminalView") {
+                    return
+                }
                 pathInput = currentPath
                 isEditingPath = true
                 isPathFocused = true
@@ -1101,6 +1106,15 @@ public struct SFTPView: View {
             isShowingFolderCompareSheet = false
             isShowingChmodAlert = false
             pendingLargeLogTailPrompt = nil
+            isShowingExternalEditPopover = false
+            conflictResolutionSession = nil
+            isShowingRenameAlert = false
+            isShowingNewFolderAlert = false
+            isShowingNewFileAlert = false
+            isShowingSymlinkAlert = false
+            isShowingArchiveAlert = false
+            itemToDelete = nil
+            batchItemsToDelete = []
         }
         .onReceive(NotificationCenter.default.publisher(for: Self.openDetectedRemoteFileNotification)) { notification in
             guard let notifTabID = notification.userInfo?["tabId"] as? UUID else { return }

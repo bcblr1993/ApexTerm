@@ -70,6 +70,30 @@ public final class SFTPFolderCompareViewModel: ObservableObject {
         selectedUploadCount + selectedDownloadCount
     }
 
+    private var reloadTask: Task<Void, Never>?
+
+    /// Asynchronously reads local directory entries off `@MainActor` and refreshes comparison + preset selections.
+    public func reloadLocalAndCompareAsync() {
+        let expanded = Self.expandLocalPath(localPath)
+        localPath = expanded
+        reloadTask?.cancel()
+        reloadTask = Task { @MainActor [weak self] in
+            let outcome: Result<[SFTPItem], Error> = await Task.detached(priority: .userInitiated) {
+                Result { try Self.readLocalDirectoryItems(atPath: expanded) }
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            switch outcome {
+            case .success(let items):
+                self.localItems = items
+                self.loadError = nil
+            case .failure(let error):
+                self.localItems = []
+                self.loadError = error.localizedDescription
+            }
+            self.recomputeDiff()
+        }
+    }
+
     /// Reads local directory entries from `localPath` and refreshes comparison + preset selections.
     public func reloadLocalAndCompare() {
         let expanded = Self.expandLocalPath(localPath)
@@ -413,7 +437,7 @@ public struct SFTPFolderCompareSheet: View {
         .frame(minWidth: 780, idealWidth: 880, minHeight: 520, idealHeight: 600)
         .background(ApexStyle.surface)
         .onAppear {
-            viewModel.reloadLocalAndCompare()
+            viewModel.reloadLocalAndCompareAsync()
         }
     }
 
@@ -473,7 +497,7 @@ public struct SFTPFolderCompareSheet: View {
                 }
 
                 ApexIconButton(icon: "arrow.clockwise", label: "重新扫描对比", size: 24, iconSize: 11) {
-                    viewModel.reloadLocalAndCompare()
+                    viewModel.reloadLocalAndCompareAsync()
                 }
             }
 
@@ -797,7 +821,7 @@ public struct SFTPFolderCompareSheet: View {
                 try? FileAccessStore.shared.remember(picked, isDirectory: true)
             }
             viewModel.localPath = picked.path
-            viewModel.reloadLocalAndCompare()
+            viewModel.reloadLocalAndCompareAsync()
         }
     }
 

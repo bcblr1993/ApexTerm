@@ -207,7 +207,7 @@ public final class SSHTunnelManager: ObservableObject {
         self.baseReconnectDelaySeconds = max(0.01, baseReconnectDelaySeconds)
         self.maxReconnectDelaySeconds = max(self.baseReconnectDelaySeconds, maxReconnectDelaySeconds)
         
-        try? fileManager.createDirectory(at: self.baseDirectory, withIntermediateDirectories: true)
+        try? SecurityHardeningHelpers.ensurePrivateDirectory(at: self.baseDirectory)
         loadTunnels()
     }
     
@@ -233,7 +233,7 @@ public final class SSHTunnelManager: ObservableObject {
     public func saveTunnels() {
         do {
             let data = try JSONEncoder().encode(tunnels)
-            try data.write(to: tunnelsFileURL, options: .atomic)
+            try SecurityHardeningHelpers.writePrivateFileAtomically(data, to: tunnelsFileURL)
         } catch {
             ApexLog.ssh.error("Failed to save tunnels.json: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
         }
@@ -242,7 +242,7 @@ public final class SSHTunnelManager: ObservableObject {
     public func savePolicies() {
         do {
             let data = try JSONEncoder().encode(tunnelPolicies)
-            try data.write(to: policiesFileURL, options: .atomic)
+            try SecurityHardeningHelpers.writePrivateFileAtomically(data, to: policiesFileURL)
         } catch {
             ApexLog.ssh.error("Failed to save tunnel_policies.json: \(ApexLog.sanitize(error.localizedDescription), privacy: .public)")
         }
@@ -464,8 +464,20 @@ public final class SSHTunnelManager: ObservableObject {
     }
 
     nonisolated static func isTunnelLogLineReady(_ rawLine: String) -> Bool {
+        isTunnelLogLineReady(rawLine, tunnelType: .local)
+    }
+
+    /// Checks whether an OpenSSH debug1 log line confirms tunnel readiness.
+    /// For `.remote` (`-R`) tunnels, `"Entering interactive session."` is emitted *before* the server
+    /// accepts or rejects `tcpip-forward`, so remote tunnels must wait for forwarding confirmation.
+    nonisolated static func isTunnelLogLineReady(_ rawLine: String, tunnelType: SSHTunnelType) -> Bool {
         let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !line.isEmpty else { return false }
+        if tunnelType == .remote {
+            return line.contains("All remote forwarding requests processed")
+                || line.contains("remote forward success")
+                || line.contains("mux_client_forward:")
+        }
         return line.contains("Entering interactive session.")
             || line.contains("Local forwarding listening on")
             || line.contains("All remote forwarding requests processed")
@@ -863,8 +875,13 @@ public final class SSHTunnelManager: ObservableObject {
     }
 
     private func drainTunnelLog(id: UUID, fd: Int32, expectedProcessID: ObjectIdentifier) {
-        guard processes[id].map(ObjectIdentifier.init) == expectedProcessID,
-              var res = runtimeResources[id] else { return }
+        // Guard against use-after-close: once `logSource` is cancelled and cleared (which closes `logFd`),
+        // any trailing event-handler Task or process terminationHandler MUST NOT call `read(fd, ...)`,
+        // otherwise a POSIX-reused fd could freeze `@MainActor` or steal bytes from another session.
+        guard fd >= 0,
+              processes[id].map(ObjectIdentifier.init) == expectedProcessID,
+              var res = runtimeResources[id],
+              res.logSource != nil else { return }
         var buffer = [UInt8](repeating: 0, count: 4096)
         while true {
             let bytesRead = read(fd, &buffer, buffer.count)
@@ -881,8 +898,9 @@ public final class SSHTunnelManager: ObservableObject {
         }
         let text = String(decoding: res.logBuffer, as: UTF8.self)
         runtimeResources[id] = res
+        let tunnelType = tunnels.first(where: { $0.id == id })?.type ?? .local
         if activeStates[id] == .starting {
-            for line in text.components(separatedBy: .newlines) where Self.isTunnelLogLineReady(line) {
+            for line in text.components(separatedBy: .newlines) where Self.isTunnelLogLineReady(line, tunnelType: tunnelType) {
                 activeStates[id] = .active
                 reconnectAttempts[id] = 0
                 reconnectStatusNotes.removeValue(forKey: id)
@@ -1045,12 +1063,14 @@ public final class SSHTunnelManager: ObservableObject {
         }
     }
 
-    nonisolated private static func isPermanentTunnelFailure(_ detail: String) -> Bool {
+    nonisolated static func isPermanentTunnelFailure(_ detail: String) -> Bool {
         let lower = detail.lowercased()
         return lower.contains("address already in use")
             || lower.contains("host key verification failed")
             || lower.contains("remote host identification has changed")
             || lower.contains("permission denied")
+            || lower.contains("remote port forwarding failed")
+            || lower.contains("administratively prohibited")
     }
 
     /// Test-accessible launcher allowing custom executable & arguments to test live stderr + exit-255 backoff.

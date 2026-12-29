@@ -130,7 +130,8 @@ public enum SSHArgumentBuilder: Sendable {
         return ["-J", spec]
     }
 
-    /// Dangerous OpenSSH directive keys that execute local commands or include arbitrary files,
+    /// Dangerous OpenSSH directive keys that execute local commands, load shared libraries,
+    /// bypass host-key verification, hijack forwarding/multiplexing, or include arbitrary files,
     /// disallowed in free-form `customSSHOptions`.
     private static let forbiddenCustomOptionKeys: Set<String> = [
         "proxycommand",
@@ -140,7 +141,27 @@ public enum SSHArgumentBuilder: Sendable {
         "remotecommand",
         "include",
         "match",
-        "askpass"
+        "askpass",
+        "pkcs11provider",
+        "securitykeyprovider",
+        "userknownhostsfile",
+        "globalknownhostsfile",
+        "checkhostip",
+        "remoteforward",
+        "localforward",
+        "dynamicforward",
+        "forwardagent",
+        "forwardx11",
+        "forwardx11trusted",
+        "proxyjump",
+        "hostname",
+        "identityfile",
+        "identityagent",
+        "certificatefile",
+        "controlpath",
+        "controlmaster",
+        "sendenv",
+        "setenv"
     ]
 
     /// Shell metacharacters and control bytes rejected from `customSSHOptions` values.
@@ -170,7 +191,12 @@ public enum SSHArgumentBuilder: Sendable {
         }) else {
             return nil
         }
-        guard !forbiddenCustomOptionKeys.contains(key.lowercased()) else { return nil }
+        let lowerKey = key.lowercased()
+        guard !forbiddenCustomOptionKeys.contains(lowerKey) else { return nil }
+        if lowerKey == "stricthostkeychecking" {
+            let lowerVal = value.lowercased()
+            guard lowerVal != "no" && lowerVal != "off" else { return nil }
+        }
         return "\(key)=\(value)"
     }
 

@@ -52,10 +52,22 @@ public final class GitHubSyncBackend: CloudStorageBackend, @unchecked Sendable {
         return _cachedSHA
     }
 
+    /// Ephemeral URLSession with zero disk cache, no cookies, and HTTPS-only redirect protection.
+    public static let defaultURLSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        cfg.httpShouldSetCookies = false
+        cfg.httpMaximumConnectionsPerHost = 4
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 60
+        return URLSession(configuration: cfg, delegate: HTTPSOnlyRedirectDelegate.shared, delegateQueue: nil)
+    }()
+
     public init(
         config: GitHubSyncConfig,
         credentialStore: SyncCredentialStore = KeychainSyncCredentialStore.shared,
-        urlSession: URLSession = .shared
+        urlSession: URLSession = GitHubSyncBackend.defaultURLSession
     ) {
         self.config = config
         self.credentialStore = credentialStore
@@ -233,6 +245,7 @@ public final class GitHubSyncBackend: CloudStorageBackend, @unchecked Sendable {
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         request.timeoutInterval = 20
         applyStandardHeaders(to: &request, token: token)
 
@@ -241,6 +254,7 @@ public final class GitHubSyncBackend: CloudStorageBackend, @unchecked Sendable {
         case 200:
             struct ContentsResponse: Decodable {
                 let sha: String
+                let size: Int?
                 let encoding: String?
                 let content: String?
             }
@@ -250,14 +264,28 @@ public final class GitHubSyncBackend: CloudStorageBackend, @unchecked Sendable {
             } catch {
                 throw iCloudSyncError.payloadCorrupted("无法解析 GitHub Contents API 响应：\(error.localizedDescription)")
             }
-            guard let rawBase64 = decoded.content else {
-                throw iCloudSyncError.payloadCorrupted("GitHub 文件响应缺少内容字段（文件可能超过 1 MB Contents API 限制）")
-            }
-            let normalizedB64 = rawBase64
-                .replacingOccurrences(of: "\n", with: "")
-                .replacingOccurrences(of: "\r", with: "")
-            guard let payloadData = Data(base64Encoded: normalizedB64) else {
-                throw iCloudSyncError.payloadCorrupted("GitHub 返回的 Base64 文件内容损坏")
+            let payloadData: Data
+            let needsBlobFallback = decoded.encoding?.lowercased() == "none"
+                || decoded.content == nil
+                || (decoded.content?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true && (decoded.size ?? 0) > 0)
+            if needsBlobFallback {
+                payloadData = try await fetchBlobPayload(
+                    baseURL: baseURL,
+                    coords: coords,
+                    sha: decoded.sha,
+                    token: token
+                )
+            } else {
+                guard let rawBase64 = decoded.content else {
+                    throw iCloudSyncError.payloadCorrupted("GitHub 文件响应缺少内容字段")
+                }
+                let normalizedB64 = rawBase64
+                    .replacingOccurrences(of: "\n", with: "")
+                    .replacingOccurrences(of: "\r", with: "")
+                guard let decodedData = Data(base64Encoded: normalizedB64) else {
+                    throw iCloudSyncError.payloadCorrupted("GitHub 返回的 Base64 文件内容损坏")
+                }
+                payloadData = decodedData
             }
             stateLock.withLock {
                 _cachedSHA = decoded.sha
@@ -281,6 +309,52 @@ public final class GitHubSyncBackend: CloudStorageBackend, @unchecked Sendable {
             let apiMsg = extractGitHubErrorMessage(from: data)
             throw iCloudSyncError.cloudUnavailable("读取 GitHub 同步文件失败 (HTTP \(response.statusCode))\(apiMsg.map { "：\($0)" } ?? "")")
         }
+    }
+
+    /// Fallback for vaults exceeding GitHub Contents API's 1 MB inline limit using the Git Blobs API.
+    private func fetchBlobPayload(
+        baseURL: URL,
+        coords: GitHubRepositoryCoordinates,
+        sha: String,
+        token: String
+    ) async throws -> Data {
+        guard !sha.isEmpty, sha.allSatisfy({ $0.isHexDigit }) else {
+            throw iCloudSyncError.payloadCorrupted("GitHub Blob SHA 无效")
+        }
+        var url = baseURL
+        url.appendPathComponent("repos")
+        url.appendPathComponent(coords.owner)
+        url.appendPathComponent(coords.repo)
+        url.appendPathComponent("git")
+        url.appendPathComponent("blobs")
+        url.appendPathComponent(sha)
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.timeoutInterval = 30
+        applyStandardHeaders(to: &request, token: token)
+
+        let (data, response) = try await performHTTPRequest(request)
+        guard response.statusCode == 200 else {
+            let apiMsg = extractGitHubErrorMessage(from: data)
+            throw iCloudSyncError.cloudUnavailable("通过 Git Blobs API 读取大体积同步文件失败 (HTTP \(response.statusCode))\(apiMsg.map { "：\($0)" } ?? "")")
+        }
+        struct BlobResponse: Decodable {
+            let content: String?
+            let encoding: String?
+        }
+        guard let blob = try? JSONDecoder().decode(BlobResponse.self, from: data),
+              let rawBase64 = blob.content else {
+            throw iCloudSyncError.payloadCorrupted("GitHub Blob API 响应缺少文件内容")
+        }
+        let normalizedB64 = rawBase64
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\r", with: "")
+        guard let payloadData = Data(base64Encoded: normalizedB64) else {
+            throw iCloudSyncError.payloadCorrupted("GitHub Blob 返回的 Base64 文件内容损坏")
+        }
+        return payloadData
     }
 
     public func writePayloadDataAsync(_ data: Data) async throws {
@@ -543,6 +617,9 @@ public final class GitHubSyncBackend: CloudStorageBackend, @unchecked Sendable {
             sem.signal()
         }
         sem.wait()
-        return try box.withLock { $0! }.get()
+        guard let result = box.withLock({ $0 }) else {
+            throw iCloudSyncError.cloudUnavailable("GitHub 同步任务异常中止")
+        }
+        return try result.get()
     }
 }

@@ -54,7 +54,7 @@ public struct UpdateSheetView: View {
                 statusMessage(L10n.updateCheckInProgress, icon: "network")
             case .updateAvailable(let release):
                 header(L10n.updateAvailableTitle,
-                       subtitle: "AetherTerm v\(release.version)  " + L10n.updateCurrentVersionInline(updateManager.currentVersion),
+                       subtitle: L10n.updateNewVersion(release.version) + "  " + L10n.updateCurrentVersionInline(updateManager.currentVersion),
                        icon: "arrow.down.circle.fill", size: release.packageSize)
                 ReleaseNotesPanel(release: release)
             case .upToDate(let version):

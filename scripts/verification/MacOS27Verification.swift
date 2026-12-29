@@ -100,8 +100,12 @@ struct ThemeVerificationApp: App {
         _tabs = State(initialValue: [tab])
         _selectedID = State(initialValue: tab.id)
         _selectedSession = State(initialValue: session)
-        tab.connectionState = .connected
-        tab.panes[0].connectionState = .connected
+        let initialConnectionState: SSHConnectionState =
+            (environment["APEX_QA_FILES"] == "failure-once" && environment["APEX_QA_CONNECT"] == "1")
+            ? .disconnected
+            : .connected
+        tab.connectionState = initialConnectionState
+        tab.panes[0].connectionState = initialConnectionState
         if environment["APEX_QA_SCENE"] == "metrics", !["waiting", "disabled", "connecting"].contains(environment["APEX_QA_METRICS_STATE"] ?? "live") {
             let end = environment["APEX_QA_METRICS_STATE"] == "stale" ? Date().addingTimeInterval(-60) : Date()
             for index in 0..<20 {

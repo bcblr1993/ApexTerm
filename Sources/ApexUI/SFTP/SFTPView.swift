@@ -178,8 +178,10 @@ public struct SFTPView: View {
                 size: 24,
                 iconSize: 12
             ) {
-                // Only intercept ⌘L when focus is not inside a terminal view so terminal shortcuts are preserved.
-                if let responder = NSApp.keyWindow?.firstResponder,
+                // Only suppress the ⌘L keyboard shortcut when focus is inside a terminal view;
+                // explicit mouse clicks on the button must always open remote path editing.
+                if NSApp.currentEvent?.type == .keyDown,
+                   let responder = NSApp.keyWindow?.firstResponder,
                    String(describing: type(of: responder)).contains("NativeTerminalView") {
                     return
                 }
@@ -988,6 +990,7 @@ public struct SFTPView: View {
                 installedEditors = ExternalEditSessionManager.installedEditors()
             }
             lastExternalEditStatuses = Dictionary(uniqueKeysWithValues: tabExternalEditSessions.map { ($0.id, $0.status) })
+            lastDidBecomeActiveReloadAt = Date()
             updateDisplayItems()
             loadDirectory(path: currentPath)
         }
